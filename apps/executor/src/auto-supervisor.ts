@@ -1029,9 +1029,80 @@ export async function runAutoRotationSupervisor(
     let now = clock();
     recordHeartbeat(repository, config, 'running', heartbeatWaitReasons, heartbeatPhase);
     if (repository.getSetting('kill_switch') !== 'false') {
-      recordHeartbeat(repository, config, 'stopped', ['kill_switch_on']);
-      logEvent({ status: 'stopped', reason: 'kill_switch_on' });
-      break;
+      // A latched kill switch stops NEW risk. A naked position is not new risk:
+      // it is the exposure the latch exists to bound, and it still has to be
+      // flattened. Measured 2026-11-19: one hedge miss left 2880 WARD naked,
+      // the supervisor exited, and the watchdog read exit 0 as a clean stop, so
+      // nothing retried for 3.7 hours.
+      //
+      // Keep retrying here while anything is still open, using the normal
+      // cooldown as backoff. Leave the loop only once the book is flat, or when
+      // hedging is disabled by policy (a human must then act).
+      const naked = repository.openUnhedgedInventory();
+      if (naked.length === 0) {
+        recordHeartbeat(repository, config, 'stopped', ['kill_switch_on']);
+        logEvent({ status: 'stopped', reason: 'kill_switch_on' });
+        break;
+      }
+      heartbeatPhase = 'HEDGING';
+      heartbeatWaitReasons = ['kill_switch_on', `naked_inventory_${naked.length}`];
+      let hedgeDisabled = false;
+      for (const row of naked) {
+        try {
+          const hedged = await attemptAutomaticResidualHedge({
+            repository,
+            config,
+            adapters,
+            batchId: String(row.batch_id),
+          });
+          const retriedAt = clock();
+          const retryResult = {
+            batchId: String(row.batch_id),
+            hedgeStatus: hedged.status,
+            attempted: hedged.attempted,
+            reasons: hedged.reasons,
+          };
+          repository.recordAudit('executor', 'kill_switch_hedge_retry', retryResult, retriedAt);
+          logEvent({ status: 'kill_switch_hedge_retry', ...retryResult });
+          if (
+            hedged.reasons.includes('auto_residual_hedge_disabled') ||
+            hedged.reasons.includes('persisted_automatic_execution_disabled')
+          ) {
+            hedgeDisabled = true;
+          }
+        } catch (error) {
+          repository.recordRiskEvent(
+            'critical',
+            'kill_switch_hedge_retry_failed',
+            'retrying a naked position while the kill switch is latched',
+            { batchId: String(row.batch_id), error: String(error) },
+            clock(),
+          );
+        }
+      }
+      if (repository.openUnhedgedInventory().length === 0) {
+        // The exposure that tripped the latch is gone. Re-arm rotation the same
+        // way the SAFE_STOP path does, so one recoverable miss cannot leave the
+        // process idle for days.
+        repository.setSetting('kill_switch', 'false', clock());
+        engine.releaseKillSwitch();
+        repository.recordAudit(
+          'executor',
+          'kill_switch_hedge_recovered',
+          { hedged: naked.length },
+          clock(),
+        );
+        logEvent({ status: 'kill_switch_hedge_recovered', hedged: naked.length });
+        invalidateBalanceCache();
+        continue;
+      }
+      if (hedgeDisabled) {
+        recordHeartbeat(repository, config, 'stopped', ['kill_switch_on', 'hedge_disabled']);
+        logEvent({ status: 'stopped', reason: 'kill_switch_on_hedge_disabled' });
+        break;
+      }
+      await sleep(config.autoRotation.cooldownMs);
+      continue;
     }
     if (!config.liveEnabled || repository.getSetting('live_enabled') !== 'true') {
       recordHeartbeat(repository, config, 'stopped', ['live_disabled']);

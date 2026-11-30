@@ -77,6 +77,47 @@ $process = Start-Process -FilePath 'powershell.exe' `
   -PassThru
 Start-Sleep -Seconds 3
 Write-Host ('Watchdog launcher started (pid {0}).' -f $process.Id)
-if (Test-Path -LiteralPath $statusPath -PathType Leaf) {
-  Get-Content -LiteralPath $statusPath -Raw
+
+# Wait for a *fresh* definitive state instead of echoing whatever was already on
+# disk. A stale status file is how a kill-switch block looked like a successful
+# start on 2026-12-01: two starts printed an old RUNNING/BLOCKED blob and exited
+# 16 seconds later, so the bot sat idle for 12 days without anyone noticing.
+$deadline = (Get-Date).AddSeconds(90)
+$final = $null
+while ((Get-Date) -lt $deadline) {
+  Start-Sleep -Seconds 2
+  if (-not (Test-Path -LiteralPath $statusPath -PathType Leaf)) { continue }
+  try { $status = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json } catch { continue }
+  $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$status.updatedAt
+  if ($age -gt 15000) { continue }
+  if ($status.state -eq 'RUNNING' -or $status.state -eq 'BLOCKED' -or $status.state -eq 'STOPPED') {
+    $final = $status
+    break
+  }
 }
+if (-not $final) {
+  Write-Host ''
+  Write-Host 'Watchdog did not report a fresh state within 90s. Inspect:'
+  Write-Host '  data/logs/rotation-watchdog-*.jsonl'
+  Write-Host '  data/logs/executor-*.err.log'
+  exit 1
+}
+$final | ConvertTo-Json -Depth 6
+if ($final.state -ne 'RUNNING') {
+  Write-Host ''
+  Write-Host ('Rotation did NOT start: state={0} reason={1}' -f $final.state, $final.reason)
+  $reason = [string]$final.reason
+  if ($reason -match 'kill_switch') {
+    Write-Host 'The persisted kill switch is still latched. Release it first:'
+    Write-Host '  npm run rotation:release -- --confirm RELEASE-KILL-SWITCH'
+    Write-Host '  npm run rotation:start'
+  } elseif ($reason -match 'naked_inventory') {
+    Write-Host 'A position is still open. Flatten it before restarting:'
+    Write-Host '  npm run hedge:residual -- --batch <batchId> --confirm <batchId>'
+  } elseif ($reason -match 'executor_startup_blocked') {
+    Write-Host 'The executor refused to start. Its stderr names the latch:'
+    Write-Host '  data/logs/executor-*.err.log'
+  }
+  exit 1
+}
+Write-Host 'Rotation is RUNNING.'
