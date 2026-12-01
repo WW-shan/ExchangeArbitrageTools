@@ -254,8 +254,8 @@ It remains a research snapshot, not realized PnL.
   measure callback cadence, not market liquidity or executable depth.
 - Gate HOLD was observed at roughly 54-second gaps in one 60-second window; stale/skew rejection is
   expected. Do not lower freshness limits to compensate.
-- HOLD trade sync from a 10-minute capture showed 18 public trades on Bitget HOLD and **0** on Gate
-  HOLDSTATION through roughly eight minutes. The HOLD candidate is therefore L2-only evidence:
+- The completed 10-minute HOLD trade sync recorded **23 public trades, all on Bitget HOLD, and 0**
+  on Gate HOLDSTATION for the full 10 minutes. The HOLD candidate is therefore L2-only evidence:
   displayed Gate bid depth does not imply fills or even prints on that leg.
 - DRV has only one WS-capable venue in the allowlist. SPA/DRV/HOLD coverage outside Gate/Bitget/
   KuCoin remains an explicit unsupported-venue limitation.
