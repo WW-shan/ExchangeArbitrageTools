@@ -548,6 +548,215 @@ describe('ccxt market denomination aliases', () => {
   });
 });
 
+describe('ccxt currency contract addresses', () => {
+  const gatePrototype = (ccxt.gate as unknown as { prototype: Record<string, unknown> }).prototype;
+  const bitgetPrototype = (ccxt.bitget as unknown as { prototype: Record<string, unknown> })
+    .prototype;
+
+  function currenciesFixture(value: Record<string, unknown>): Currencies {
+    return value as unknown as Currencies;
+  }
+
+  it('exports Gate nested info.addr and keeps fee and limit metadata', async () => {
+    const original = gatePrototype.fetchCurrencies;
+    gatePrototype.fetchCurrencies = async () =>
+      currenciesFixture({
+        EGL1: {
+          id: 'EGL1',
+          code: 'EGL1',
+          networks: {
+            BEP20: {
+              id: 'BSC',
+              network: 'BEP20',
+              info: {
+                name: 'BSC',
+                addr: '0xf4b385849f2e817e92bffbfb9aeb48f950ff4444',
+              },
+              deposit: true,
+              withdraw: true,
+              fee: 0.35,
+              limits: {
+                withdraw: { min: '12' },
+                deposit: { min: '1.5' },
+              },
+            },
+          },
+        },
+      });
+    try {
+      const adapter = createCcxtAdapter('gateio', createPublicRuntime(1), { readOnly: true });
+      const currencies = await adapter.fetchCurrencies!();
+      const network = currencies[0]?.networks[0];
+      expect(network).toMatchObject({
+        network: 'BSC',
+        nativeName: 'BEP20',
+        withdrawEnabled: true,
+        depositEnabled: true,
+      });
+      expect(network?.address).toBe('0xf4b385849f2e817e92bffbfb9aeb48f950ff4444');
+      expect(network?.withdrawFee?.toFixed()).toBe('0.35');
+      expect(network?.minWithdrawAmount?.toFixed()).toBe('12');
+      expect(network?.minDepositAmount?.toFixed()).toBe('1.5');
+    } finally {
+      gatePrototype.fetchCurrencies = original;
+    }
+  });
+
+  it('accepts address and info.address while rejecting invalid values', async () => {
+    const original = gatePrototype.fetchCurrencies;
+    gatePrototype.fetchCurrencies = async () =>
+      currenciesFixture({
+        CUDIS: {
+          id: 'CUDIS',
+          code: 'CUDIS',
+          networks: {
+            ERC20: {
+              id: 'ETH',
+              network: 'ERC20',
+              info: {
+                name: 'ETH',
+                address: '0xc1353d3ee02fdbd4f65f92eee543cfd709049cb1',
+              },
+              deposit: true,
+              withdraw: true,
+            },
+            BEP20: {
+              id: 'BSC',
+              network: 'BEP20',
+              address: ' 0xc1353d3ee02fdbd4f65f92eee543cfd709049cb1 ',
+              deposit: true,
+              withdraw: true,
+            },
+            TRC20: {
+              id: 'TRX',
+              network: 'TRC20',
+              address: 'not-a-tron-contract',
+              deposit: true,
+              withdraw: true,
+            },
+          },
+        },
+      });
+    try {
+      const adapter = createCcxtAdapter('gateio', createPublicRuntime(1), { readOnly: true });
+      const currencies = await adapter.fetchCurrencies!();
+      expect(currencies[0]?.networks[0]?.address).toBe(
+        '0xc1353d3ee02fdbd4f65f92eee543cfd709049cb1',
+      );
+      expect(currencies[0]?.networks[1]?.address).toBe(
+        '0xc1353d3ee02fdbd4f65f92eee543cfd709049cb1',
+      );
+      expect(currencies[0]?.networks[2]).not.toHaveProperty('address');
+    } finally {
+      gatePrototype.fetchCurrencies = original;
+    }
+  });
+
+  it('does not fabricate a contract address when the venue omits one', async () => {
+    const original = gatePrototype.fetchCurrencies;
+    gatePrototype.fetchCurrencies = async () =>
+      currenciesFixture({
+        EGL1: {
+          id: 'EGL1',
+          code: 'EGL1',
+          networks: {
+            BEP20: {
+              id: 'BSC',
+              network: 'BEP20',
+              info: { name: 'BSC' },
+              deposit: true,
+              withdraw: true,
+            },
+          },
+        },
+      });
+    try {
+      const adapter = createCcxtAdapter('gateio', createPublicRuntime(1), { readOnly: true });
+      const currencies = await adapter.fetchCurrencies!();
+      expect(currencies[0]?.networks[0]).not.toHaveProperty('address');
+    } finally {
+      gatePrototype.fetchCurrencies = original;
+    }
+  });
+
+  it('never maps memo, tag, or deposit-address fields to a contract address', async () => {
+    const original = gatePrototype.fetchCurrencies;
+    gatePrototype.fetchCurrencies = async () =>
+      currenciesFixture({
+        EGL1: {
+          id: 'EGL1',
+          code: 'EGL1',
+          networks: {
+            BEP20: {
+              id: 'BSC',
+              network: 'BEP20',
+              info: {
+                name: 'BSC',
+                memo: `0x${'ab'.repeat(20)}`,
+                tag: '123456',
+                memoTag: `0x${'cd'.repeat(20)}`,
+                depositAddress: `0x${'ef'.repeat(20)}`,
+              },
+              deposit: true,
+              withdraw: true,
+            },
+          },
+        },
+      });
+    try {
+      const adapter = createCcxtAdapter('gateio', createPublicRuntime(1), { readOnly: true });
+      const currencies = await adapter.fetchCurrencies!();
+      expect(currencies[0]?.networks[0]).not.toHaveProperty('address');
+    } finally {
+      gatePrototype.fetchCurrencies = original;
+    }
+  });
+
+  it('exports Bitget info.contractAddress and rejects a wrong-chain address shape', async () => {
+    const original = bitgetPrototype.fetchCurrencies;
+    bitgetPrototype.fetchCurrencies = async () =>
+      currenciesFixture({
+        WARD: {
+          id: 'WARD',
+          code: 'WARD',
+          networks: {
+            BASE: {
+              id: 'BASE',
+              network: 'BASE',
+              info: {
+                chain: 'BASE',
+                contractAddress: '0x174a0de0fa1c4771ca980a42553c0041016e5a67',
+              },
+              deposit: true,
+              withdraw: true,
+              fee: 74.5,
+            },
+            SOL: {
+              id: 'SOL',
+              network: 'SOL',
+              info: {
+                chain: 'SOL',
+                address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
+              },
+              deposit: true,
+              withdraw: true,
+            },
+          },
+        },
+      });
+    try {
+      const adapter = createCcxtAdapter('bitget', createPublicRuntime(1), { readOnly: true });
+      const currencies = await adapter.fetchCurrencies!();
+      expect(currencies[0]?.networks[0]?.address).toBe(
+        '0x174a0de0fa1c4771ca980a42553c0041016e5a67',
+      );
+      expect(currencies[0]?.networks[1]).not.toHaveProperty('address');
+    } finally {
+      bitgetPrototype.fetchCurrencies = original;
+    }
+  });
+});
+
 describe('ccxt Bitget market loading fallback', () => {
   it('loads spot markets without currencies when Bitget currency discovery resets', async () => {
     const OriginalBitget = ccxt.bitget as unknown as new (

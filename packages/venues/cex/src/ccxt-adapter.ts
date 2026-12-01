@@ -142,6 +142,55 @@ function recordOrUndefined(value: unknown): Record<string, unknown> | undefined 
     : undefined;
 }
 
+const EVM_CONTRACT_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+const SUI_APTOS_CONTRACT_ADDRESS = /^0x[0-9a-fA-F]{1,64}$/;
+const SOLANA_CONTRACT_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const TRON_CONTRACT_ADDRESS = /^T[1-9A-HJ-NP-Za-km-z]{33}$/;
+const TON_CONTRACT_ADDRESS = /^(?:EQ|UQ|Ef|Uf)[A-Za-z0-9_-]{46}$/;
+
+function isContractAddressForNetwork(value: string, network: string): boolean {
+  const normalizedNetwork = normalizeCurrencyNetwork(network);
+  if (normalizedNetwork === 'SOL' || normalizedNetwork === 'SOLANA') {
+    return !TRON_CONTRACT_ADDRESS.test(value) && SOLANA_CONTRACT_ADDRESS.test(value);
+  }
+  if (normalizedNetwork === 'TRON' || normalizedNetwork === 'TRC20') {
+    return TRON_CONTRACT_ADDRESS.test(value);
+  }
+  if (normalizedNetwork === 'SUI' || normalizedNetwork === 'APT' || normalizedNetwork === 'APTOS') {
+    return SUI_APTOS_CONTRACT_ADDRESS.test(value);
+  }
+  if (normalizedNetwork === 'TON') return TON_CONTRACT_ADDRESS.test(value);
+  return EVM_CONTRACT_ADDRESS.test(value);
+}
+
+/**
+ * Extract only a token contract address from CCXT currency metadata.
+ *
+ * CCXT's unified network object does not standardise `address`; Gate exposes
+ * the contract at `info.addr` and Bitget at `info.contractAddress`. Never read
+ * memo/tag/deposit-address fields, and reject values that are not a valid
+ * contract address for the declared chain.
+ */
+function extractContractAddress(
+  networkData: Record<string, unknown>,
+  network: string,
+): string | undefined {
+  const info = recordOrUndefined(networkData['info']);
+  const candidates: unknown[] = [
+    networkData['address'],
+    info?.['addr'],
+    info?.['address'],
+    info?.['contractAddress'],
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const value = candidate.trim();
+    if (value === '' || !isContractAddressForNetwork(value, network)) continue;
+    return value;
+  }
+  return undefined;
+}
+
 function feeCurrency(value: unknown): string | undefined {
   return stringOrUndefined(value)?.trim().toUpperCase() || undefined;
 }
@@ -1249,6 +1298,7 @@ export class CcxtCexAdapter implements CexAdapter {
           deposit?: boolean;
           fee?: unknown;
           address?: unknown;
+          info?: unknown;
           limits?: {
             withdraw?: { min?: unknown };
             deposit?: { min?: unknown };
@@ -1258,12 +1308,14 @@ export class CcxtCexAdapter implements CexAdapter {
         const withdrawFee = decimalOrUndefined(networkData.fee);
         const minWithdrawAmount = decimalOrUndefined(networkData.limits?.withdraw?.min);
         const minDepositAmount = decimalOrUndefined(networkData.limits?.deposit?.min);
+        const address = extractContractAddress(
+          networkData as unknown as Record<string, unknown>,
+          normalizedNetwork,
+        );
         return {
           network: normalizedNetwork,
           nativeName: network,
-          ...(typeof networkData.address === 'string' && networkData.address.trim().length > 0
-            ? { address: networkData.address.trim() }
-            : {}),
+          ...(address ? { address } : {}),
           withdrawEnabled: Boolean(networkData.withdraw),
           depositEnabled: Boolean(networkData.deposit),
           ...(withdrawFee ? { withdrawFee } : {}),
