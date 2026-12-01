@@ -16,10 +16,11 @@ import {
 import { simulateWalkTrade, type TickBook } from './tick-backtest.js';
 
 export const REALTIME_WS_VENUE_IDS = ['gateio', 'bitget', 'kucoin'] as const;
-export const REALTIME_PRIORITY_BASES = ['SPA', 'DRV', 'HOLD'] as const;
+export const REALTIME_PRIORITY_BASES: readonly string[] = [];
 export const DEFAULT_TOP_PER_VENUE = 15;
 export const DEFAULT_MAX_TOTAL_SUBSCRIPTIONS = 60;
 export const DEFAULT_RESELECT_INTERVAL_MS = 60_000;
+export const DEFAULT_ROTATION_START = 0;
 export const DEFAULT_EVALUATION_THROTTLE_MS = 1_000;
 export const DEFAULT_MAX_PAIR_SKEW_MS = 1_500;
 export const DEFAULT_MAX_BOOK_AGE_MS = 5_000;
@@ -76,6 +77,22 @@ export interface RealtimeSelection {
   groups: SharedRealtimeGroup[];
   sharedGroupCount: number;
   eligibleMarketCount: number;
+  verifiedGroupCount: number;
+  subscribableGroupCount: number;
+  deferredGroupCount: number;
+  deferredGroupKeys: string[];
+  selectionReason: 'all_groups_fit' | 'bounded_rotation';
+  rotation: RealtimeSelectionRotation;
+}
+
+export interface RealtimeSelectionRotation {
+  offset: number;
+  nextOffset: number;
+  selectableGroupCount: number;
+  selectedGroupCount: number;
+  deferredGroupCount: number;
+  estimatedFullRotationRounds: number;
+  estimatedFullRotationMs: number;
 }
 
 export interface SelectRealtimeCandidatesInput {
@@ -90,6 +107,8 @@ export interface SelectRealtimeCandidatesInput {
   maxVolumeUsd?: Decimal;
   feeOverrides?: Readonly<Record<string, Decimal>>;
   priorityBases?: readonly string[];
+  rotationOffset?: number;
+  rotationIntervalMs?: number;
 }
 
 interface RankedMarket {
@@ -335,6 +354,15 @@ function priorityRankForBase(base: string, priorityBases: ReadonlySet<string>): 
   return priorityBases.has(canonicalPriorityBase(base)) ? 0 : 1;
 }
 
+function groupRotationHash(value: string): number {
+  let hash = 2_166_136_261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16_777_619);
+  }
+  return hash >>> 0;
+}
+
 function marketRank(
   left: { market: MarketMetadata; volumeUsd: Decimal },
   right: { market: MarketMetadata; volumeUsd: Decimal },
@@ -391,9 +419,28 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
   );
   const minVolumeUsd = input.minVolumeUsd ?? DEFAULT_MIN_VOLUME_USD;
   const maxVolumeUsd = input.maxVolumeUsd ?? DEFAULT_MAX_VOLUME_USD;
+  const rotationOffsetInput = assertNonNegativeInteger(
+    input.rotationOffset ?? DEFAULT_ROTATION_START,
+    'rotationOffset',
+  );
+  const rotationIntervalMs = assertPositiveInteger(
+    input.rotationIntervalMs ?? DEFAULT_RESELECT_INTERVAL_MS,
+    'rotationIntervalMs',
+  );
   const tickerIndex = new Map<string, TickerSnapshot>();
   for (const ticker of input.tickers) {
     tickerIndex.set(marketKey(ticker.venueId, ticker.exchangeSymbol), ticker);
+  }
+  const verifiedIdentityKeys = new Set<string>();
+  for (const venueId of input.venues) {
+    const markets = input.marketsByVenue.get(venueId) ?? [];
+    const currencies = input.currenciesByVenue.get(venueId) ?? [];
+    for (const market of markets) {
+      if (!market.active || market.quote.trim().toUpperCase() !== quote) continue;
+      for (const identity of dedupeIdentities(currencies, market)) {
+        verifiedIdentityKeys.add(`${identity.chain}:${identity.address}`);
+      }
+    }
   }
 
   const rankedByVenue = new Map<string, RankedMarket[]>();
@@ -473,67 +520,46 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
     .sort(
       (left, right) =>
         left.priorityRank - right.priorityRank ||
-        right.members.size - left.members.size ||
-        [...right.members.values()]
-          .reduce((sum, member) => sum.plus(member.volumeUsd), ZERO)
-          .comparedTo(
-            [...left.members.values()].reduce((sum, member) => sum.plus(member.volumeUsd), ZERO),
-          ) ||
         left.base.localeCompare(right.base) ||
         left.identityKey.localeCompare(right.identityKey),
     );
-
-  const eligibleByVenue = new Map<string, RankedMarket[]>();
-  for (const group of sharedGroups) {
-    for (const [venueId, member] of group.members) {
-      const rows = eligibleByVenue.get(venueId) ?? [];
-      rows.push(member);
-      eligibleByVenue.set(venueId, rows);
-    }
-  }
-  for (const [venueId, rows] of eligibleByVenue) {
-    const unique = new Map<string, RankedMarket>();
-    for (const row of rows) {
-      const key = marketKey(venueId, row.market.exchangeSymbol);
-      const existing = unique.get(key);
-      if (!existing || marketRank(row, existing, quote) < 0) unique.set(key, row);
-    }
-    eligibleByVenue.set(
-      venueId,
-      [...unique.values()].sort(
-        (left, right) =>
-          left.priorityRank - right.priorityRank ||
-          left.volumeUsd.comparedTo(right.volumeUsd) ||
-          left.market.base.localeCompare(right.market.base),
-      ),
-    );
-  }
-
-  const selectedByVenue = new Map<string, RankedMarket[]>();
-  for (const venueId of input.venues) selectedByVenue.set(venueId, []);
-  const candidateCount = [...eligibleByVenue.values()].reduce(
-    (sum, rows) => sum + Math.min(rows.length, topPerVenue),
-    0,
+  const rotationOffset = sharedGroups.length === 0 ? 0 : rotationOffsetInput % sharedGroups.length;
+  const rotationOrder = [...sharedGroups].sort(
+    (left, right) =>
+      groupRotationHash(left.key) - groupRotationHash(right.key) ||
+      left.identityKey.localeCompare(right.identityKey),
   );
-  if (candidateCount <= maxTotalSubscriptions) {
-    for (const [venueId, rows] of eligibleByVenue) {
-      selectedByVenue.set(venueId, rows.slice(0, topPerVenue));
+  const orderedGroups = [
+    ...rotationOrder.slice(rotationOffset),
+    ...rotationOrder.slice(0, rotationOffset),
+  ];
+  const selectedDrafts: GroupDraft[] = [];
+  const selectedKeys = new Set<string>();
+  const venueSubscriptionCounts = new Map<string, number>();
+  let subscriptionCount = 0;
+  for (const group of orderedGroups) {
+    const members = [...group.members.values()];
+    if (members.length < 2) continue;
+    if (subscriptionCount + members.length > maxTotalSubscriptions) continue;
+    if (
+      members.some((member) => (venueSubscriptionCounts.get(member.venueId) ?? 0) + 1 > topPerVenue)
+    ) {
+      continue;
     }
-  } else {
-    let selectedCount = 0;
-    for (let round = 0; round < topPerVenue && selectedCount < maxTotalSubscriptions; round += 1) {
-      for (const venueId of input.venues) {
-        if (selectedCount >= maxTotalSubscriptions) break;
-        const row = eligibleByVenue.get(venueId)?.[round];
-        if (!row) continue;
-        selectedByVenue.get(venueId)!.push(row);
-        selectedCount += 1;
-      }
+    selectedDrafts.push(group);
+    selectedKeys.add(group.key);
+    for (const member of members) {
+      venueSubscriptionCounts.set(
+        member.venueId,
+        (venueSubscriptionCounts.get(member.venueId) ?? 0) + 1,
+      );
     }
+    subscriptionCount += members.length;
+    if (subscriptionCount >= maxTotalSubscriptions) break;
   }
 
-  let selectedMarkets = [...selectedByVenue.values()]
-    .flat()
+  const selectedMarkets = selectedDrafts
+    .flatMap((draft) => [...draft.members.values()])
     .map<SelectedRealtimeMarket>((row) => ({
       venueId: row.venueId,
       exchangeSymbol: row.market.exchangeSymbol,
@@ -552,16 +578,13 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
     }))
     .sort(
       (left, right) =>
-        left.venueId.localeCompare(right.venueId) ||
-        left.priorityRank - right.priorityRank ||
-        left.base.localeCompare(right.base),
+        left.venueId.localeCompare(right.venueId) || left.base.localeCompare(right.base),
     );
   const selectedIndex = new Map(
     selectedMarkets.map((market) => [marketKey(market.venueId, market.exchangeSymbol), market]),
   );
-
   const groups: SharedRealtimeGroup[] = [];
-  for (const draft of sharedGroups) {
+  for (const draft of selectedDrafts) {
     const markets: SelectedRealtimeMarket[] = [];
     for (const [venueId, member] of draft.members) {
       const selected = selectedIndex.get(marketKey(venueId, member.market.exchangeSymbol));
@@ -579,27 +602,32 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
       markets,
     });
   }
-  groups.sort(
-    (left, right) =>
-      left.priorityRank - right.priorityRank ||
-      right.markets.length - left.markets.length ||
-      left.base.localeCompare(right.base) ||
-      left.identityKey.localeCompare(right.identityKey),
-  );
-  const linkedKeys = new Set(
-    groups.flatMap((group) =>
-      group.markets.map((market) => marketKey(market.venueId, market.exchangeSymbol)),
-    ),
-  );
-  selectedMarkets = selectedMarkets.filter((market) =>
-    linkedKeys.has(marketKey(market.venueId, market.exchangeSymbol)),
-  );
-
+  const deferredDrafts = sharedGroups.filter((group) => !selectedKeys.has(group.key));
+  const estimatedFullRotationRounds =
+    selectedDrafts.length === 0 ? 0 : Math.ceil(sharedGroups.length / selectedDrafts.length);
+  const allGroupsFit = selectedDrafts.length === sharedGroups.length;
   return {
     selectedMarkets,
     groups,
     sharedGroupCount: sharedGroups.length,
-    eligibleMarketCount: [...eligibleByVenue.values()].reduce((sum, rows) => sum + rows.length, 0),
+    eligibleMarketCount: sharedGroups.reduce((sum, group) => sum + group.members.size, 0),
+    verifiedGroupCount: verifiedIdentityKeys.size,
+    subscribableGroupCount: sharedGroups.length,
+    deferredGroupCount: deferredDrafts.length,
+    deferredGroupKeys: deferredDrafts.slice(0, 50).map((group) => group.key),
+    selectionReason: allGroupsFit ? 'all_groups_fit' : 'bounded_rotation',
+    rotation: {
+      offset: rotationOffset,
+      nextOffset:
+        sharedGroups.length === 0 || allGroupsFit
+          ? 0
+          : (rotationOffset + selectedDrafts.length) % sharedGroups.length,
+      selectableGroupCount: sharedGroups.length,
+      selectedGroupCount: selectedDrafts.length,
+      deferredGroupCount: deferredDrafts.length,
+      estimatedFullRotationRounds,
+      estimatedFullRotationMs: estimatedFullRotationRounds * rotationIntervalMs,
+    },
   };
 }
 
@@ -1061,6 +1089,8 @@ export interface RealtimeDiscoveryRunOptions {
   minVolumeUsd?: Decimal;
   maxVolumeUsd?: Decimal;
   feeOverrides?: Readonly<Record<string, Decimal>>;
+  priorityBases?: readonly string[];
+  rotationStart?: number;
   reselectIntervalMs?: number;
   evaluationThrottleMs?: number;
   maxPairSkewMs?: number;
@@ -1080,6 +1110,11 @@ export interface RealtimeDiscoveryRunSummary {
   sessionId: string;
   elapsedMs: number;
   selections: number;
+  verifiedGroupCount: number;
+  subscribableGroupCount: number;
+  selectedGroupCount: number;
+  deferredGroupCount: number;
+  estimatedFullRotationMs: number;
   subscriptionsStarted: number;
   activeSubscriptions: number;
   wsUnsupported: number;
@@ -1099,13 +1134,29 @@ class RealtimeDiscoveryRunner {
   readonly #books = new Map<string, RealtimeBook>();
   readonly #deduper: CandidateEventDeduper;
   readonly #rejectionReasons: Record<string, number> = {};
+  readonly #tradeEvidenceReported = new Set<string>();
   readonly #startedAt: number;
   #selection: RealtimeSelection = {
     selectedMarkets: [],
     groups: [],
     sharedGroupCount: 0,
     eligibleMarketCount: 0,
+    verifiedGroupCount: 0,
+    subscribableGroupCount: 0,
+    deferredGroupCount: 0,
+    deferredGroupKeys: [],
+    selectionReason: 'all_groups_fit',
+    rotation: {
+      offset: 0,
+      nextOffset: 0,
+      selectableGroupCount: 0,
+      selectedGroupCount: 0,
+      deferredGroupCount: 0,
+      estimatedFullRotationRounds: 0,
+      estimatedFullRotationMs: 0,
+    },
   };
+  #rotationOffset: number;
   #reselectTimer: NodeJS.Timeout | undefined;
   #evaluationTimer: NodeJS.Timeout | undefined;
   #lastEvaluationAt = Number.NEGATIVE_INFINITY;
@@ -1115,12 +1166,17 @@ class RealtimeDiscoveryRunner {
   #evaluations = 0;
   #eventsWritten = 0;
   #duplicatesSuppressed = 0;
+  #stopping = false;
 
   constructor(options: RealtimeDiscoveryRunOptions) {
     this.#options = options;
     this.#store = options.store;
     this.#clock = options.clock ?? Date.now;
     this.#startedAt = this.#clock();
+    this.#rotationOffset = assertNonNegativeInteger(
+      options.rotationStart ?? DEFAULT_ROTATION_START,
+      'rotationStart',
+    );
     assertPositiveInteger(options.topPerVenue ?? DEFAULT_TOP_PER_VENUE, 'topPerVenue');
     assertPositiveInteger(
       options.maxTotalSubscriptions ?? DEFAULT_MAX_TOTAL_SUBSCRIPTIONS,
@@ -1158,11 +1214,14 @@ class RealtimeDiscoveryRunner {
           this.#options.maxTotalSubscriptions ?? DEFAULT_MAX_TOTAL_SUBSCRIPTIONS,
         reselectIntervalMs: this.#options.reselectIntervalMs ?? DEFAULT_RESELECT_INTERVAL_MS,
         evaluationThrottleMs: this.#options.evaluationThrottleMs ?? DEFAULT_EVALUATION_THROTTLE_MS,
+        priorityBases: this.#options.priorityBases ?? REALTIME_PRIORITY_BASES,
+        rotationStart: this.#rotationOffset,
       });
       await this.#refreshSelection();
       this.#scheduleReselect();
       await stopPromise;
     } finally {
+      this.#stopping = true;
       this.#controller.abort();
       if (this.#reselectTimer) clearTimeout(this.#reselectTimer);
       if (this.#evaluationTimer) clearTimeout(this.#evaluationTimer);
@@ -1177,6 +1236,11 @@ class RealtimeDiscoveryRunner {
       sessionId: this.#store.sessionId,
       elapsedMs: Math.max(0, this.#clock() - this.#startedAt),
       selections: this.#selections,
+      verifiedGroupCount: this.#selection.verifiedGroupCount,
+      subscribableGroupCount: this.#selection.subscribableGroupCount,
+      selectedGroupCount: this.#selection.rotation.selectedGroupCount,
+      deferredGroupCount: this.#selection.deferredGroupCount,
+      estimatedFullRotationMs: this.#selection.rotation.estimatedFullRotationMs,
       subscriptionsStarted: this.#subscriptionsStarted,
       activeSubscriptions: this.#active.size,
       wsUnsupported: this.#store.stats().unsupportedVenues,
@@ -1202,12 +1266,17 @@ class RealtimeDiscoveryRunner {
         resolveStop();
       };
       this.#controller.signal.addEventListener('abort', finish, { once: true });
-      if (durationMs > 0) timer = setTimeout(() => this.#controller.abort(), durationMs);
+      if (durationMs > 0) {
+        timer = setTimeout(() => {
+          this.#stopping = true;
+          this.#controller.abort();
+        }, durationMs);
+      }
     });
   }
 
   async #refreshSelection(): Promise<void> {
-    if (this.#controller.signal.aborted) return;
+    if (this.#controller.signal.aborted || this.#stopping) return;
     const supported: RealtimeHostVenue[] = [];
     for (const host of this.#options.venues) {
       if (!host.wsSupported) {
@@ -1220,6 +1289,18 @@ class RealtimeDiscoveryRunner {
       if (typeof host.adapter.watchOrderBook !== 'function') {
         this.#store.recordWsUnsupported(host.venueId, 'adapter does not expose watchOrderBook');
         continue;
+      }
+      if (
+        !this.#tradeEvidenceReported.has(host.venueId) &&
+        typeof (host.adapter as { watchTrades?: unknown }).watchTrades !== 'function'
+      ) {
+        this.#tradeEvidenceReported.add(host.venueId);
+        this.#store.recordStatus({
+          venueId: host.venueId,
+          status: 'trade_stream_unsupported',
+          message: 'public watchTrades is not implemented; MISSING_TRADE_EVIDENCE',
+          details: { tradeEvidence: 'MISSING_TRADE_EVIDENCE' },
+        });
       }
       supported.push(host);
     }
@@ -1240,6 +1321,7 @@ class RealtimeDiscoveryRunner {
         });
       }
     }
+    if (this.#controller.signal.aborted || this.#stopping) return;
 
     const selection = selectRealtimeCandidates({
       venues: supported.map((host) => host.venueId),
@@ -1250,10 +1332,16 @@ class RealtimeDiscoveryRunner {
       maxTotalSubscriptions: this.#options.maxTotalSubscriptions ?? DEFAULT_MAX_TOTAL_SUBSCRIPTIONS,
       minVolumeUsd: this.#options.minVolumeUsd ?? DEFAULT_MIN_VOLUME_USD,
       maxVolumeUsd: this.#options.maxVolumeUsd ?? DEFAULT_MAX_VOLUME_USD,
+      priorityBases: this.#options.priorityBases ?? REALTIME_PRIORITY_BASES,
+      rotationOffset: this.#rotationOffset,
+      rotationIntervalMs: this.#options.reselectIntervalMs ?? DEFAULT_RESELECT_INTERVAL_MS,
       ...(this.#options.feeOverrides ? { feeOverrides: this.#options.feeOverrides } : {}),
     });
+    if (this.#controller.signal.aborted || this.#stopping) return;
     this.#selection = selection;
+    this.#rotationOffset = selection.rotation.nextOffset;
     this.#selections += 1;
+    if (this.#controller.signal.aborted) return;
     this.#recordStatus('*', 'subscriptions_selected', {
       selectedMarkets: selection.selectedMarkets.map((market) => ({
         venueId: market.venueId,
@@ -1269,6 +1357,12 @@ class RealtimeDiscoveryRunner {
       })),
       sharedGroupCount: selection.sharedGroupCount,
       eligibleMarketCount: selection.eligibleMarketCount,
+      verifiedGroupCount: selection.verifiedGroupCount,
+      subscribableGroupCount: selection.subscribableGroupCount,
+      deferredGroupCount: selection.deferredGroupCount,
+      deferredGroupKeys: selection.deferredGroupKeys,
+      selectionReason: selection.selectionReason,
+      rotation: selection.rotation,
     });
 
     const hostsByVenue = new Map(supported.map((host) => [host.venueId, host]));
@@ -1293,6 +1387,13 @@ class RealtimeDiscoveryRunner {
       selectedMarkets: selection.selectedMarkets.length,
       groups: selection.groups.length,
       activeSubscriptions: this.#active.size,
+      verifiedGroupCount: selection.verifiedGroupCount,
+      subscribableGroupCount: selection.subscribableGroupCount,
+      deferredGroupCount: selection.deferredGroupCount,
+      selectionReason: selection.selectionReason,
+      rotationOffset: selection.rotation.offset,
+      nextRotationOffset: selection.rotation.nextOffset,
+      estimatedFullRotationMs: selection.rotation.estimatedFullRotationMs,
     });
   }
 

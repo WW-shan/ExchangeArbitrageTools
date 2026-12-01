@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   CandidateEventDeduper,
   RealtimeCandidateStore,
+  REALTIME_PRIORITY_BASES,
   buildRealtimeCandidateEvent,
   executableStateFingerprint,
   selectRealtimeCandidates,
@@ -157,6 +158,7 @@ describe('thin shared-identity selection', () => {
       maxTotalSubscriptions: 20,
       minVolumeUsd: new Decimal(1000),
       maxVolumeUsd: new Decimal(20_000_000),
+      priorityBases: ['HOLD'],
     });
     const holdGroup = selection.groups.find((group) => group.base === 'HOLD');
     expect(holdGroup?.identityKey).toBe(`bsc:${HOLD_ADDRESS}`);
@@ -173,6 +175,73 @@ describe('thin shared-identity selection', () => {
   });
 });
 
+describe('bounded group rotation', () => {
+  it('has no default priority bases', () => {
+    expect(REALTIME_PRIORITY_BASES).toEqual([]);
+  });
+
+  it('does not exempt a fixed priority base when priorityBases is omitted', () => {
+    const fixture = selectionFixture();
+    const selection = selectRealtimeCandidates({
+      venues: ['gateio', 'bitget'],
+      ...fixture,
+      topPerVenue: 3,
+      maxTotalSubscriptions: 20,
+      minVolumeUsd: new Decimal(1000),
+      maxVolumeUsd: new Decimal(20_000_000),
+    });
+    expect(selection.groups.some((group) => group.base === 'HOLD')).toBe(false);
+  });
+
+  it('rotates complete contract groups and reports deferred coverage', () => {
+    const gates: MarketMetadata[] = [];
+    const bitgets: MarketMetadata[] = [];
+    const gateCurrencies: CurrencyMetadata[] = [];
+    const bitgetCurrencies: CurrencyMetadata[] = [];
+    const tickers: TickerSnapshot[] = [];
+    for (let index = 0; index < 10; index += 1) {
+      const base = `T${index}`;
+      const address = `0x${(index + 1).toString(16).padStart(40, '0')}`;
+      const gateMarket = market('gateio', base);
+      const bitgetMarket = market('bitget', base);
+      gates.push(gateMarket);
+      bitgets.push(bitgetMarket);
+      gateCurrencies.push(currency('gateio', base, address));
+      bitgetCurrencies.push(currency('bitget', base, address));
+      tickers.push(ticker('gateio', `${base}/USDT`, '2000'));
+      tickers.push(ticker('bitget', `${base}/USDT`, '2000'));
+    }
+    const input = {
+      venues: ['gateio', 'bitget'],
+      marketsByVenue: new Map<string, readonly MarketMetadata[]>([
+        ['gateio', gates],
+        ['bitget', bitgets],
+      ]),
+      currenciesByVenue: new Map<string, readonly CurrencyMetadata[]>([
+        ['gateio', gateCurrencies],
+        ['bitget', bitgetCurrencies],
+      ]),
+      tickers,
+      topPerVenue: 2,
+      maxTotalSubscriptions: 4,
+      minVolumeUsd: new Decimal(1000),
+      maxVolumeUsd: new Decimal(20_000_000),
+      rotationIntervalMs: 30_000,
+    };
+    const first = selectRealtimeCandidates({ ...input, rotationOffset: 0 });
+    const second = selectRealtimeCandidates({ ...input, rotationOffset: 2 });
+    expect(first.groups).toHaveLength(2);
+    expect(first.verifiedGroupCount).toBe(10);
+    expect(first.subscribableGroupCount).toBe(10);
+    expect(first.deferredGroupCount).toBe(8);
+    expect(first.rotation.estimatedFullRotationRounds).toBe(5);
+    expect(first.rotation.estimatedFullRotationMs).toBe(150_000);
+    expect(first.groups.map((group) => group.key)).not.toEqual(
+      second.groups.map((group) => group.key),
+    );
+  });
+});
+
 function holdEventFixture(feeOverrides?: Readonly<Record<string, Decimal>>) {
   const fixture = selectionFixture();
   const selection = selectRealtimeCandidates({
@@ -182,6 +251,7 @@ function holdEventFixture(feeOverrides?: Readonly<Record<string, Decimal>>) {
     maxTotalSubscriptions: 20,
     minVolumeUsd: new Decimal(1000),
     maxVolumeUsd: new Decimal(20_000_000),
+    priorityBases: ['HOLD'],
     ...(feeOverrides ? { feeOverrides } : {}),
   });
   const group = selection.groups.find((entry) => entry.base === 'HOLD') as

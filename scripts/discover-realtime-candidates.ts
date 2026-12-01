@@ -24,7 +24,8 @@ import {
 
 function arg(name: string, fallback: string): string {
   const index = process.argv.indexOf(name);
-  return index >= 0 && process.argv[index + 1] ? process.argv[index + 1]! : fallback;
+  const value = index >= 0 ? process.argv[index + 1] : undefined;
+  return value && !value.startsWith('--') ? value : fallback;
 }
 
 function listArg(name: string, fallback: string): string[] {
@@ -33,6 +34,17 @@ function listArg(name: string, fallback: string): string[] {
       arg(name, fallback)
         .split(',')
         .map((value) => value.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+function upperListArg(name: string, fallback: string): string[] {
+  return [
+    ...new Set(
+      arg(name, fallback)
+        .split(',')
+        .map((value) => value.trim().toUpperCase())
         .filter(Boolean),
     ),
   ];
@@ -102,8 +114,10 @@ async function main(): Promise<void> {
   --venues gateio,bitget,kucoin   Venues to inspect (others are recorded as ws_unsupported)
   --top-per-venue 15              Max selected symbols per venue
   --max-total 60                  Max WebSocket subscriptions
-  --min-volume-usd 1000          Minimum ticker quote volume (priority bases exempt)
+  --min-volume-usd 1000          Minimum ticker quote volume
   --max-volume-usd 20000000      Maximum ticker quote volume
+  --priority-bases ''             Optional explicit priority bases; empty by default
+  --rotation-start 0              Rotation offset for bounded group coverage
   --reselect-ms 60000             REST ticker reselection interval
   --eval-ms 1000                  Event-driven evaluation throttle
   --max-pair-skew-ms 1500         Max receivedAt skew for a book pair
@@ -130,6 +144,8 @@ async function main(): Promise<void> {
   const maxVolumeUsd = new Decimal(
     decimalArg('--max-volume-usd', DEFAULT_MAX_VOLUME_USD.toFixed()),
   );
+  const priorityBases = upperListArg('--priority-bases', '');
+  const rotationStart = integerArg('--rotation-start', 0, 0);
   const reselectMs = integerArg('--reselect-ms', DEFAULT_RESELECT_INTERVAL_MS, 1);
   const evalMs = integerArg('--eval-ms', DEFAULT_EVALUATION_THROTTLE_MS, 1);
   const maxPairSkewMs = integerArg('--max-pair-skew-ms', DEFAULT_MAX_PAIR_SKEW_MS, 0);
@@ -235,6 +251,8 @@ async function main(): Promise<void> {
       maxTotal,
       minVolumeUsd: minVolumeUsd.toFixed(),
       maxVolumeUsd: maxVolumeUsd.toFixed(),
+      priorityBases,
+      rotationStart,
       reselectMs,
       evalMs,
       maxPairSkewMs,
@@ -257,6 +275,8 @@ async function main(): Promise<void> {
       maxTotalSubscriptions: maxTotal,
       minVolumeUsd,
       maxVolumeUsd,
+      priorityBases,
+      rotationStart,
       feeOverrides: takerFeeOverrides,
       reselectIntervalMs: reselectMs,
       evaluationThrottleMs: evalMs,
