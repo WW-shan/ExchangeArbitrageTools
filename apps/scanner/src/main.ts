@@ -180,6 +180,10 @@ async function main(): Promise<void> {
     maxBaseAssets: config.scanner.maxBaseAssets,
     quoteCurrencies: config.scanner.quoteCurrencies,
     min24hQuoteVolumeUsd: config.scanner.min24hQuoteVolumeUsd,
+    candidateMinVolumeUsd: config.scanner.candidateMinVolumeUsd,
+    candidateMaxVolumeUsd: config.scanner.candidateMaxVolumeUsd,
+    candidateVenueCount: config.scanner.candidateVenueCount,
+    candidateMaxTickerAgeMs: config.scanner.candidateMaxTickerAgeMs,
     universeRefreshMs: config.scanner.universeRefreshMs,
     scanIntervalHotMs: config.scanner.scanIntervalHotMs,
     scanIntervalTop100Ms: config.scanner.scanIntervalTop100Ms,
@@ -413,7 +417,11 @@ async function main(): Promise<void> {
         const pruned = repository.pruneRuntimeBloat({ now: Date.now() });
         nextBloatPruneAt = Date.now() + 60 * 60 * 1000;
         const total =
-          pruned.opportunities + pruned.balances + pruned.inventory + pruned.health + pruned.riskEvents;
+          pruned.opportunities +
+          pruned.balances +
+          pruned.inventory +
+          pruned.health +
+          pruned.riskEvents;
         if (total > 0) {
           console.log(JSON.stringify({ maintenance: 'runtime_bloat_pruned', ...pruned, total }));
         }

@@ -12,6 +12,10 @@ export interface ScannerConfig {
   quoteCurrencies: string[];
   min24hQuoteVolumeUsd: Decimal;
   max24hQuoteVolumeUsd?: Decimal;
+  candidateMinVolumeUsd: Decimal;
+  candidateMaxVolumeUsd: Decimal;
+  candidateVenueCount: number;
+  candidateMaxTickerAgeMs: number;
   universeRefreshMs: number;
   scanIntervalHotMs: number;
   scanIntervalTop100Ms: number;
@@ -294,6 +298,31 @@ export function loadConfig(path = 'config/default.toml'): AppConfig {
       `monitor_only_venues must be a subset of enabled_venues: ${unknownMonitorOnly.join(',')}`,
     );
   }
+  const min24hQuoteVolumeUsd = decimalValue(scanner, 'min_24h_quote_volume_usd', '1000000');
+  const candidateMinVolumeUsd =
+    scanner.candidate_min_volume_usd === undefined
+      ? min24hQuoteVolumeUsd
+      : decimalValue(scanner, 'candidate_min_volume_usd', '0');
+  const candidateMaxVolumeUsd = decimalValue(scanner, 'candidate_max_volume_usd', '0');
+  if (candidateMinVolumeUsd.lt(0)) {
+    throw new Error('config value candidate_min_volume_usd must be greater than or equal to zero');
+  }
+  if (candidateMaxVolumeUsd.lt(0)) {
+    throw new Error('config value candidate_max_volume_usd must be greater than or equal to zero');
+  }
+  if (candidateMaxVolumeUsd.gt(0) && candidateMaxVolumeUsd.lt(candidateMinVolumeUsd)) {
+    throw new Error(
+      'config value candidate_max_volume_usd must be greater than or equal to candidate_min_volume_usd',
+    );
+  }
+  const candidateVenueCount = Math.max(
+    2,
+    Math.floor(numberValue(scanner, 'candidate_venue_count', 2)),
+  );
+  const candidateMaxTickerAgeMs = Math.max(
+    0,
+    Math.floor(numberValue(scanner, 'candidate_max_ticker_age_ms', 900_000)),
+  );
   const config: AppConfig = {
     scanner: {
       enabledVenues,
@@ -302,10 +331,14 @@ export function loadConfig(path = 'config/default.toml'): AppConfig {
       assetUniverseMode,
       maxBaseAssets: numberValue(scanner, 'max_base_assets', 100),
       quoteCurrencies,
-      min24hQuoteVolumeUsd: decimalValue(scanner, 'min_24h_quote_volume_usd', '1000000'),
+      min24hQuoteVolumeUsd,
       ...(scanner.max_24h_quote_volume_usd !== undefined
         ? { max24hQuoteVolumeUsd: decimalValue(scanner, 'max_24h_quote_volume_usd', '0') }
         : {}),
+      candidateMinVolumeUsd,
+      candidateMaxVolumeUsd,
+      candidateVenueCount,
+      candidateMaxTickerAgeMs,
       universeRefreshMs: numberValue(scanner, 'universe_refresh_ms', 3_600_000),
       scanIntervalHotMs: numberValue(scanner, 'scan_interval_hot_ms', 30_000),
       scanIntervalTop100Ms: numberValue(scanner, 'scan_interval_top100_ms', 120_000),

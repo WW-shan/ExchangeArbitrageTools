@@ -13,11 +13,15 @@ quote_currency = "USDT"
 # Keep the first live batch narrow. Use config/discovery.toml for read-only
 # volume-ranked opportunity discovery.
 asset_universe_mode = "auto_candidate"
-# WARD is the only live candidate. The 6-day 1m Gate/Bitget backtest showed
-# the highest repeatable executable frequency and the deepest two-sided book.
+# WARD remains a seed fallback while the candidate pool is biased toward
+# lower-volume shared pairs.
 base_assets = ["WARD"]
 quote_currencies = ["USDT"]
-max_base_assets = 1
+max_base_assets = 20
+candidate_max_volume_usd = '20000000'
+candidate_min_volume_usd = '0'
+candidate_venue_count = 2
+candidate_max_ticker_age_ms = 900000
 fetch_concurrency = 4
 scan_interval_hot_ms = 30000
 scan_interval_top100_ms = 120000

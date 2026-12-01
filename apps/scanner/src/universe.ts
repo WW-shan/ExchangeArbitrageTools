@@ -98,7 +98,9 @@ export interface AutoCandidateUniverseOptions {
   quoteCurrencies: readonly string[];
   maxBaseAssets: number;
   minQuoteVolumeUsd: Decimal;
-  /** Explicit assets are a seed/fallback whitelist, never a permanent filter. */
+  /** Optional 24h quote-volume ceiling. Zero or omitted means no ceiling. */
+  maxQuoteVolumeUsd?: Decimal;
+  /** Explicit assets are fallback slots, never a permanent filter. */
   seedBaseAssets?: readonly string[];
   minVenueCount?: number;
   maxTickerAgeMs?: number;
@@ -121,21 +123,23 @@ function autoCandidateTier(rank: number): 'top100' | 'top500' {
 }
 
 /**
- * Rank shared bases across venues by executable volume. Unlike
- * buildMarketUniverse, this deliberately does not filter to the configured
- * seed list: seeds are only added when the volume ranking cannot fill the
- * requested slots. A new high-volume listing therefore enters the universe
- * without a config change.
+ * Rank shared bases across venues inside the candidate volume band. Explicit
+ * seeds are only added when the volume ranking cannot fill the requested
+ * slots, so new listings can enter without a config change.
  */
 export function buildAutoCandidateUniverse(
   options: AutoCandidateUniverseOptions,
 ): MarketUniverseEntry[] {
   const quotes = new Set(options.quoteCurrencies.map((quote) => quote.trim().toUpperCase()));
-  const seeds = new Set(
-    (options.seedBaseAssets ?? []).map((base) => base.trim().toUpperCase()).filter(Boolean),
-  );
   const minVenueCount = Math.max(2, options.minVenueCount ?? 2);
   const maxTickerAgeMs = Math.max(0, options.maxTickerAgeMs ?? 15 * 60 * 1000);
+  const maxQuoteVolumeUsd = options.maxQuoteVolumeUsd ?? new Decimal(0);
+  if (maxQuoteVolumeUsd.lt(0)) {
+    throw new Error('maxQuoteVolumeUsd must be greater than or equal to zero');
+  }
+  if (maxQuoteVolumeUsd.gt(0) && maxQuoteVolumeUsd.lt(options.minQuoteVolumeUsd)) {
+    throw new Error('maxQuoteVolumeUsd must be greater than or equal to minQuoteVolumeUsd');
+  }
   const now = options.now ?? Date.now();
   const groups = new Map<string, AutoCandidateGroup>();
 
@@ -166,12 +170,14 @@ export function buildAutoCandidateUniverse(
     .map((group) => {
       const venues = [...group.byVenue.values()];
       const minVolume = Decimal.min(...venues.map((venue) => venue.quoteVolume));
+      const maxVolume = Decimal.max(...venues.map((venue) => venue.quoteVolume));
       const totalVolume = venues.reduce(
         (sum, venue) => sum.plus(venue.quoteVolume),
         new Decimal(0),
       );
-      return { group, minVolume, totalVolume };
+      return { group, minVolume, maxVolume, totalVolume };
     })
+    .filter((candidate) => maxQuoteVolumeUsd.eq(0) || candidate.maxVolume.lte(maxQuoteVolumeUsd))
     .sort((left, right) => {
       const min = right.minVolume.comparedTo(left.minVolume);
       if (min !== 0) return min;
@@ -182,22 +188,18 @@ export function buildAutoCandidateUniverse(
 
   const maxBaseAssets = Math.max(0, options.maxBaseAssets);
   const selected = ranked.slice(0, maxBaseAssets);
-  if (selected.length < maxBaseAssets && seeds.size > 0) {
-    for (const group of groups.values()) {
-      if (selected.length >= maxBaseAssets) break;
-      if (!seeds.has(group.base)) continue;
-      if (group.byVenue.size < minVenueCount) continue;
-      if (
-        selected.some((row) => row.group.base === group.base && row.group.quote === group.quote)
-      ) {
-        continue;
+  const selectedKeys = new Set(selected.map((row) => `${row.group.quote}|${row.group.base}`));
+  if (selected.length < maxBaseAssets) {
+    for (const rawSeed of options.seedBaseAssets ?? []) {
+      const seed = rawSeed.trim().toUpperCase();
+      if (!seed) continue;
+      for (const row of ranked) {
+        if (selected.length >= maxBaseAssets) break;
+        const key = `${row.group.quote}|${row.group.base}`;
+        if (row.group.base !== seed || selectedKeys.has(key)) continue;
+        selectedKeys.add(key);
+        selected.push(row);
       }
-      const venues = [...group.byVenue.values()];
-      selected.push({
-        group,
-        minVolume: Decimal.min(...venues.map((venue) => venue.quoteVolume)),
-        totalVolume: venues.reduce((sum, venue) => sum.plus(venue.quoteVolume), new Decimal(0)),
-      });
     }
   }
 

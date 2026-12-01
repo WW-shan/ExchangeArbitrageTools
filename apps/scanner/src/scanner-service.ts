@@ -148,6 +148,10 @@ export interface ScannerServiceOptions {
   maxBaseAssets?: number;
   quoteCurrencies?: string[];
   min24hQuoteVolumeUsd?: Decimal;
+  candidateMinVolumeUsd?: Decimal;
+  candidateMaxVolumeUsd?: Decimal;
+  candidateVenueCount?: number;
+  candidateMaxTickerAgeMs?: number;
   universeRefreshMs?: number;
   scanIntervalHotMs?: number;
   scanIntervalTop100Ms?: number;
@@ -242,6 +246,10 @@ export class ScannerService {
   readonly #maxBaseAssets: number;
   readonly #quoteCurrencies: string[];
   readonly #min24hQuoteVolumeUsd: Decimal;
+  readonly #candidateMinVolumeUsd: Decimal;
+  readonly #candidateMaxVolumeUsd: Decimal;
+  readonly #candidateVenueCount: number;
+  readonly #candidateMaxTickerAgeMs: number;
   readonly #universeRefreshMs: number;
   readonly #scanIntervalHotMs: number;
   readonly #scanIntervalTop100Ms: number;
@@ -353,6 +361,13 @@ export class ScannerService {
     this.#maxBaseAssets = options.maxBaseAssets ?? Math.max(1, options.baseAssets.length);
     this.#quoteCurrencies = options.quoteCurrencies ?? [options.quoteCurrency];
     this.#min24hQuoteVolumeUsd = options.min24hQuoteVolumeUsd ?? new Decimal(0);
+    this.#candidateMinVolumeUsd = options.candidateMinVolumeUsd ?? this.#min24hQuoteVolumeUsd;
+    this.#candidateMaxVolumeUsd = options.candidateMaxVolumeUsd ?? new Decimal(0);
+    this.#candidateVenueCount = Math.max(2, Math.floor(options.candidateVenueCount ?? 2));
+    this.#candidateMaxTickerAgeMs = Math.max(
+      0,
+      Math.floor(options.candidateMaxTickerAgeMs ?? 900_000),
+    );
     this.#universeRefreshMs = options.universeRefreshMs ?? 3_600_000;
     this.#scanIntervalHotMs = options.scanIntervalHotMs ?? 0;
     this.#scanIntervalTop100Ms = options.scanIntervalTop100Ms ?? 0;
@@ -1778,8 +1793,11 @@ export class ScannerService {
       venues: inputs,
       quoteCurrencies: this.#quoteCurrencies,
       maxBaseAssets: this.#maxBaseAssets,
-      minQuoteVolumeUsd: this.#min24hQuoteVolumeUsd,
+      minQuoteVolumeUsd: this.#candidateMinVolumeUsd,
+      maxQuoteVolumeUsd: this.#candidateMaxVolumeUsd,
       seedBaseAssets: this.#baseAssets,
+      minVenueCount: this.#candidateVenueCount,
+      maxTickerAgeMs: this.#candidateMaxTickerAgeMs,
       now,
     });
     for (const venue of this.#venues) {
