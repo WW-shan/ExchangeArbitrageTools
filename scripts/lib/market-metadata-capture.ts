@@ -69,11 +69,17 @@ export interface VenueMarketCaptureInput {
 }
 
 export interface ContractEvidence {
-  chain: 'bsc';
+  chain: string;
   contract: string;
   network: string;
   currencyCode: string;
   source: string;
+}
+
+export interface AssetIdentityRequest {
+  unifiedSymbol: string;
+  chain: string;
+  contract: string;
 }
 
 export interface CapturedMarketMetadata {
@@ -113,7 +119,7 @@ export interface ExcludedMarket {
 
 export interface CapturedAssetIdentity {
   unifiedSymbol: string;
-  chain: 'bsc' | typeof UNKNOWN;
+  chain: string | typeof UNKNOWN;
   contract: string | typeof UNKNOWN;
   status: 'VERIFIED' | 'UNKNOWN' | 'CONFLICT';
   evidence: ContractEvidence[];
@@ -137,6 +143,7 @@ export interface MarketMetadataCaptureBundle {
   markets: CapturedMarketMetadata[];
   excludedMarkets: ExcludedMarket[];
   assetIdentities: CapturedAssetIdentity[];
+  identityRequests: AssetIdentityRequest[];
   feeOverrides: {
     source: 'cli';
     makerBps: Record<string, string>;
@@ -188,6 +195,38 @@ export function parseExchangeSymbolAliases(
     }
   }
   return aliases;
+}
+
+export function parseAssetIdentityRequests(rawValues: readonly string[]): AssetIdentityRequest[] {
+  const requests: AssetIdentityRequest[] = [];
+  const seen = new Set<string>();
+  for (const rawValue of rawValues) {
+    for (const entry of rawValue.split(',')) {
+      const text = entry.trim();
+      if (text === '') continue;
+      const equals = text.indexOf('=');
+      if (equals <= 0 || equals === text.length - 1) {
+        throw new Error(`invalid identity ${text}; expected SYMBOL=chain:contract`);
+      }
+      const unifiedSymbol = normalizeSymbol(text.slice(0, equals), `identity ${text} symbol`);
+      const identity = text.slice(equals + 1).trim();
+      const colon = identity.indexOf(':');
+      if (colon <= 0 || colon === identity.length - 1) {
+        throw new Error(`invalid identity ${text}; expected SYMBOL=chain:contract`);
+      }
+      const chain = normalizeChain(identity.slice(0, colon));
+      const contract = normalizeAddress(identity.slice(colon + 1), chain);
+      if (chain === '' || contract === '') {
+        throw new Error(`invalid identity ${text}; expected SYMBOL=chain:contract`);
+      }
+      if (seen.has(unifiedSymbol)) {
+        throw new Error(`duplicate identity request for ${unifiedSymbol}`);
+      }
+      seen.add(unifiedSymbol);
+      requests.push({ unifiedSymbol, chain, contract });
+    }
+  }
+  return requests.sort((left, right) => left.unifiedSymbol.localeCompare(right.unifiedSymbol));
 }
 
 export function parseVenueFeeBps(
@@ -356,18 +395,22 @@ function recordOrUndefined(value: unknown): Record<string, unknown> | undefined 
 function contractFromCurrency(
   currency: CcxtCurrencyLike | undefined,
   venueId: string,
+  requested?: Pick<AssetIdentityRequest, 'chain' | 'contract'>,
 ): ContractEvidence | null {
   if (currency?.networks === undefined || currency.networks === null) return null;
   const currencyCode = String(currency.code ?? currency.id ?? '')
     .trim()
     .toUpperCase();
+  const wantedChain = normalizeChain(requested?.chain ?? 'bsc');
+  const wantedContract =
+    requested === undefined ? null : normalizeAddress(requested.contract, wantedChain);
   for (const [networkKey, network] of Object.entries(currency.networks)) {
     const info = recordOrUndefined(network.info);
     const chainCandidates = [info?.['chain'], network.network, network.id, networkKey];
     const normalizedChains = chainCandidates
       .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
       .map(normalizeChain);
-    if (!normalizedChains.includes('bsc')) continue;
+    if (!normalizedChains.includes(wantedChain)) continue;
     const candidates = [
       network.address,
       info?.['addr'],
@@ -376,10 +419,11 @@ function contractFromCurrency(
     ];
     for (const candidate of candidates) {
       if (typeof candidate !== 'string') continue;
-      const contract = normalizeAddress(candidate, 'bsc');
+      const contract = normalizeAddress(candidate, wantedChain);
       if (!/^0x[0-9a-f]{40}$/.test(contract)) continue;
+      if (wantedContract !== null && contract !== wantedContract) continue;
       return {
-        chain: 'bsc',
+        chain: wantedChain,
         contract,
         network: String(info?.['chain'] ?? network.network ?? networkKey),
         currencyCode,
@@ -396,6 +440,7 @@ function captureOneMarket(input: {
   unifiedSymbol: string;
   precisionMode?: number;
   currency?: CcxtCurrencyLike;
+  identity?: AssetIdentityRequest;
   feeOverrides?: FeeOverrideInput;
 }): CapturedMarketMetadata {
   const market = input.market;
@@ -444,6 +489,10 @@ function captureOneMarket(input: {
   for (const field of REQUIRED_MARKET_FIELDS) {
     if (values[field] === UNKNOWN) issues.push(`missing_${field}`);
   }
+  const contractEvidence = contractFromCurrency(input.currency, input.venueId, input.identity);
+  if (input.identity !== undefined && contractEvidence === null) {
+    issues.push('missing_requested_contract_evidence');
+  }
   return {
     venueId: normalizedVenue(input.venueId),
     marketId: market.id === undefined ? null : String(market.id),
@@ -463,7 +512,7 @@ function captureOneMarket(input: {
       takerBps: accountTakerFeeBps?.toFixed() ?? null,
     },
     effectiveFees,
-    contractEvidence: contractFromCurrency(input.currency, input.venueId),
+    contractEvidence,
     issues,
   };
 }
@@ -474,6 +523,7 @@ export function buildMarketMetadataCapture(input: {
   venues: Readonly<Record<string, VenueMarketCaptureInput>>;
   requestedSymbols: readonly string[] | 'all';
   aliases: readonly ExchangeSymbolAlias[];
+  identityRequests?: readonly AssetIdentityRequest[];
   feeOverrides?: FeeOverrideInput;
 }): MarketMetadataCaptureBundle {
   const normalizeFeeOverrides = (
@@ -512,6 +562,25 @@ export function buildMarketMetadataCapture(input: {
           ),
         ].sort();
   const requestedSet = requested === 'all' ? null : new Set(requested);
+  const identityRequests = (input.identityRequests ?? []).map((request) => {
+    const unifiedSymbol = normalizeSymbol(request.unifiedSymbol, 'identity request symbol');
+    const chain = normalizeChain(request.chain);
+    const contract = normalizeAddress(request.contract, chain);
+    if (chain === '' || contract === '') {
+      throw new Error(`invalid identity request for ${unifiedSymbol}`);
+    }
+    if (requestedSet !== null && !requestedSet.has(unifiedSymbol)) {
+      throw new Error(`identity request symbol is not requested: ${unifiedSymbol}`);
+    }
+    return { unifiedSymbol, chain, contract };
+  });
+  const identityRequestBySymbol = new Map<string, AssetIdentityRequest>();
+  for (const request of identityRequests) {
+    if (identityRequestBySymbol.has(request.unifiedSymbol)) {
+      throw new Error(`duplicate identity request for ${request.unifiedSymbol}`);
+    }
+    identityRequestBySymbol.set(request.unifiedSymbol, request);
+  }
   const aliasesByExact = new Map(
     input.aliases.map((alias) => [
       `${normalizedVenue(alias.venueId)}|${alias.exchangeSymbol.trim().toUpperCase()}`,
@@ -613,6 +682,9 @@ export function buildMarketMetadataCapture(input: {
           ...(currenciesByCode.has(exchangeBase)
             ? { currency: currenciesByCode.get(exchangeBase)! }
             : {}),
+          ...(identityRequestBySymbol.has(unifiedSymbol)
+            ? { identity: identityRequestBySymbol.get(unifiedSymbol)! }
+            : {}),
           ...(feeOverrides.makerBps[venueId] === undefined &&
           feeOverrides.takerBps[venueId] === undefined
             ? {}
@@ -649,9 +721,86 @@ export function buildMarketMetadataCapture(input: {
     }
   }
 
-  const identitySymbols = [...new Set(input.aliases.map((alias) => alias.unifiedSymbol))].sort();
+  const aliasIdentitySymbols = input.aliases.map((alias) => alias.unifiedSymbol);
+  const identitySymbols = [
+    ...new Set([
+      ...aliasIdentitySymbols,
+      ...identityRequests.map((request) => request.unifiedSymbol),
+    ]),
+  ].sort();
+  if (requested !== 'all') {
+    for (const symbol of requested) {
+      if (
+        !identityRequestBySymbol.has(symbol) &&
+        !aliasIdentitySymbols.some((aliasSymbol) => aliasSymbol === symbol)
+      ) {
+        failures.push(`asset_identity_request_missing:${symbol}`);
+      }
+    }
+  }
   const assetIdentities: CapturedAssetIdentity[] = identitySymbols.map((unifiedSymbol) => {
     const related = markets.filter((market) => market.unifiedSymbol === unifiedSymbol);
+    const request = identityRequestBySymbol.get(unifiedSymbol);
+    const evidence = related
+      .map((market) => market.contractEvidence)
+      .filter((value): value is ContractEvidence => value !== null);
+    if (related.length === 0) {
+      failures.push(`identity_market_missing:${unifiedSymbol}`);
+      return {
+        unifiedSymbol,
+        chain: UNKNOWN,
+        contract: UNKNOWN,
+        status: 'UNKNOWN',
+        evidence: [],
+        source: 'ccxt currency networks',
+      };
+    }
+    const missingVenues = Object.keys(input.venues)
+      .map(normalizedVenue)
+      .filter((venueId) => !related.some((market) => market.venueId === venueId));
+    if (missingVenues.length > 0) {
+      failures.push(
+        `identity_venue_evidence_missing:${unifiedSymbol}:${missingVenues.sort().join('+')}`,
+      );
+    }
+    if (request !== undefined) {
+      for (const market of related) {
+        const marketEvidence = market.contractEvidence;
+        if (
+          marketEvidence === null ||
+          marketEvidence.chain !== request.chain ||
+          marketEvidence.contract !== request.contract
+        ) {
+          failures.push(
+            `identity_evidence_mismatch:${unifiedSymbol}:${market.venueId}:${marketEvidence?.chain ?? UNKNOWN}:${marketEvidence?.contract ?? UNKNOWN}`,
+          );
+        }
+      }
+      const mismatch = related.some(
+        (market) =>
+          market.contractEvidence === null ||
+          market.contractEvidence.chain !== request.chain ||
+          market.contractEvidence.contract !== request.contract,
+      );
+      if (mismatch || missingVenues.length > 0) {
+        return {
+          unifiedSymbol,
+          chain: request.chain,
+          contract: request.contract,
+          status: 'UNKNOWN',
+          evidence,
+          source: 'explicit identity request; incomplete venue evidence',
+        };
+      }
+      return {
+        unifiedSymbol,
+        chain: request.chain,
+        contract: request.contract,
+        status: 'VERIFIED',
+        evidence,
+        source: 'ccxt:loadMarkets:currencies[].networks[].info (explicit chain+contract)',
+      };
+    }
     const contracts = new Set(
       related
         .map((market) => market.contractEvidence?.contract)
@@ -664,9 +813,7 @@ export function buildMarketMetadataCapture(input: {
         chain: UNKNOWN,
         contract: UNKNOWN,
         status: 'UNKNOWN',
-        evidence: related
-          .map((market) => market.contractEvidence)
-          .filter((value): value is ContractEvidence => value !== null),
+        evidence,
         source: 'ccxt currency networks',
       };
     }
@@ -677,21 +824,29 @@ export function buildMarketMetadataCapture(input: {
         chain: UNKNOWN,
         contract: UNKNOWN,
         status: 'CONFLICT',
-        evidence: related
-          .map((market) => market.contractEvidence)
-          .filter((value): value is ContractEvidence => value !== null),
+        evidence,
+        source: 'ccxt currency networks',
+      };
+    }
+    const chains = new Set(evidence.map((item) => item.chain));
+    if (chains.size !== 1) {
+      failures.push(`conflicting_chain_evidence:${unifiedSymbol}`);
+      return {
+        unifiedSymbol,
+        chain: UNKNOWN,
+        contract: UNKNOWN,
+        status: 'CONFLICT',
+        evidence,
         source: 'ccxt currency networks',
       };
     }
     return {
       unifiedSymbol,
-      chain: 'bsc',
+      chain: [...chains][0]!,
       contract: [...contracts][0]!,
       status: 'VERIFIED',
-      evidence: related
-        .map((market) => market.contractEvidence)
-        .filter((value): value is ContractEvidence => value !== null),
-      source: 'ccxt:loadMarkets:currencies[].networks[].info (BSC/BEP20)',
+      evidence,
+      source: 'ccxt:loadMarkets:currencies[].networks[].info',
     };
   });
 
@@ -730,6 +885,7 @@ export function buildMarketMetadataCapture(input: {
         left.exchangeSymbol.localeCompare(right.exchangeSymbol),
     ),
     assetIdentities,
+    identityRequests,
     feeOverrides: {
       source: 'cli',
       ...feeOverrides,

@@ -3,6 +3,7 @@ import { dirname, resolve } from 'node:path';
 import ccxt, { type Exchange } from 'ccxt';
 import {
   buildMarketMetadataCapture,
+  parseAssetIdentityRequests,
   parseExchangeSymbolAliases,
   parseVenueFeeBps,
   type CcxtCurrencyLike,
@@ -91,6 +92,7 @@ async function main(): Promise<void> {
   const venues = parseVenues(stringArg(args, '--venues', 'gateio,bitget'));
   const requestedSymbols = parseSymbols(stringArg(args, '--symbols', 'HOLD/USDT'));
   const aliases = parseExchangeSymbolAliases(optionValues(args, '--alias'), venues);
+  const identityRequests = parseAssetIdentityRequests(optionValues(args, '--identity'));
   const feeOverrides = {
     makerBps: parseVenueFeeBps(optionValues(args, '--maker-fees'), venues, 'maker fee'),
     takerBps: parseVenueFeeBps(optionValues(args, '--taker-fees'), venues, 'taker fee'),
@@ -128,6 +130,7 @@ async function main(): Promise<void> {
     venues: venueInputs,
     requestedSymbols,
     aliases,
+    identityRequests,
     feeOverrides,
   });
   mkdirSync(dirname(outputPath), { recursive: true });
@@ -138,6 +141,7 @@ async function main(): Promise<void> {
     output: outputPath,
     requestedSymbols: bundle.requestedSymbols,
     aliases: bundle.aliases,
+    identityRequests: bundle.identityRequests,
     assetIdentities: bundle.assetIdentities,
     feeOverrides: bundle.feeOverrides,
     markets: bundle.markets.map((market) => ({
@@ -153,6 +157,7 @@ async function main(): Promise<void> {
       publicFees: market.publicFees,
       accountFees: market.accountFees,
       effectiveFees: market.effectiveFees,
+      contractEvidence: market.contractEvidence,
     })),
     excludedMarkets: bundle.excludedMarkets,
     validation: bundle.validation,
