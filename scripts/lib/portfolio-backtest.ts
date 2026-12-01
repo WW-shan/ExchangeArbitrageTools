@@ -85,6 +85,7 @@ export interface PortfolioBatch {
 }
 
 export interface PortfolioEquityPoint {
+  kind: 'initial' | 'mark';
   at: number;
   venues: Record<PortfolioVenueId, PortfolioVenueBalance>;
   totalUsdt: Decimal;
@@ -93,6 +94,16 @@ export interface PortfolioEquityPoint {
   realizedPnlUsd: Decimal;
   unrealizedPnlUsd: Decimal;
   drawdownUsd: Decimal;
+}
+
+export interface PortfolioEquityCurveSampling {
+  totalPoints: number;
+  sampledPoints: number;
+  backgroundBuckets: number;
+  batchPoints: number;
+  omittedBackgroundPoints: number;
+  maxEquityPoints: number;
+  truncated: boolean;
 }
 
 export interface PortfolioBacktestResult {
@@ -109,6 +120,7 @@ export interface PortfolioBacktestResult {
   totalPnlUsd: Decimal;
   maxDrawdownUsd: Decimal;
   equityCurve: PortfolioEquityPoint[];
+  equityCurveSampling: PortfolioEquityCurveSampling;
 }
 
 type MutableVenueState = PortfolioVenueBalance;
@@ -694,6 +706,101 @@ function liquidationMark(input: {
   };
 }
 
+function sameEquitySnapshot(left: PortfolioEquityPoint, right: PortfolioEquityPoint): boolean {
+  return (
+    left.equityUsd.eq(right.equityUsd) &&
+    left.totalUsdt.eq(right.totalUsdt) &&
+    left.totalBase.eq(right.totalBase) &&
+    left.realizedPnlUsd.eq(right.realizedPnlUsd)
+  );
+}
+
+interface BackgroundEquityBucket {
+  min: PortfolioEquityPoint | null;
+  max: PortfolioEquityPoint | null;
+}
+
+function updateBackgroundBucket(bucket: BackgroundEquityBucket, point: PortfolioEquityPoint): void {
+  if (bucket.min === null || point.equityUsd.lt(bucket.min.equityUsd)) bucket.min = point;
+  if (bucket.max === null || point.equityUsd.gt(bucket.max.equityUsd)) bucket.max = point;
+}
+
+function sampleEquityCurve(input: {
+  initialPoint: PortfolioEquityPoint;
+  finalPoint: PortfolioEquityPoint;
+  batchPoints: ReadonlyMap<number, PortfolioEquityPoint>;
+  backgroundBuckets: readonly BackgroundEquityBucket[];
+  backgroundPointCount: number;
+  maxEquityPoints: number;
+}): { equityCurve: PortfolioEquityPoint[]; equityCurveSampling: PortfolioEquityCurveSampling } {
+  const mandatoryByTimestamp = new Map<number, PortfolioEquityPoint>();
+  mandatoryByTimestamp.set(input.initialPoint.at, input.initialPoint);
+  for (const point of input.batchPoints.values()) {
+    const existing = mandatoryByTimestamp.get(point.at);
+    if (existing === undefined || !sameEquitySnapshot(existing, point)) {
+      mandatoryByTimestamp.set(point.at, point);
+    }
+  }
+  const existingFinal = mandatoryByTimestamp.get(input.finalPoint.at);
+  if (existingFinal === undefined || !sameEquitySnapshot(existingFinal, input.finalPoint)) {
+    mandatoryByTimestamp.set(input.finalPoint.at, input.finalPoint);
+  }
+
+  const backgroundBudget = Math.max(0, input.maxEquityPoints - mandatoryByTimestamp.size);
+  const selectedByTimestamp = new Map<number, PortfolioEquityPoint>();
+  const bucketIndexByTimestamp = new Map<number, number>();
+  for (let index = 0; index < input.backgroundBuckets.length; index += 1) {
+    const bucket = input.backgroundBuckets[index]!;
+    for (const point of [bucket.min, bucket.max]) {
+      if (point === null) continue;
+      selectedByTimestamp.set(point.at, point);
+      bucketIndexByTimestamp.set(point.at, index);
+    }
+  }
+
+  if (selectedByTimestamp.size > backgroundBudget) {
+    const nonEmptyBackgroundPoints = [...selectedByTimestamp.values()];
+    const globalMin = nonEmptyBackgroundPoints.reduce((best, point) =>
+      point.equityUsd.lt(best.equityUsd) ? point : best,
+    );
+    const globalMax = nonEmptyBackgroundPoints.reduce((best, point) =>
+      point.equityUsd.gt(best.equityUsd) ? point : best,
+    );
+    const protectedTimestamps = new Set<number>([globalMin.at]);
+    if (backgroundBudget >= 2) protectedTimestamps.add(globalMax.at);
+    const removable = [...selectedByTimestamp.values()]
+      .filter((point) => !protectedTimestamps.has(point.at))
+      .sort((left, right) => right.at - left.at);
+    while (selectedByTimestamp.size > backgroundBudget && removable.length > 0) {
+      selectedByTimestamp.delete(removable.pop()!.at);
+    }
+  }
+
+  const selectedBackground = [...selectedByTimestamp.values()].sort(
+    (left, right) => left.at - right.at,
+  );
+  const sampledByTimestamp = new Map<number, PortfolioEquityPoint>(mandatoryByTimestamp);
+  for (const point of selectedBackground) sampledByTimestamp.set(point.at, point);
+  const equityCurve = [...sampledByTimestamp.values()].sort((left, right) => left.at - right.at);
+  const uniqueMandatoryPoints = mandatoryByTimestamp.size;
+  const totalPoints = uniqueMandatoryPoints + input.backgroundPointCount;
+  const omittedBackgroundPoints = input.backgroundPointCount - selectedBackground.length;
+  return {
+    equityCurve,
+    equityCurveSampling: {
+      totalPoints,
+      sampledPoints: equityCurve.length,
+      backgroundBuckets: new Set(
+        selectedBackground.map((point) => bucketIndexByTimestamp.get(point.at)!),
+      ).size,
+      batchPoints: input.batchPoints.size,
+      omittedBackgroundPoints,
+      maxEquityPoints: input.maxEquityPoints,
+      truncated: omittedBackgroundPoints > 0,
+    },
+  };
+}
+
 export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBacktestResult {
   validateInput(input);
   const symbol = input.symbol.trim().toUpperCase();
@@ -705,8 +812,6 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
   const usedBooks = new Set<string>();
   const batches: PortfolioBatch[] = [];
   const rejectionReasons: Record<string, number> = {};
-  const equityCurve: PortfolioEquityPoint[] = [];
-  const equityTimes = new Set<number>();
   const maxEquityPoints = input.maxEquityPoints ?? 1000;
   if (!Number.isInteger(maxEquityPoints) || maxEquityPoints < 2) {
     throw new Error('maxEquityPoints must be an integer >= 2');
@@ -715,18 +820,54 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
     .plus(states.gateio.costBasisUsd)
     .plus(states.bitget.usdt)
     .plus(states.bitget.costBasisUsd);
+  const bookTimes = [...books.gateio, ...books.bitget].map((book) => book.fetchedAt);
+  const initialAt = bookTimes.length > 0 ? Math.min(...bookTimes) : 0;
+  const backgroundStartAt = initialAt;
+  const backgroundEndAt = Math.max(
+    initialAt,
+    ...bookTimes,
+    input.exitBooks?.gateio?.fetchedAt ?? initialAt,
+    input.exitBooks?.bitget?.fetchedAt ?? initialAt,
+  );
+  const backgroundBucketCount = Math.max(1, Math.floor(maxEquityPoints / 2));
+  const backgroundBuckets: BackgroundEquityBucket[] = Array.from(
+    { length: backgroundBucketCount },
+    () => ({ min: null, max: null }),
+  );
+  const batchPoints = new Map<number, PortfolioEquityPoint>();
+  let backgroundPointCount = 0;
   let realizedPnlUsd = ZERO;
   let peakEquityUsd = initialEquityUsd;
   let maxDrawdownUsd = ZERO;
   let pendingExecution: PendingExecution | undefined;
   let pendingHedge: PendingHedge | undefined;
   let openUnhedgedBatch: PortfolioBatch | undefined;
+  let lastBackgroundAt: number | undefined;
 
   const reject = (reason: string): void => {
     rejectionReasons[reason] = (rejectionReasons[reason] ?? 0) + 1;
   };
 
-  const recordEquity = (at: number, exit = false): PortfolioEquityPoint => {
+  const initialPoint: PortfolioEquityPoint = {
+    kind: 'initial',
+    at: initialAt,
+    venues: {
+      gateio: { ...states.gateio },
+      bitget: { ...states.bitget },
+    },
+    totalUsdt: states.gateio.usdt.plus(states.bitget.usdt),
+    totalBase: states.gateio.base.plus(states.bitget.base),
+    equityUsd: initialEquityUsd,
+    realizedPnlUsd: ZERO,
+    unrealizedPnlUsd: ZERO,
+    drawdownUsd: ZERO,
+  };
+
+  const recordEquity = (
+    at: number,
+    category: 'batch' | 'background' | 'final' = 'background',
+    exit = false,
+  ): PortfolioEquityPoint => {
     const mark = liquidationMark({
       states,
       books,
@@ -736,6 +877,7 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
     });
     const drawdownUsd = maxDecimal(ZERO, peakEquityUsd.minus(mark.totalEquityUsd));
     const point: PortfolioEquityPoint = {
+      kind: 'mark',
       at,
       venues: mark.venues,
       totalUsdt: mark.totalUsdt,
@@ -747,22 +889,19 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
     };
     peakEquityUsd = maxDecimal(peakEquityUsd, point.equityUsd);
     maxDrawdownUsd = maxDecimal(maxDrawdownUsd, point.drawdownUsd);
-    equityCurve.push(point);
-    equityTimes.add(at);
-    if (equityCurve.length > maxEquityPoints) {
-      const sampled: PortfolioEquityPoint[] = [];
-      for (const point of equityCurve) {
-        if (batches.some((batch) => batch.executedAt === point.at || batch.closedAt === point.at)) {
-          sampled.push(point);
-        }
-      }
-      for (let index = 0; index < maxEquityPoints - 1; index += 1) {
-        const sourceIndex = Math.floor((index * (equityCurve.length - 1)) / (maxEquityPoints - 1));
-        const point = equityCurve[sourceIndex]!;
-        if (!sampled.includes(point)) sampled.push(point);
-      }
-      sampled.sort((left, right) => left.at - right.at);
-      equityCurve.splice(0, equityCurve.length, ...sampled);
+    if (category === 'batch') {
+      batchPoints.set(at, point);
+    } else if (category === 'background') {
+      backgroundPointCount += 1;
+      const span = backgroundEndAt - backgroundStartAt;
+      const bucketIndex =
+        span <= 0
+          ? 0
+          : Math.min(
+              backgroundBucketCount - 1,
+              Math.max(0, Math.floor(((at - backgroundStartAt) * backgroundBucketCount) / span)),
+            );
+      updateBackgroundBucket(backgroundBuckets[bucketIndex]!, point);
     }
     return point;
   };
@@ -840,13 +979,13 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
       batch.closedAt = pending.at;
       batch.netPnlUsd = plan.netPnlUsd;
       batch.netBps = plan.netBps;
-      recordEquity(pending.at);
+      recordEquity(pending.at, 'batch');
       return;
     }
 
     if (failedLeg === 'sell') {
       batch.residualBaseAmount = batch.buyBaseNetAmount;
-      recordEquity(pending.at);
+      recordEquity(pending.at, 'batch');
       const hedgeBook = books[pending.direction.buyVenueId].find(
         (book) =>
           book.fetchedAt > pending.at &&
@@ -861,7 +1000,7 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
     }
 
     batch.baseShortfallAmount = plan.plannedBaseAmount;
-    recordEquity(pending.at);
+    recordEquity(pending.at, 'batch');
     const hedgeBook = books[pending.direction.sellVenueId].find(
       (book) =>
         book.fetchedAt > pending.at &&
@@ -962,7 +1101,7 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
         : sell.baseAmount.gt(0)
           ? 'hedged_partial'
           : 'unhedged';
-      recordEquity(pending.book.fetchedAt);
+      recordEquity(pending.book.fetchedAt, 'batch');
       return;
     }
 
@@ -992,7 +1131,7 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
       : batch.hedgeBaseAmount.gt(0)
         ? 'hedged_partial'
         : 'unhedged';
-    recordEquity(pending.book.fetchedAt);
+    recordEquity(pending.book.fetchedAt, 'batch');
   };
 
   const decisionEvents: DecisionEvent[] = strictJoinBooks(
@@ -1026,6 +1165,10 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
     }
     if (nextDecision === undefined) break;
     decisionIndex += 1;
+    if (lastBackgroundAt !== nextDecision.decisionTime) {
+      recordEquity(nextDecision.decisionTime, 'background');
+      lastBackgroundAt = nextDecision.decisionTime;
+    }
     if (pendingExecution || pendingHedge || openUnhedgedBatch) {
       reject('batch_in_progress');
       continue;
@@ -1061,11 +1204,19 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
     feeBps: input.feeBps,
     ...(input.exitBooks !== undefined ? { exitBooks: input.exitBooks } : {}),
   });
-  const finalPoint = recordEquity(endTime, true);
+  const finalPoint = recordEquity(endTime, 'final', true);
   const totalCostBasis = finalMark.venues.gateio.costBasisUsd.plus(
     finalMark.venues.bitget.costBasisUsd,
   );
   const unrealizedPnlUsd = finalMark.totalLiquidationValueUsd.minus(totalCostBasis);
+  const sampled = sampleEquityCurve({
+    initialPoint,
+    finalPoint,
+    batchPoints,
+    backgroundBuckets,
+    backgroundPointCount,
+    maxEquityPoints,
+  });
   return {
     symbol,
     initialEquityUsd,
@@ -1079,6 +1230,7 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
     unrealizedPnlUsd,
     totalPnlUsd: finalPoint.equityUsd.minus(initialEquityUsd),
     maxDrawdownUsd,
-    equityCurve,
+    equityCurve: sampled.equityCurve,
+    equityCurveSampling: sampled.equityCurveSampling,
   };
 }

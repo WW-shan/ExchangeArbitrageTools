@@ -8,6 +8,7 @@ import {
   runPortfolioBacktest,
   type PortfolioBacktestResult,
   type PortfolioBatch,
+  type PortfolioEquityCurveSampling,
   type PortfolioEquityPoint,
   type PortfolioMarketConstraints,
   type PortfolioVenueBalance,
@@ -41,6 +42,7 @@ export interface PortfolioCliOptions {
   minNetBps: Decimal;
   trainFraction: number;
   notionalCapUsd: Decimal;
+  maxEquityPoints: number;
   initialUsdt: Record<PortfolioVenueId, Decimal>;
   initialBase: Record<PortfolioVenueId, Decimal>;
   initialCostUsd: Record<PortfolioVenueId, Decimal>;
@@ -282,6 +284,14 @@ export function parsePortfolioCliArgs(argv: readonly string[]): PortfolioCliOpti
       optionValue(args, '--notional-cap-usd') ?? '20',
       '--notional-cap-usd',
     ),
+    maxEquityPoints: (() => {
+      const value = parsePositiveInteger(
+        optionValue(args, '--max-equity-points') ?? '1000',
+        '--max-equity-points',
+      );
+      if (value < 2) throw new Error('--max-equity-points must be at least 2');
+      return value;
+    })(),
     initialUsdt: completeVenueAmounts(
       parseVenueAmounts(
         optionValue(args, '--initial-usdt') ?? DEFAULT_INITIAL_AMOUNTS,
@@ -869,6 +879,7 @@ export function runSymbolSplit(input: {
       maxGapMs: input.options.maxGapMs,
       minNetBps: input.options.minNetBps,
       notionalCapUsd: input.options.notionalCapUsd,
+      maxEquityPoints: input.options.maxEquityPoints,
       ...(input.options.singleLegFailure !== undefined
         ? { singleLegFailure: input.options.singleLegFailure }
         : {}),
@@ -1099,14 +1110,24 @@ export interface SerializedPortfolioSplit {
   finalUnliquidatableBase: Record<PortfolioVenueId, number>;
   batches: SerializedPortfolioBatch[];
   equityCurve: SerializedEquityPoint[];
+  equityCurveSampling: PortfolioEquityCurveSampling;
   buyHoldBenchmark?: {
-    initialEquityUsd: number;
-    finalEquityUsd: number;
-    totalPnlUsd: number;
-    strategyGainVsBuyHoldUsd: number;
-    strategyBeatsBuyHold: boolean;
+    initialEquityUsd: number | null;
+    finalEquityUsd: number | null;
+    totalPnlUsd: number | null;
+    strategyGainVsBuyHoldUsd: number | null;
+    strategyBeatsBuyHold: boolean | null;
     complete: boolean;
+    initialComplete: boolean;
+    finalComplete: boolean;
+    strategyFirstAt: number | null;
+    strategyLastAt: number | null;
+    baselineFirstAt: number | null;
+    baselineLastAt: number | null;
+    baselineFirstKnownAt: number | null;
+    baselineLastKnownAt: number | null;
     missingBaselineTimestamps: number[];
+    incompleteReasons: string[];
   };
   benchmarkCurve?: Array<{
     at: number;
@@ -1124,9 +1145,9 @@ function serializeVenueBalance(balance: PortfolioVenueBalance): SerializedVenueB
   };
 }
 
-function serializePoint(point: PortfolioEquityPoint, kind: 'mark'): SerializedEquityPoint {
+function serializePoint(point: PortfolioEquityPoint): SerializedEquityPoint {
   return {
-    kind,
+    kind: point.kind,
     at: point.at,
     venues: {
       gateio: serializeVenueBalance(point.venues.gateio),
@@ -1138,29 +1159,6 @@ function serializePoint(point: PortfolioEquityPoint, kind: 'mark'): SerializedEq
     realizedPnlUsd: numberJson(point.realizedPnlUsd),
     unrealizedPnlUsd: numberJson(point.unrealizedPnlUsd),
     drawdownUsd: numberJson(point.drawdownUsd),
-  };
-}
-
-function serializeInitialPoint(
-  result: PortfolioBacktestResult,
-  balances: Record<PortfolioVenueId, PortfolioVenueBalance>,
-  at: number,
-): SerializedEquityPoint {
-  const totalUsdt = balances.gateio.usdt.plus(balances.bitget.usdt);
-  const totalBase = balances.gateio.base.plus(balances.bitget.base);
-  return {
-    kind: 'initial',
-    at,
-    venues: {
-      gateio: serializeVenueBalance(balances.gateio),
-      bitget: serializeVenueBalance(balances.bitget),
-    },
-    totalUsdt: numberJson(totalUsdt),
-    totalBase: numberJson(totalBase),
-    equityUsd: numberJson(result.initialEquityUsd),
-    realizedPnlUsd: 0,
-    unrealizedPnlUsd: 0,
-    drawdownUsd: 0,
   };
 }
 
@@ -1239,30 +1237,65 @@ export function serializePortfolioSplit(input: {
   observations: { total: number; gateio: number; bitget: number };
   fees: Readonly<Record<PortfolioVenueId, Decimal>>;
   books?: Readonly<Record<PortfolioVenueId, readonly TickBook[]>>;
+  exitBooks?: Readonly<Partial<Record<PortfolioVenueId, TickBook>>>;
 }): SerializedPortfolioSplit {
   const statusCounts: Record<string, number> = {};
   for (const batch of input.result.batches) {
     statusCounts[batch.status] = (statusCounts[batch.status] ?? 0) + 1;
   }
-  const at = input.start ?? input.result.equityCurve[0]?.at ?? 0;
+  const firstPoint = input.result.equityCurve[0];
+  const at = input.start ?? firstPoint?.at ?? 0;
+
+  const serializedCurveByTimestamp = new Map<number, SerializedEquityPoint>();
+  for (const point of input.result.equityCurve) {
+    const normalized =
+      point.kind === 'initial' && input.start !== null ? { ...point, at: input.start } : point;
+    const serialized = serializePoint(normalized);
+    const existing = serializedCurveByTimestamp.get(serialized.at);
+    if (existing === undefined || serialized.kind === 'initial') {
+      serializedCurveByTimestamp.set(serialized.at, serialized);
+    }
+  }
+  const equityCurve = [...serializedCurveByTimestamp.values()].sort(
+    (left, right) => left.at - right.at,
+  );
+  if (equityCurve.length !== input.result.equityCurveSampling.sampledPoints) {
+    throw new Error(
+      `serialized equity curve length ${equityCurve.length} does not match sampledPoints ${input.result.equityCurveSampling.sampledPoints}`,
+    );
+  }
+
+  const strategyByTimestamp = new Map<
+    number,
+    { timestamp: number; equityUsd: Decimal; totalPnlUsd: Decimal }
+  >();
+  strategyByTimestamp.set(at, {
+    timestamp: at,
+    equityUsd: input.result.initialEquityUsd,
+    totalPnlUsd: ZERO,
+  });
+  for (const point of input.result.equityCurve) {
+    if (point.at === at) continue;
+    strategyByTimestamp.set(point.at, {
+      timestamp: point.at,
+      equityUsd: point.equityUsd,
+      totalPnlUsd: point.equityUsd.minus(input.result.initialEquityUsd),
+    });
+  }
+  const strategyPoints = [...strategyByTimestamp.values()].sort(
+    (left, right) => left.timestamp - right.timestamp,
+  );
+
   const benchmark = input.books
     ? comparePortfolioToBuyHold(
-        [
-          {
-            timestamp: at,
-            equityUsd: input.result.initialEquityUsd,
-            totalPnlUsd: ZERO,
-          },
-          ...input.result.equityCurve.map((point) => ({
-            timestamp: point.at,
-            equityUsd: point.equityUsd,
-            totalPnlUsd: point.equityUsd.minus(input.result.initialEquityUsd),
-          })),
-        ],
+        strategyPoints,
         buildBuyAndHoldBenchmark({
           initialInventories: input.initialBalances,
           books: input.books,
           feeBps: input.fees,
+          initialAt: at,
+          timeline: strategyPoints.map((point) => point.timestamp),
+          ...(input.exitBooks !== undefined ? { exitBooks: input.exitBooks } : {}),
         }),
       )
     : undefined;
@@ -1272,20 +1305,67 @@ export function serializePortfolioSplit(input: {
     buyHoldTotalPnlUsd: numberJson(point.baselineTotalPnlUsd),
     strategyGainVsBuyHoldUsd: numberJson(point.strategyGainVsBuyHoldUsd),
   }));
-  const lastBenchmark = benchmarkCurve?.at(-1);
-  const firstBenchmark = benchmarkCurve?.[0];
-  const benchmarkSummary =
-    lastBenchmark && firstBenchmark
-      ? {
-          initialEquityUsd: numberJson(firstBenchmark.buyHoldEquityUsd),
-          finalEquityUsd: numberJson(lastBenchmark.buyHoldEquityUsd),
-          totalPnlUsd: numberJson(lastBenchmark.buyHoldTotalPnlUsd),
-          strategyGainVsBuyHoldUsd: numberJson(lastBenchmark.strategyGainVsBuyHoldUsd),
-          strategyBeatsBuyHold: lastBenchmark.strategyGainVsBuyHoldUsd > 0,
-          complete: benchmark?.complete ?? false,
-          missingBaselineTimestamps: benchmark?.missingBaselineTimestamps ?? [],
+
+  const benchmarkSummary = benchmark
+    ? (() => {
+        const complete =
+          benchmark.complete &&
+          benchmark.initialComplete &&
+          benchmark.finalComplete &&
+          benchmark.strategyFirstAt !== null &&
+          benchmark.strategyLastAt !== null &&
+          benchmark.baselineFirstKnownAt === benchmark.strategyFirstAt &&
+          benchmark.baselineLastKnownAt === benchmark.strategyLastAt;
+        const firstComparison = benchmark.points.find(
+          (point) => point.timestamp === benchmark.strategyFirstAt,
+        );
+        const lastComparison = benchmark.points.find(
+          (point) => point.timestamp === benchmark.strategyLastAt,
+        );
+        if (!complete || firstComparison === undefined || lastComparison === undefined) {
+          return {
+            initialEquityUsd: null,
+            finalEquityUsd: null,
+            totalPnlUsd: null,
+            strategyGainVsBuyHoldUsd: null,
+            strategyBeatsBuyHold: null,
+            complete: false,
+            initialComplete: benchmark.initialComplete,
+            finalComplete: benchmark.finalComplete,
+            strategyFirstAt: benchmark.strategyFirstAt,
+            strategyLastAt: benchmark.strategyLastAt,
+            baselineFirstAt: benchmark.baselineFirstAt,
+            baselineLastAt: benchmark.baselineLastAt,
+            baselineFirstKnownAt: benchmark.baselineFirstKnownAt,
+            baselineLastKnownAt: benchmark.baselineLastKnownAt,
+            missingBaselineTimestamps: benchmark.missingBaselineTimestamps,
+            incompleteReasons:
+              benchmark.incompleteReasons.length > 0
+                ? benchmark.incompleteReasons
+                : ['benchmark_incomplete'],
+          };
         }
-      : undefined;
+        return {
+          initialEquityUsd: numberJson(firstComparison.baselineEquityUsd),
+          finalEquityUsd: numberJson(lastComparison.baselineEquityUsd),
+          totalPnlUsd: numberJson(lastComparison.baselineTotalPnlUsd),
+          strategyGainVsBuyHoldUsd: numberJson(lastComparison.strategyGainVsBuyHoldUsd),
+          strategyBeatsBuyHold: lastComparison.strategyGainVsBuyHoldUsd.gt(0),
+          complete: true,
+          initialComplete: true,
+          finalComplete: true,
+          strategyFirstAt: benchmark.strategyFirstAt,
+          strategyLastAt: benchmark.strategyLastAt,
+          baselineFirstAt: benchmark.baselineFirstAt,
+          baselineLastAt: benchmark.baselineLastAt,
+          baselineFirstKnownAt: benchmark.baselineFirstKnownAt,
+          baselineLastKnownAt: benchmark.baselineLastKnownAt,
+          missingBaselineTimestamps: [],
+          incompleteReasons: [],
+        };
+      })()
+    : undefined;
+
   return {
     start: input.start,
     end: input.end,
@@ -1316,10 +1396,8 @@ export function serializePortfolioSplit(input: {
       bitget: numberJson(input.result.finalUnliquidatableBase.bitget),
     },
     batches: input.result.batches.map((batch) => serializeBatch(input.result!, batch)),
-    equityCurve: [
-      serializeInitialPoint(input.result, input.initialBalances, at),
-      ...input.result.equityCurve.map((point) => serializePoint(point, 'mark')),
-    ],
+    equityCurve,
+    equityCurveSampling: input.result.equityCurveSampling,
     ...(benchmarkSummary ? { buyHoldBenchmark: benchmarkSummary } : {}),
     ...(benchmarkCurve ? { benchmarkCurve } : {}),
   };
@@ -1739,6 +1817,7 @@ const HELP_TEXT = [
   '  --min-net-bps 5                Minimum net edge after fees',
   '  --train-fraction 0.7           Chronological train fraction',
   '  --notional-cap-usd 20          Per-batch notional cap',
+  '  --max-equity-points 1000       Maximum sampled equity points (batch points always kept)',
   '  --fail-sell-batch <N>          Stress: fail sell leg on batch N (per symbol/split)',
   '  --fail-buy-batch <N>           Stress: fail buy leg on batch N (per symbol/split)',
   '',

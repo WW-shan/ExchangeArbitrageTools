@@ -5,7 +5,6 @@ import {
   assessTransferability,
   Decimal,
   canonicalMarketForEvaluation,
-  matchAssetAcrossVenues,
   identitiesForSymbol,
   marketBaseMultiplier,
   normalizeBookForMarket,
@@ -72,6 +71,27 @@ export interface SpotGroup {
   baseSymbols: string[];
   quote: string;
   venues: CanonicalTicker[];
+  identityStatus: AssetIdentityStatus;
+  assetIdentityVerified: boolean;
+  executable: boolean;
+  contract?: AssetContractIdentity;
+  identityReason?: string;
+}
+
+type VerifiedSpotGroup = SpotGroup & {
+  identityStatus: 'verified';
+  assetIdentityVerified: true;
+  executable: true;
+  contract: AssetContractIdentity;
+};
+
+function isVerifiedSpotGroup(group: SpotGroup): group is VerifiedSpotGroup {
+  return (
+    group.identityStatus === 'verified' &&
+    group.assetIdentityVerified &&
+    group.executable &&
+    group.contract !== undefined
+  );
 }
 
 export interface BuildSpotGroupsOptions {
@@ -85,132 +105,437 @@ export interface BuildSpotGroupsOptions {
   currenciesByVenue?: ReadonlyMap<string, readonly CurrencyMetadata[]>;
 }
 
-type AssetToken = { kind: 'contract'; key: string } | { kind: 'symbol'; key: string };
+export type AssetIdentityStatus = 'verified' | 'unknown' | 'ambiguous';
 
-function normalizedContractKeys(currencies: readonly CurrencyMetadata[], base: string): string[] {
-  const currency = currencies.find((entry) => entry.code.trim().toUpperCase() === base);
-  if (!currency) return [];
-  return identitiesForSymbol([currency], base).map((row) => `${row.chain}|${row.address}`);
+export interface AssetContractIdentity {
+  chain: string;
+  address: string;
 }
 
-class DisjointAssetTokens {
-  readonly #parent = new Map<string, string>();
+export interface TickerIdentity {
+  venueId: string;
+  exchangeSymbol: string;
+  base: string;
+  quote: string;
+  identityStatus: AssetIdentityStatus;
+  contracts: AssetContractIdentity[];
+  reason?: string;
+}
 
-  find(token: string): string {
-    const parent = this.#parent.get(token);
-    if (parent === undefined) {
-      this.#parent.set(token, token);
-      return token;
+export interface IdentityParticipant {
+  venueId: string;
+  exchangeSymbol: string;
+  base: string;
+  quote: string;
+  identityStatus: AssetIdentityStatus;
+  contracts: AssetContractIdentity[];
+}
+
+export interface UnknownIdentityPair {
+  kind: 'unknown';
+  base: string;
+  quote: string;
+  leftVenueId: string;
+  leftSymbol: string;
+  rightVenueId: string;
+  rightSymbol: string;
+  left: IdentityParticipant;
+  right: IdentityParticipant;
+  reason: string;
+  reasons: string[];
+}
+
+export interface IdentityConflict {
+  kind: 'different-asset';
+  base: string;
+  quote: string;
+  leftVenueId: string;
+  leftSymbol: string;
+  rightVenueId: string;
+  rightSymbol: string;
+  left: IdentityParticipant;
+  right: IdentityParticipant;
+  reason: string;
+  reasons: string[];
+}
+
+export interface IdentityAmbiguous extends TickerIdentity {
+  identityStatus: 'ambiguous';
+  assetIdentityVerified: false;
+  executable: false;
+}
+
+export interface SpotIdentityAnalysis {
+  verifiedGroups: SpotGroup[];
+  unknownIdentityPairs: UnknownIdentityPair[];
+  identityConflicts: IdentityConflict[];
+  identityAmbiguous: IdentityAmbiguous[];
+  symbolOnlyResearchGroups: SpotGroup[];
+}
+
+function normalizeSymbol(value: string): string {
+  return value.trim().toUpperCase();
+}
+
+function contractIdentityKey(identity: AssetContractIdentity): string {
+  return `${identity.chain}|${identity.address}`;
+}
+
+function contractGroupKey(quote: string, identity: AssetContractIdentity): string {
+  return `contract:${quote}:${identity.chain}:${identity.address}`;
+}
+
+function symbolGroupKey(quote: string, base: string): string {
+  return `symbol:${quote}:${base}`;
+}
+
+function contractsForAsset(
+  currencies: readonly CurrencyMetadata[],
+  base: string,
+): AssetContractIdentity[] {
+  const byKey = new Map<string, AssetContractIdentity>();
+  for (const row of identitiesForSymbol(currencies, normalizeSymbol(base))) {
+    const identity = { chain: row.chain, address: row.address };
+    byKey.set(contractIdentityKey(identity), identity);
+  }
+  return [...byKey.values()].sort(
+    (left, right) =>
+      left.chain.localeCompare(right.chain) || left.address.localeCompare(right.address),
+  );
+}
+
+function tickerIdentityFor(
+  ticker: CanonicalTicker,
+  currencies: readonly CurrencyMetadata[],
+): TickerIdentity {
+  const contracts = contractsForAsset(currencies, ticker.base);
+  if (contracts.length === 0) {
+    return {
+      venueId: ticker.venueId,
+      exchangeSymbol: ticker.exchangeSymbol,
+      base: ticker.base,
+      quote: ticker.quote,
+      identityStatus: 'unknown',
+      contracts,
+      reason: 'no_usable_contract_address',
+    };
+  }
+  if (contracts.length > 1) {
+    return {
+      venueId: ticker.venueId,
+      exchangeSymbol: ticker.exchangeSymbol,
+      base: ticker.base,
+      quote: ticker.quote,
+      identityStatus: 'ambiguous',
+      contracts,
+      reason: 'multiple_normalized_contracts',
+    };
+  }
+  return {
+    venueId: ticker.venueId,
+    exchangeSymbol: ticker.exchangeSymbol,
+    base: ticker.base,
+    quote: ticker.quote,
+    identityStatus: 'verified',
+    contracts,
+  };
+}
+
+function identityParticipant(identity: TickerIdentity): IdentityParticipant {
+  return {
+    venueId: identity.venueId,
+    exchangeSymbol: identity.exchangeSymbol,
+    base: identity.base,
+    quote: identity.quote,
+    identityStatus: identity.identityStatus,
+    contracts: identity.contracts,
+  };
+}
+
+function canonicalSpotTickers(
+  inputs: readonly VenueTickerInput[],
+  options: BuildSpotGroupsOptions,
+): CanonicalTicker[] {
+  const quotes = new Set(options.quotes.map(normalizeSymbol));
+  const perVenue = new Map<string, CanonicalTicker>();
+  for (const input of inputs) {
+    if (input.marketType !== 'spot') continue;
+    if (!quotes.has(normalizeSymbol(input.market.quote))) continue;
+    const ticker = canonicalTickerFrom(input, options.feeOverrides);
+    if (!ticker) continue;
+    if (options.maxTickerAgeMs > 0 && options.now - ticker.timestamp > options.maxTickerAgeMs) {
+      continue;
     }
-    if (parent === token) return token;
-    const root = this.find(parent);
-    this.#parent.set(token, root);
-    return root;
+    if (!volumeAtLeast(ticker.quoteVolume, options.minQuoteVolumeUsd)) continue;
+    if (!volumeAtMost(ticker.quoteVolume, options.maxQuoteVolumeUsd)) continue;
+    const key = `${ticker.venueId}|${ticker.base}|${ticker.quote}`;
+    const existing = perVenue.get(key);
+    perVenue.set(key, existing ? preferredTicker(existing, ticker) : ticker);
   }
-
-  union(left: string, right: string): void {
-    const leftRoot = this.find(left);
-    const rightRoot = this.find(right);
-    if (leftRoot !== rightRoot) this.#parent.set(rightRoot, leftRoot);
-  }
+  return [...perVenue.values()].sort(
+    (left, right) =>
+      left.venueId.localeCompare(right.venueId) ||
+      left.base.localeCompare(right.base) ||
+      left.quote.localeCompare(right.quote),
+  );
 }
 
-function tokenFor(currencies: readonly CurrencyMetadata[], base: string): AssetToken {
-  const currency = currencies.find((entry) => entry.code.trim().toUpperCase() === base);
-  const networks =
-    currency?.networks.filter(
-      (network) => network.address !== undefined && network.address.trim() !== '',
-    ) ?? [];
-  const key = networks
-    .map((network) => `${network.network}|${network.address}`)
-    .sort()
-    .join(',');
-  return key === ''
-    ? { kind: 'symbol', key: `symbol:${base}` }
-    : { kind: 'contract', key: `contracts:${key}` };
+function passesPriceScale(
+  venues: readonly CanonicalTicker[],
+  maxPriceScaleRatio: Decimal | undefined,
+): boolean {
+  if (!maxPriceScaleRatio || maxPriceScaleRatio.lte(1)) return true;
+  const mids = venues.map((venue) => venue.bid.plus(venue.ask).div(2));
+  const minimum = mids.reduce((value, mid) => (mid.lt(value) ? mid : value), mids[0]!);
+  const maximum = mids.reduce((value, mid) => (mid.gt(value) ? mid : value), mids[0]!);
+  return minimum.gt(0) && maximum.div(minimum).lte(maxPriceScaleRatio);
 }
 
+function buildSymbolOnlyGroupsFromCanonical(
+  tickers: readonly CanonicalTicker[],
+  maxPriceScaleRatio: Decimal | undefined,
+): SpotGroup[] {
+  const grouped = new Map<string, { base: string; quote: string; venues: CanonicalTicker[] }>();
+  for (const ticker of tickers) {
+    const key = symbolGroupKey(ticker.quote, ticker.base);
+    const group = grouped.get(key) ?? { base: ticker.base, quote: ticker.quote, venues: [] };
+    group.venues.push(ticker);
+    grouped.set(key, group);
+  }
+  return [...grouped.entries()]
+    .filter(([, group]) => group.venues.length >= 2)
+    .filter(([, group]) => passesPriceScale(group.venues, maxPriceScaleRatio))
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, group]) => ({
+      key,
+      base: group.base,
+      baseSymbols: [group.base],
+      quote: group.quote,
+      venues: group.venues.sort((left, right) => left.venueId.localeCompare(right.venueId)),
+      identityStatus: 'unknown' as const,
+      assetIdentityVerified: false as const,
+      executable: false as const,
+      identityReason: 'symbol_only_research',
+    }));
+}
+
+export function buildSymbolOnlyResearchGroups(
+  inputs: readonly VenueTickerInput[],
+  options: BuildSpotGroupsOptions,
+): SpotGroup[] {
+  const tickers = canonicalSpotTickers(inputs, options).filter(
+    (ticker) =>
+      tickerIdentityFor(ticker, options.currenciesByVenue?.get(ticker.venueId) ?? [])
+        .identityStatus === 'unknown',
+  );
+  return buildSymbolOnlyGroupsFromCanonical(tickers, options.maxPriceScaleRatio);
+}
+
+function verifiedGroupsFromIdentities(
+  identities: readonly TickerIdentity[],
+  tickersByKey: ReadonlyMap<string, CanonicalTicker>,
+  maxPriceScaleRatio: Decimal | undefined,
+): SpotGroup[] {
+  type MutableVenue = { ticker: CanonicalTicker; baseSymbols: Set<string> };
+  type MutableGroup = {
+    key: string;
+    quote: string;
+    contract: AssetContractIdentity;
+    byVenue: Map<string, MutableVenue>;
+  };
+  const grouped = new Map<string, MutableGroup>();
+  for (const identity of identities) {
+    if (identity.identityStatus !== 'verified' || identity.contracts.length !== 1) continue;
+    const contract = identity.contracts[0]!;
+    const ticker = tickersByKey.get(`${identity.venueId}|${identity.exchangeSymbol}`);
+    if (!ticker) continue;
+    const key = contractGroupKey(identity.quote, contract);
+    const group = grouped.get(key) ?? {
+      key,
+      quote: identity.quote,
+      contract,
+      byVenue: new Map<string, MutableVenue>(),
+    };
+    const existing = group.byVenue.get(identity.venueId);
+    if (existing) {
+      existing.ticker = preferredTicker(existing.ticker, ticker);
+      existing.baseSymbols.add(identity.base);
+    } else {
+      group.byVenue.set(identity.venueId, {
+        ticker,
+        baseSymbols: new Set([identity.base]),
+      });
+    }
+    grouped.set(key, group);
+  }
+  return [...grouped.entries()]
+    .filter(([, group]) => group.byVenue.size >= 2)
+    .filter(([, group]) =>
+      passesPriceScale(
+        [...group.byVenue.values()].map((venue) => venue.ticker),
+        maxPriceScaleRatio,
+      ),
+    )
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, group]) => {
+      const baseSymbols = [
+        ...new Set([...group.byVenue.values()].flatMap((venue) => [...venue.baseSymbols])),
+      ].sort();
+      return {
+        key,
+        base: baseSymbols[0]!,
+        baseSymbols,
+        quote: group.quote,
+        venues: [...group.byVenue.values()]
+          .map((venue) => venue.ticker)
+          .sort((left, right) => left.venueId.localeCompare(right.venueId)),
+        identityStatus: 'verified' as const,
+        assetIdentityVerified: true as const,
+        executable: true as const,
+        contract: group.contract,
+      };
+    });
+}
+
+export function buildSpotIdentityAnalysis(
+  inputs: readonly VenueTickerInput[],
+  options: BuildSpotGroupsOptions,
+): SpotIdentityAnalysis {
+  const tickers = canonicalSpotTickers(inputs, options);
+  const tickersByKey = new Map(
+    tickers.map((ticker) => [`${ticker.venueId}|${ticker.exchangeSymbol}`, ticker]),
+  );
+  const identities = tickers.map((ticker) =>
+    tickerIdentityFor(ticker, options.currenciesByVenue?.get(ticker.venueId) ?? []),
+  );
+  const buckets = new Map<string, TickerIdentity[]>();
+  for (const identity of identities) {
+    const key = `${identity.quote}|${identity.base}`;
+    const rows = buckets.get(key) ?? [];
+    rows.push(identity);
+    buckets.set(key, rows);
+  }
+  const unknownIdentityPairs: UnknownIdentityPair[] = [];
+  const identityConflicts: IdentityConflict[] = [];
+  for (const rows of buckets.values()) {
+    rows.sort((left, right) => left.venueId.localeCompare(right.venueId));
+    for (let leftIndex = 0; leftIndex < rows.length; leftIndex += 1) {
+      for (let rightIndex = leftIndex + 1; rightIndex < rows.length; rightIndex += 1) {
+        const left = rows[leftIndex]!;
+        const right = rows[rightIndex]!;
+        if (left.venueId === right.venueId) continue;
+        if (left.identityStatus === 'ambiguous' || right.identityStatus === 'ambiguous') continue;
+        if (left.identityStatus === 'unknown' || right.identityStatus === 'unknown') {
+          const reasons: string[] = [];
+          if (left.identityStatus === 'unknown') {
+            reasons.push('left_venue_has_no_contract_address');
+          }
+          if (right.identityStatus === 'unknown') {
+            reasons.push('right_venue_has_no_contract_address');
+          }
+          unknownIdentityPairs.push({
+            kind: 'unknown',
+            base: left.base,
+            quote: left.quote,
+            leftVenueId: left.venueId,
+            leftSymbol: left.exchangeSymbol,
+            rightVenueId: right.venueId,
+            rightSymbol: right.exchangeSymbol,
+            left: identityParticipant(left),
+            right: identityParticipant(right),
+            reason: reasons.join(';'),
+            reasons,
+          });
+          continue;
+        }
+        const leftContract = left.contracts[0]!;
+        const rightContract = right.contracts[0]!;
+        if (contractIdentityKey(leftContract) === contractIdentityKey(rightContract)) continue;
+        const reasons = ['no_shared_chain_and_address'];
+        identityConflicts.push({
+          kind: 'different-asset',
+          base: left.base,
+          quote: left.quote,
+          leftVenueId: left.venueId,
+          leftSymbol: left.exchangeSymbol,
+          rightVenueId: right.venueId,
+          rightSymbol: right.exchangeSymbol,
+          left: identityParticipant(left),
+          right: identityParticipant(right),
+          reason: reasons[0]!,
+          reasons,
+        });
+      }
+    }
+  }
+  unknownIdentityPairs.sort(
+    (left, right) =>
+      left.quote.localeCompare(right.quote) ||
+      left.base.localeCompare(right.base) ||
+      left.leftVenueId.localeCompare(right.leftVenueId) ||
+      left.rightVenueId.localeCompare(right.rightVenueId),
+  );
+  identityConflicts.sort(
+    (left, right) =>
+      left.quote.localeCompare(right.quote) ||
+      left.base.localeCompare(right.base) ||
+      left.leftVenueId.localeCompare(right.leftVenueId) ||
+      left.rightVenueId.localeCompare(right.rightVenueId),
+  );
+  const identityAmbiguous = identities
+    .filter((identity): identity is IdentityAmbiguous => identity.identityStatus === 'ambiguous')
+    .map((identity) => ({
+      ...identity,
+      identityStatus: 'ambiguous' as const,
+      assetIdentityVerified: false as const,
+      executable: false as const,
+    }))
+    .sort(
+      (left, right) =>
+        left.quote.localeCompare(right.quote) ||
+        left.base.localeCompare(right.base) ||
+        left.venueId.localeCompare(right.venueId),
+    );
+  return {
+    verifiedGroups: verifiedGroupsFromIdentities(
+      identities,
+      tickersByKey,
+      options.maxPriceScaleRatio,
+    ),
+    unknownIdentityPairs,
+    identityConflicts,
+    identityAmbiguous,
+    symbolOnlyResearchGroups: buildSymbolOnlyGroupsFromCanonical(
+      identities
+        .filter((identity) => identity.identityStatus === 'unknown')
+        .map((identity) => tickersByKey.get(`${identity.venueId}|${identity.exchangeSymbol}`))
+        .filter((ticker): ticker is CanonicalTicker => ticker !== undefined),
+      options.maxPriceScaleRatio,
+    ),
+  };
+}
+
+/**
+ * Compatibility projection of the identity analysis. Verified tickers receive the
+ * same single-contract group key used by the main flow; unknown and ambiguous
+ * tickers receive isolated per-ticker keys and are never merged.
+ */
 export function buildAssetIdentityGroups(
   inputs: readonly VenueTickerInput[],
   currenciesByVenue: ReadonlyMap<string, readonly CurrencyMetadata[]>,
 ): ReadonlyMap<string, string> {
-  const aliases = new DisjointAssetTokens();
-  const byVenue = new Map<string, VenueTickerInput[]>();
-  for (const input of inputs) {
-    if (input.marketType !== 'spot') continue;
-    const rows = byVenue.get(input.venueId) ?? [];
-    rows.push(input);
-    byVenue.set(input.venueId, rows);
-  }
-  for (const [venueId, currencies] of currenciesByVenue) {
-    for (const input of byVenue.get(venueId) ?? []) {
-      aliases.find(tokenFor(currencies, input.market.base).key);
-    }
-  }
-  const contractIndex = new Map<string, Array<{ venueId: string; input: VenueTickerInput }>>();
-  for (const [venueId, venueInputs] of byVenue) {
-    const currencies = currenciesByVenue.get(venueId) ?? [];
-    for (const input of venueInputs) {
-      for (const key of normalizedContractKeys(currencies, input.market.base)) {
-        const rows = contractIndex.get(key) ?? [];
-        rows.push({ venueId, input });
-        contractIndex.set(key, rows);
-      }
-    }
-  }
-  for (const matches of contractIndex.values()) {
-    for (const left of matches) {
-      for (const right of matches) {
-        if (left.venueId === right.venueId) continue;
-        const leftCurrencies = currenciesByVenue.get(left.venueId) ?? [];
-        const rightCurrencies = currenciesByVenue.get(right.venueId) ?? [];
-        aliases.union(
-          tokenFor(leftCurrencies, left.input.market.base).key,
-          tokenFor(rightCurrencies, right.input.market.base).key,
-        );
-      }
-    }
-  }
-  for (const [leftVenue, leftInputs] of byVenue) {
-    const leftCurrencies = currenciesByVenue.get(leftVenue) ?? [];
-    for (const [rightVenue, rightInputs] of byVenue) {
-      if (leftVenue >= rightVenue) continue;
-      const rightCurrencies = currenciesByVenue.get(rightVenue) ?? [];
-      for (const left of leftInputs) {
-        const sameSymbolInputs = rightInputs.filter(
-          (right) =>
-            right.market.base.trim().toUpperCase() === left.market.base.trim().toUpperCase(),
-        );
-        for (const right of sameSymbolInputs) {
-          if (left.market.quote !== right.market.quote) continue;
-          const leftForIdentity = leftCurrencies.filter(
-            (row) => row.code.trim().toUpperCase() === left.market.base,
-          );
-          const rightForIdentity = rightCurrencies.filter(
-            (row) => row.code.trim().toUpperCase() === right.market.base,
-          );
-          const rightCurrenciesWithLeftAlias = rightForIdentity.map((currency) => ({
-            ...currency,
-            code: left.market.base,
-          }));
-          const identity = matchAssetAcrossVenues({
-            symbol: left.market.base,
-            left: leftForIdentity,
-            right: rightCurrenciesWithLeftAlias,
-          });
-          if (identity.kind !== 'same-asset') continue;
-          const leftToken = tokenFor(leftCurrencies, left.market.base).key;
-          const rightToken = tokenFor(rightCurrencies, right.market.base).key;
-          aliases.union(leftToken, rightToken);
-        }
-      }
-    }
-  }
   const result = new Map<string, string>();
   for (const input of inputs) {
-    const currencies = currenciesByVenue.get(input.venueId) ?? [];
-    const token = tokenFor(currencies, input.market.base).key;
-    result.set(`${input.venueId}|${input.market.exchangeSymbol}`, aliases.find(token));
+    if (input.marketType !== 'spot') continue;
+    const ticker = canonicalTickerFrom(input);
+    if (!ticker) continue;
+    const identity = tickerIdentityFor(ticker, currenciesByVenue.get(input.venueId) ?? []);
+    result.set(
+      `${input.venueId}|${input.market.exchangeSymbol}`,
+      identity.identityStatus === 'verified'
+        ? contractGroupKey(identity.quote, identity.contracts[0]!)
+        : `${identity.identityStatus}:${input.venueId}:${input.market.exchangeSymbol}`,
+    );
   }
   return result;
 }
@@ -290,52 +615,7 @@ export function buildSpotGroups(
   inputs: readonly VenueTickerInput[],
   options: BuildSpotGroupsOptions,
 ): SpotGroup[] {
-  const quotes = new Set(options.quotes.map((quote) => quote.trim().toUpperCase()));
-  const perVenue = new Map<string, CanonicalTicker>();
-  for (const input of inputs) {
-    if (input.marketType !== 'spot') continue;
-    if (!quotes.has(input.market.quote.trim().toUpperCase())) continue;
-    const ticker = canonicalTickerFrom(input, options.feeOverrides);
-    if (!ticker) continue;
-    if (options.maxTickerAgeMs > 0 && options.now - ticker.timestamp > options.maxTickerAgeMs) {
-      continue;
-    }
-    if (!volumeAtLeast(ticker.quoteVolume, options.minQuoteVolumeUsd)) continue;
-    if (!volumeAtMost(ticker.quoteVolume, options.maxQuoteVolumeUsd)) continue;
-    const key = `${ticker.venueId}|${ticker.base}|${ticker.quote}`;
-    const existing = perVenue.get(key);
-    perVenue.set(key, existing ? preferredTicker(existing, ticker) : ticker);
-  }
-
-  const grouped = new Map<string, { base: string; quote: string; venues: CanonicalTicker[] }>();
-  const identityGroups = options.currenciesByVenue
-    ? buildAssetIdentityGroups(inputs, options.currenciesByVenue)
-    : undefined;
-  for (const ticker of perVenue.values()) {
-    const identity = identityGroups?.get(`${ticker.venueId}|${ticker.exchangeSymbol}`);
-    const key = identity ? `${identity}/${ticker.quote}` : `${ticker.base}/${ticker.quote}`;
-    const group = grouped.get(key) ?? { base: ticker.base, quote: ticker.quote, venues: [] };
-    group.venues.push(ticker);
-    grouped.set(key, group);
-  }
-  return [...grouped.entries()]
-    .filter(([, group]) => group.venues.length >= 2)
-    .filter(([, group]) => {
-      const ratio = options.maxPriceScaleRatio;
-      if (!ratio || ratio.lte(1)) return true;
-      const mids = group.venues.map((venue) => venue.bid.plus(venue.ask).div(2));
-      const minimum = mids.reduce((value, mid) => (mid.lt(value) ? mid : value), mids[0]!);
-      const maximum = mids.reduce((value, mid) => (mid.gt(value) ? mid : value), mids[0]!);
-      return minimum.gt(0) && maximum.div(minimum).lte(ratio);
-    })
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, group]) => ({
-      key,
-      base: group.venues.map((venue) => venue.base).sort()[0] ?? group.base,
-      baseSymbols: [...new Set(group.venues.map((venue) => venue.base))].sort(),
-      quote: group.quote,
-      venues: group.venues.sort((left, right) => left.venueId.localeCompare(right.venueId)),
-    }));
+  return buildSpotIdentityAnalysis(inputs, options).verifiedGroups;
 }
 
 export interface TickerSpread {
@@ -359,6 +639,9 @@ export interface TickerSpread {
   priorityScore: Decimal;
   buyTickerTimestamp: number;
   sellTickerTimestamp: number;
+  identityStatus: 'verified';
+  assetIdentityVerified: true;
+  contract: AssetContractIdentity;
 }
 
 export interface ScreenSpreadsOptions {
@@ -382,6 +665,7 @@ export function screenCrossVenueSpreads(
 ): TickerSpread[] {
   const spreads: TickerSpread[] = [];
   for (const group of groups) {
+    if (!isVerifiedSpotGroup(group)) continue;
     for (const buy of group.venues) {
       for (const sell of group.venues) {
         if (buy.venueId === sell.venueId) continue;
@@ -423,6 +707,9 @@ export function screenCrossVenueSpreads(
           priorityScore,
           buyTickerTimestamp: buy.timestamp,
           sellTickerTimestamp: sell.timestamp,
+          identityStatus: 'verified',
+          assetIdentityVerified: true,
+          contract: group.contract,
         });
       }
     }
@@ -511,6 +798,7 @@ export function detectIsolatedSpotSignals(
   }
   const signals: IsolatedSpotSignal[] = [];
   for (const group of groups) {
+    if (!isVerifiedSpotGroup(group)) continue;
     if (group.venues.length < 2) continue;
     const mids = group.venues.map((ticker) => ({
       ticker,
@@ -577,6 +865,9 @@ export interface DepthTarget {
   quote: string;
   reason: 'isolated_spot' | 'spread';
   priority: Decimal;
+  identityStatus: 'verified';
+  assetIdentityVerified: true;
+  contract: AssetContractIdentity;
 }
 
 export function selectDepthTargets(
@@ -585,7 +876,9 @@ export function selectDepthTargets(
   signals: readonly IsolatedSpotSignal[],
   options: { topN: number; maxIsolated: number },
 ): DepthTarget[] {
-  const groupByKey = new Map(groups.map((group) => [group.key, group]));
+  const groupByKey = new Map(
+    groups.filter(isVerifiedSpotGroup).map((group) => [group.key, group] as const),
+  );
   const selected = new Map<string, DepthTarget>();
   const isolatedByGroup = new Map<string, Decimal>();
   for (const signal of signals) {
@@ -607,6 +900,9 @@ export function selectDepthTargets(
       quote: group.quote,
       reason: 'isolated_spot',
       priority,
+      identityStatus: 'verified',
+      assetIdentityVerified: true,
+      contract: group.contract,
     });
     isolatedSelected += 1;
   }
@@ -630,6 +926,9 @@ export function selectDepthTargets(
       quote: group.quote,
       reason: 'spread',
       priority,
+      identityStatus: 'verified',
+      assetIdentityVerified: true,
+      contract: group.contract,
     });
     spreadSelected += 1;
   }
@@ -873,6 +1172,13 @@ export interface DepthOpportunity extends DepthTrade {
   sellBookAgeMs: number;
   buyTickerTimestamp: number;
   sellTickerTimestamp: number;
+  identityStatus: 'verified';
+  assetIdentityVerified: true;
+  contract: AssetContractIdentity;
+}
+
+export function depthBookKey(ticker: Pick<CanonicalTicker, 'venueId' | 'exchangeSymbol'>): string {
+  return `${ticker.venueId}|${ticker.exchangeSymbol}`;
 }
 
 export interface GroupDepthEvaluationOptions {
@@ -886,6 +1192,9 @@ export function evaluateGroupDepth(
   books: ReadonlyMap<string, DepthBookView>,
   options: GroupDepthEvaluationOptions,
 ): { opportunities: DepthOpportunity[]; rejectionReasons: Record<string, number> } {
+  if (!isVerifiedSpotGroup(group)) {
+    return { opportunities: [], rejectionReasons: {} };
+  }
   const opportunities: DepthOpportunity[] = [];
   const rejectionReasons: Record<string, number> = {};
   const reject = (reason: string): void => {
@@ -894,8 +1203,8 @@ export function evaluateGroupDepth(
   for (const buy of group.venues) {
     for (const sell of group.venues) {
       if (buy.venueId === sell.venueId) continue;
-      const buyBook = books.get(buy.venueId);
-      const sellBook = books.get(sell.venueId);
+      const buyBook = books.get(depthBookKey(buy));
+      const sellBook = books.get(depthBookKey(sell));
       if (!buyBook || !sellBook) continue;
       for (const notional of options.notionals) {
         const result = simulateDepthTrade({
@@ -929,6 +1238,9 @@ export function evaluateGroupDepth(
           sellBookAgeMs: Math.max(0, options.now - sellBook.book.fetchedAt),
           buyTickerTimestamp: buy.timestamp,
           sellTickerTimestamp: sell.timestamp,
+          identityStatus: 'verified',
+          assetIdentityVerified: true,
+          contract: group.contract,
         });
       }
     }
@@ -1020,10 +1332,6 @@ function jsonSafe(value: unknown): unknown {
   return value;
 }
 
-function fmt(value: Decimal | undefined, digits = 4): string {
-  return value ? value.toFixed(digits) : '-';
-}
-
 export interface VenueLoadResult {
   venueId: string;
   marketType: VenueMarketType;
@@ -1106,13 +1414,25 @@ function tickerInputsFrom(result: VenueLoadResult): VenueTickerInput[] {
   return inputs;
 }
 
+function currenciesWithCodeAlias(
+  currencies: readonly CurrencyMetadata[],
+  fromCode: string,
+  toCode: string,
+): CurrencyMetadata[] {
+  const wanted = normalizeSymbol(fromCode);
+  const alias = normalizeSymbol(toCode);
+  return currencies
+    .filter((currency) => normalizeSymbol(currency.code) === wanted)
+    .map((currency) => ({ ...currency, code: alias }));
+}
+
 function rawDepthForGroup(
   group: SpotGroup,
   books: ReadonlyMap<string, DepthBookView>,
 ): Array<Record<string, unknown>> {
   const rows: Array<Record<string, unknown>> = [];
   for (const venue of group.venues) {
-    const view = books.get(venue.venueId);
+    const view = books.get(depthBookKey(venue));
     if (!view) continue;
     rows.push({
       venueId: venue.venueId,
@@ -1183,7 +1503,7 @@ async function main(): Promise<void> {
   const spotInputs = spotResults.flatMap(tickerInputsFrom);
   const perpInputs = perpResults.flatMap(tickerInputsFrom);
   const currencyMap = new Map(spotResults.map((result) => [result.venueId, result.currencies]));
-  const groups = buildSpotGroups(spotInputs, {
+  const identityAnalysis = buildSpotIdentityAnalysis(spotInputs, {
     quotes,
     now: Date.now(),
     maxTickerAgeMs,
@@ -1193,6 +1513,11 @@ async function main(): Promise<void> {
     feeOverrides,
     currenciesByVenue: currencyMap,
   });
+  const groups = identityAnalysis.verifiedGroups;
+  const unknownIdentityPairs = identityAnalysis.unknownIdentityPairs;
+  const identityConflicts = identityAnalysis.identityConflicts;
+  const identityAmbiguous = identityAnalysis.identityAmbiguous;
+  const symbolOnlyResearchGroups = identityAnalysis.symbolOnlyResearchGroups;
   const spreads = screenCrossVenueSpreads(groups, {
     minGrossBps,
     minBboNetBps,
@@ -1219,8 +1544,8 @@ async function main(): Promise<void> {
   const rawDepthByGroup = new Map<string, Array<Record<string, unknown>>>();
   const allOpportunities: DepthOpportunity[] = [];
   const executableInventoryCandidates: Array<Record<string, unknown>> = [];
-  const identityConflicts: Array<Record<string, unknown>> = [];
   const rejectionReasons: Record<string, number> = {};
+  const bookCache = new Map<string, Promise<OrderBookSnapshot>>();
   console.log(
     `loaded groups=${groups.length} depthTargets=${targets.length}; fetching bounded L2 snapshots`,
   );
@@ -1233,16 +1558,20 @@ async function main(): Promise<void> {
       group.venues.map(async (venue) => {
         const adapter = spotAdapters.get(venue.venueId);
         if (!adapter) return;
-        const cacheKey = `${venue.venueId}|${venue.exchangeSymbol}`;
+        const cacheKey = depthBookKey(venue);
         try {
-          const pending = fetchBookWithRetry(adapter, venue.exchangeSymbol, depth, timeoutMs);
-          bookCache.set(cacheKey, pending);
+          let pending = bookCache.get(cacheKey);
+          if (!pending) {
+            pending = fetchBookWithRetry(adapter, venue.exchangeSymbol, depth, timeoutMs);
+            bookCache.set(cacheKey, pending);
+          }
           const rawBook = await pending;
-          books.set(venue.venueId, {
+          books.set(cacheKey, {
             rawBook,
             book: normalizeBookForMarket(rawBook, venue.market),
           });
         } catch (error) {
+          bookCache.delete(cacheKey);
           fetchErrors.push({
             base: group.base,
             quote: group.quote,
@@ -1264,28 +1593,11 @@ async function main(): Promise<void> {
     for (const buy of group.venues) {
       for (const sell of group.venues) {
         if (buy.venueId === sell.venueId) continue;
-        const sellCurrenciesWithBuyAlias = (currencyMap.get(sell.venueId) ?? [])
-          .filter((row) => row.code.trim().toUpperCase() === sell.base)
-          .map((currency) => ({ ...currency, code: buy.base }));
-        const identity = matchAssetAcrossVenues({
-          symbol: group.base,
-          left: (currencyMap.get(buy.venueId) ?? []).filter(
-            (row) => row.code.trim().toUpperCase() === buy.base,
-          ),
-          right: sellCurrenciesWithBuyAlias,
-        });
-        if (identity.kind === 'different-asset') {
-          identityConflicts.push({
-            base: group.base,
-            buyVenueId: buy.venueId,
-            sellVenueId: sell.venueId,
-            left: identity.left,
-            right: identity.right,
-            reasons: identity.reasons,
-          });
-          continue;
-        }
-        if (identity.kind !== 'same-asset') continue;
+        const sellCurrenciesWithBuyAlias = currenciesWithCodeAlias(
+          currencyMap.get(sell.venueId) ?? [],
+          sell.base,
+          buy.base,
+        );
         const transfer = assessTransferability({
           symbol: buy.base,
           leftVenue: buy.venueId,
@@ -1293,8 +1605,8 @@ async function main(): Promise<void> {
           left: currencyMap.get(buy.venueId) ?? [],
           right: sellCurrenciesWithBuyAlias,
         });
-        const buyBook = books.get(buy.venueId)?.book;
-        const sellBook = books.get(sell.venueId)?.book;
+        const buyBook = books.get(depthBookKey(buy))?.book;
+        const sellBook = books.get(depthBookKey(sell))?.book;
         if (!buyBook || !sellBook) continue;
         for (const notional of notionals) {
           const result = simulateDepthTrade({
@@ -1313,7 +1625,10 @@ async function main(): Promise<void> {
           if (!result.ok || result.trade.netBps.lt(minNetBps)) continue;
           executableInventoryCandidates.push({
             ...result.trade,
-            identity: identity.shared,
+            identity: group.contract,
+            identityStatus: 'verified',
+            assetIdentityVerified: true,
+            executable: true,
             buyBase: buy.base,
             sellBase: sell.base,
             transfer,
@@ -1334,8 +1649,7 @@ async function main(): Promise<void> {
     new Decimal(String(right.pnlUsd)).comparedTo(new Decimal(String(left.pnlUsd))),
   );
   const signalOutput = isolatedSignals.map((signal) => {
-    const key = `${signal.base}/${signal.quote}`;
-    const depthRows = rawDepthByGroup.get(key);
+    const depthRows = rawDepthByGroup.get(signal.groupKey);
     return {
       ...signal,
       ...(depthRows ? { spotDepth: depthRows } : {}),
@@ -1389,8 +1703,11 @@ async function main(): Promise<void> {
     depthTargets: targets,
     depthOpportunities: allOpportunities,
     depthOpportunityNote:
-      'Symbol-only gross research rows. Rows involving a detected asset conflict are excluded from executableInventoryCandidates; unknown identity is never treated as executable.',
+      'Verified contract groups only; unknown, conflict, and ambiguous asset identities are never executable.',
+    unknownIdentityPairs,
     identityConflicts,
+    identityAmbiguous,
+    symbolOnlyResearchGroups,
     executableInventoryCandidates,
     depthRejectionReasons: rejectionReasons,
     isolatedSpotSignals: signalOutput,
@@ -1411,14 +1728,16 @@ async function main(): Promise<void> {
   }
   console.log(
     `groups=${groups.length} spreadScreens=${spreads.length} isolatedSignals=${isolatedSignals.length} ` +
-      `depthTargets=${targets.length} symbolOnlyDepthRows=${allOpportunities.length} ` +
-      `assetConflicts=${identityConflicts.length} inventoryCandidates=${executableInventoryCandidates.length}`,
+      `depthTargets=${targets.length} depthOpportunities=${allOpportunities.length} ` +
+      `symbolOnlyResearchGroups=${symbolOnlyResearchGroups.length} ` +
+      `unknownIdentityPairs=${unknownIdentityPairs.length} assetConflicts=${identityConflicts.length} ` +
+      `identityAmbiguous=${identityAmbiguous.length} inventoryCandidates=${executableInventoryCandidates.length}`,
   );
   console.log('--- TOP DEPTH OPPORTUNITIES (3/5/10/20 USDT, full depth, after taker fees) ---');
   for (const [index, row] of allOpportunities.slice(0, 20).entries()) {
     console.log(
       `${index + 1}. ${row.base}/${row.quote} ${row.buyVenueId}->${row.sellVenueId} ` +
-        `${row.buyBase}->${row.sellBase} ` +
+        `${row.buySymbol}->${row.sellSymbol} ` +
         `notional=${row.requestedNotionalUsd.toFixed()} pnl=${row.pnlUsd.toFixed(6)} ` +
         `netBps=${row.netBps.toFixed(2)} base=${row.baseAmount.toFixed(4)} ` +
         `buy=${row.buyAveragePrice.toFixed(8)} sell=${row.sellAveragePrice.toFixed(8)} ` +

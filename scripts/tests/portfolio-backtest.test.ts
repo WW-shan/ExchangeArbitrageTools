@@ -446,4 +446,98 @@ describe('parallel_fok portfolio ledger', () => {
     expect(result.batches[0]!.buyQuoteSpent.toFixed()).toBe('100.4');
     expect(result.batches[0]!.sellGrossQuoteUsd.toFixed()).toBe('101.9');
   });
+
+  it.each([2, 3])(
+    'keeps the final point and every batch timestamp with maxEquityPoints=%i',
+    (maxEquityPoints) => {
+      const gateBooks: TickBook[] = [];
+      const bitgetBooks: TickBook[] = [];
+      for (let index = 0; index < 5; index += 1) {
+        const at = 1_000 + index * 100;
+        gateBooks.push(book(index * 2 + 1, 'gateio', at, [['100', '10']], [['99', '10']]));
+        bitgetBooks.push(book(index * 2 + 2, 'bitget', at, [['102', '10']], [['101', '10']]));
+      }
+      const result = runPortfolioBacktest({
+        executionMode: 'parallel_fok',
+        symbol: 'WARD/USDT',
+        books: { gateio: gateBooks, bitget: bitgetBooks },
+        initialBalances: {
+          gateio: balance('1000', '0', '0'),
+          bitget: balance('1000', '10', '1000'),
+        },
+        markets: {
+          gateio: { priceStep: D('0.01'), amountStep: D('0.01') },
+          bitget: { priceStep: D('0.01'), amountStep: D('0.01') },
+        },
+        feeBps: { gateio: D('0'), bitget: D('0') },
+        executionLatencyMs: 0,
+        maxGapMs: 250,
+        minNetBps: D('0'),
+        notionalCapUsd: D('100'),
+        maxEquityPoints,
+      });
+
+      expect(result.batches).toHaveLength(5);
+      const batchTimestamps = result.batches.flatMap((batch) =>
+        batch.closedAt === null ? [batch.executedAt] : [batch.executedAt, batch.closedAt],
+      );
+      expect(result.equityCurve[0]?.at).toBe(1_000);
+      expect(result.equityCurve.at(-1)?.at).toBe(1_400);
+      expect(new Set(result.equityCurve.map((point) => point.at)).size).toBe(
+        result.equityCurve.length,
+      );
+      for (const at of batchTimestamps) {
+        expect(result.equityCurve.some((point) => point.at === at)).toBe(true);
+      }
+      expect(result.equityCurve.length).toBeGreaterThan(maxEquityPoints);
+      expect(result.equityCurveSampling).toMatchObject({
+        sampledPoints: result.equityCurve.length,
+        batchPoints: 5,
+        maxEquityPoints,
+      });
+    },
+  );
+
+  it('bounds long-history background storage while retaining endpoints and extrema buckets', () => {
+    const gateBooks: TickBook[] = [];
+    const bitgetBooks: TickBook[] = [];
+    for (let index = 0; index < 3_000; index += 1) {
+      const at = 1_000 + index;
+      const gateBid = index % 2 === 0 ? '80' : '120';
+      gateBooks.push(book(index * 2 + 1, 'gateio', at, [['200', '10']], [[gateBid, '10']]));
+      bitgetBooks.push(book(index * 2 + 2, 'bitget', at, [['200', '10']], [['100', '10']]));
+    }
+    const result = runPortfolioBacktest({
+      executionMode: 'parallel_fok',
+      symbol: 'WARD/USDT',
+      books: { gateio: gateBooks, bitget: bitgetBooks },
+      initialBalances: {
+        gateio: balance('0', '1', '100'),
+        bitget: balance('0', '1', '100'),
+      },
+      markets: {
+        gateio: { priceStep: D('0.01'), amountStep: D('0.01') },
+        bitget: { priceStep: D('0.01'), amountStep: D('0.01') },
+      },
+      feeBps: { gateio: D('0'), bitget: D('0') },
+      executionLatencyMs: 0,
+      maxGapMs: 250,
+      minNetBps: D('5'),
+      notionalCapUsd: D('100'),
+      maxEquityPoints: 5,
+    });
+
+    expect(result.batches).toHaveLength(0);
+    expect(result.equityCurveSampling.totalPoints).toBeGreaterThan(1_000);
+    expect(result.equityCurveSampling.sampledPoints).toBeLessThanOrEqual(5);
+    expect(result.equityCurve.length).toBe(result.equityCurveSampling.sampledPoints);
+    expect(result.equityCurveSampling.backgroundBuckets).toBeLessThanOrEqual(2);
+    expect(result.equityCurveSampling.omittedBackgroundPoints).toBeGreaterThan(0);
+    expect(result.equityCurveSampling.truncated).toBe(true);
+    expect(result.equityCurve[0]?.at).toBe(1_000);
+    expect(result.equityCurve.at(-1)?.at).toBe(3_999);
+    expect(new Set(result.equityCurve.map((point) => point.at)).size).toBe(
+      result.equityCurve.length,
+    );
+  });
 });

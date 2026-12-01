@@ -63,6 +63,7 @@ function baseOptions(overrides: Partial<PortfolioCliOptions> = {}): PortfolioCli
     minNetBps: D('5'),
     trainFraction: 0.7,
     notionalCapUsd: D('20'),
+    maxEquityPoints: 1000,
     initialUsdt: { gateio: D('5'), bitget: D('5') },
     initialBase: { gateio: D('0'), bitget: D('0') },
     initialCostUsd: { gateio: D('0'), bitget: D('0') },
@@ -123,6 +124,11 @@ describe('portfolio backtest CLI arguments', () => {
     expect(options.baseValueUsd?.gateio.toFixed()).toBe('100');
     expect(options.baseValueUsd?.bitget.toFixed()).toBe('100');
     expect(options.marketMetadataPath).toContain('market-metadata.json');
+  });
+
+  it('parses and validates the max equity point budget', () => {
+    expect(parsePortfolioCliArgs(['--max-equity-points', '3']).maxEquityPoints).toBe(3);
+    expect(() => parsePortfolioCliArgs(['--max-equity-points', '1'])).toThrow(/at least 2/i);
   });
 
   it('fails closed when a venue fee is missing', () => {
@@ -470,6 +476,9 @@ describe('tick DB loading and report output', () => {
     expect(split.finalLiquidationEquityUsd).toBe(200);
     expect(split.batchCount).toBe(0);
     expect(split.equityCurve[0]?.kind).toBe('initial');
+    expect(split.equityCurve.filter((point) => point.kind === 'initial')).toHaveLength(1);
+    expect(new Set(split.equityCurve.map((point) => point.at)).size).toBe(split.equityCurve.length);
+    expect(split.equityCurve).toHaveLength(split.equityCurveSampling.sampledPoints);
     const symbol: SerializedSymbolReport = {
       symbol: 'WARD/USDT',
       initialization: {},
@@ -496,5 +505,53 @@ describe('tick DB loading and report output', () => {
         },
       ]).initialEquityUsd.toFixed(),
     ).toBe('200');
+  });
+
+  it('keeps benchmark summary values null when the initial baseline is unknown', () => {
+    const initialBalances = {
+      gateio: { usdt: D('0'), base: D('1'), costBasisUsd: D('100') },
+      bitget: { usdt: D('100'), base: D('0'), costBasisUsd: D('0') },
+    };
+    const result = runPortfolioBacktest({
+      executionMode: 'parallel_fok',
+      symbol: 'WARD/USDT',
+      books: {
+        gateio: [book({ id: 1, venueId: 'gateio', fetchedAt: 1_000 })],
+        bitget: [book({ id: 2, venueId: 'bitget', fetchedAt: 1_000 })],
+      },
+      initialBalances,
+      markets: {
+        gateio: { priceStep: D('0.0001'), amountStep: D('0.01') },
+        bitget: { priceStep: D('0.0001'), amountStep: D('0.01') },
+      },
+      feeBps: { gateio: D('0'), bitget: D('0') },
+      executionLatencyMs: 0,
+      maxGapMs: 250,
+      minNetBps: D('5'),
+      notionalCapUsd: D('20'),
+    });
+    const split = serializePortfolioSplit({
+      result,
+      initialBalances,
+      start: 500,
+      end: 1_000,
+      observations: { total: 2, gateio: 1, bitget: 1 },
+      fees: { gateio: D('0'), bitget: D('0') },
+      books: {
+        gateio:
+          result.batches.length > 0 ? [] : [book({ id: 1, venueId: 'gateio', fetchedAt: 1_000 })],
+        bitget:
+          result.batches.length > 0 ? [] : [book({ id: 2, venueId: 'bitget', fetchedAt: 1_000 })],
+      },
+    });
+
+    expect(split.buyHoldBenchmark?.complete).toBe(false);
+    expect(split.buyHoldBenchmark?.initialComplete).toBe(false);
+    expect(split.buyHoldBenchmark?.strategyBeatsBuyHold).toBeNull();
+    expect(split.buyHoldBenchmark?.initialEquityUsd).toBeNull();
+    expect(split.buyHoldBenchmark?.finalEquityUsd).toBeNull();
+    expect(split.buyHoldBenchmark?.totalPnlUsd).toBeNull();
+    expect(split.buyHoldBenchmark?.incompleteReasons.length).toBeGreaterThan(0);
+    expect(split.equityCurve).toHaveLength(split.equityCurveSampling.sampledPoints);
   });
 });

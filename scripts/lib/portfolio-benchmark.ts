@@ -1,4 +1,4 @@
-import { Decimal, TEN_THOUSAND, ZERO } from '@arb/core';
+﻿import { Decimal, TEN_THOUSAND, ZERO } from '@arb/core';
 import {
   latestBookAtOrBefore,
   walkSellBids,
@@ -18,20 +18,28 @@ export interface PortfolioBenchmarkInput {
   initialInventories: Readonly<Record<string, PortfolioBenchmarkInventory>>;
   books: Readonly<Record<string, readonly TickBook[]>>;
   feeBps: Readonly<Record<string, Decimal>>;
+  initialAt: number;
+  timeline?: readonly number[];
+  exitBooks?: Readonly<Partial<Record<string, TickBook>>>;
 }
 
 export interface PortfolioBenchmarkPoint {
   timestamp: number;
-  equityUsd: Decimal;
+  equityUsd: Decimal | null;
   initialCostUsd: Decimal;
-  totalPnlUsd: Decimal;
-  drawdownUsd: Decimal;
+  totalPnlUsd: Decimal | null;
+  drawdownUsd: Decimal | null;
+  complete: boolean;
+  missingVenues: string[];
 }
 
 export type PortfolioBenchmarkComparablePoint = Pick<
   PortfolioBenchmarkPoint,
   'timestamp' | 'equityUsd' | 'totalPnlUsd'
->;
+> & {
+  equityUsd: Decimal;
+  totalPnlUsd: Decimal;
+};
 
 export interface PortfolioBenchmarkComparisonPoint {
   timestamp: number;
@@ -45,7 +53,16 @@ export interface PortfolioBenchmarkComparisonPoint {
 export interface PortfolioBenchmarkComparison {
   points: PortfolioBenchmarkComparisonPoint[];
   missingBaselineTimestamps: number[];
+  strategyFirstAt: number | null;
+  strategyLastAt: number | null;
+  baselineFirstAt: number | null;
+  baselineLastAt: number | null;
+  baselineFirstKnownAt: number | null;
+  baselineLastKnownAt: number | null;
+  initialComplete: boolean;
+  finalComplete: boolean;
   complete: boolean;
+  incompleteReasons: string[];
 }
 
 function assertNonNegative(value: Decimal, label: string): void {
@@ -98,15 +115,64 @@ function assertSameVenues(
   }
 }
 
+interface BenchmarkValuation {
+  equityUsd: Decimal | null;
+  missingVenues: string[];
+}
+
+function valueAt(
+  timestamp: number,
+  venues: readonly string[],
+  normalizedBooks: Readonly<Record<string, readonly TickBook[]>>,
+  initialInventories: Readonly<Record<string, PortfolioBenchmarkInventory>>,
+  feeBps: Readonly<Record<string, Decimal>>,
+): BenchmarkValuation {
+  let equityUsd = ZERO;
+  const missingVenues: string[] = [];
+  for (const venue of venues) {
+    const inventory = initialInventories[venue]!;
+    equityUsd = equityUsd.plus(inventory.usdt);
+    if (inventory.base.isZero()) continue;
+    const book = latestBookAtOrBefore(normalizedBooks[venue]!, timestamp);
+    if (book === undefined || book.bids.length === 0) {
+      missingVenues.push(venue);
+      continue;
+    }
+    const sell = walkSellBids(book.bids, inventory.base);
+    if (sell.baseAmount.lt(inventory.base)) {
+      missingVenues.push(venue);
+      continue;
+    }
+    const feeRate = feeBps[venue]!.div(TEN_THOUSAND);
+    equityUsd = equityUsd.plus(sell.quoteReceived.mul(ONE.minus(feeRate)));
+  }
+  return {
+    equityUsd: missingVenues.length === 0 ? equityUsd : null,
+    missingVenues,
+  };
+}
+
+function normalizeTimeline(timeline: readonly number[] | undefined): number[] {
+  if (timeline === undefined) return [];
+  const timestamps = new Set<number>();
+  for (const timestamp of timeline) {
+    if (!Number.isFinite(timestamp)) throw new Error('timeline timestamp must be finite');
+    timestamps.add(timestamp);
+  }
+  return [...timestamps].sort((left, right) => left - right);
+}
+
 /**
  * Builds the equal-time buy-and-hold curve for the supplied initial inventory.
- * The benchmark never trades. Every point is marked using only the latest book
- * at or before that timestamp, and base is valued through executable bids net
- * of the configured quote fee.
+ * The benchmark never trades. The explicit initial point is always the initial
+ * cost basis; later points are marked only from books known at or before the
+ * requested timestamp. Points that cannot be priced are retained as explicit
+ * unknown entries rather than being silently dropped or valued at zero.
  */
 export function buildBuyAndHoldBenchmark(
   input: PortfolioBenchmarkInput,
 ): PortfolioBenchmarkPoint[] {
+  if (!Number.isFinite(input.initialAt)) throw new Error('initialAt must be finite');
   const venues = Object.keys(input.initialInventories).sort();
   if (venues.length === 0) throw new Error('at least one venue is required');
   assertSameVenues(venues, input.books, 'books');
@@ -127,77 +193,162 @@ export function buildBuyAndHoldBenchmark(
     }
     const books = input.books[venue];
     if (books === undefined) throw new Error(`missing books for ${venue}`);
-    normalizedBooks[venue] = normalizeBooks(books, venue);
+    const exitBook = input.exitBooks?.[venue];
+    normalizedBooks[venue] = normalizeBooks(
+      exitBook === undefined ? books : [...books, exitBook],
+      venue,
+    );
     initialCostUsd = initialCostUsd.plus(inventory.usdt).plus(inventory.costBasisUsd);
   }
 
-  const timestamps = [
-    ...new Set(venues.flatMap((venue) => normalizedBooks[venue]!.map((book) => book.fetchedAt))),
-  ].sort((left, right) => left - right);
+  const initialValuation = valueAt(
+    input.initialAt,
+    venues,
+    normalizedBooks,
+    input.initialInventories,
+    input.feeBps,
+  );
+  const pointByTimestamp = new Map<number, PortfolioBenchmarkPoint>();
+  pointByTimestamp.set(input.initialAt, {
+    timestamp: input.initialAt,
+    equityUsd: initialCostUsd,
+    initialCostUsd,
+    totalPnlUsd: ZERO,
+    drawdownUsd: ZERO,
+    complete: initialValuation.missingVenues.length === 0,
+    missingVenues: initialValuation.missingVenues,
+  });
 
-  const points: PortfolioBenchmarkPoint[] = [];
+  const timeline =
+    input.timeline === undefined
+      ? [
+          ...new Set(
+            venues.flatMap((venue) => normalizedBooks[venue]!.map((book) => book.fetchedAt)),
+          ),
+        ].sort((left, right) => left - right)
+      : normalizeTimeline(input.timeline);
+  const timestamps = [...new Set([input.initialAt, ...timeline])].sort(
+    (left, right) => left - right,
+  );
+
   let peakEquityUsd = initialCostUsd;
   for (const timestamp of timestamps) {
-    let equityUsd = ZERO;
-    let fullyPriced = true;
-    for (const venue of venues) {
-      const inventory = input.initialInventories[venue]!;
-      equityUsd = equityUsd.plus(inventory.usdt);
-      if (inventory.base.isZero()) continue;
-      const book = latestBookAtOrBefore(normalizedBooks[venue]!, timestamp);
-      if (book === undefined) {
-        fullyPriced = false;
-        break;
-      }
-      const sell = walkSellBids(book.bids, inventory.base);
-      const feeRate = input.feeBps[venue]!.div(TEN_THOUSAND);
-      equityUsd = equityUsd.plus(sell.quoteReceived.mul(ONE.minus(feeRate)));
-    }
-    if (!fullyPriced) continue;
-    const drawdownUsd = Decimal.max(ZERO, peakEquityUsd.minus(equityUsd));
-    points.push({
+    if (timestamp === input.initialAt) continue;
+    const valuation = valueAt(
       timestamp,
-      equityUsd,
+      venues,
+      normalizedBooks,
+      input.initialInventories,
+      input.feeBps,
+    );
+    if (valuation.equityUsd === null) {
+      pointByTimestamp.set(timestamp, {
+        timestamp,
+        equityUsd: null,
+        initialCostUsd,
+        totalPnlUsd: null,
+        drawdownUsd: null,
+        complete: false,
+        missingVenues: valuation.missingVenues,
+      });
+      continue;
+    }
+    const drawdownUsd = Decimal.max(ZERO, peakEquityUsd.minus(valuation.equityUsd));
+    pointByTimestamp.set(timestamp, {
+      timestamp,
+      equityUsd: valuation.equityUsd,
       initialCostUsd,
-      totalPnlUsd: equityUsd.minus(initialCostUsd),
+      totalPnlUsd: valuation.equityUsd.minus(initialCostUsd),
       drawdownUsd,
+      complete: true,
+      missingVenues: [],
     });
-    peakEquityUsd = Decimal.max(peakEquityUsd, equityUsd);
+    peakEquityUsd = Decimal.max(peakEquityUsd, valuation.equityUsd);
   }
-  return points;
+
+  return [...pointByTimestamp.values()].sort((left, right) => left.timestamp - right.timestamp);
 }
 
 /**
- * Compares strategy and buy-and-hold points on exact timestamps. A strategy
- * point without a baseline point is reported as missing and never treated as
- * profitable by default.
+ * Compares strategy and buy-and-hold points on exact timestamps. Duplicate
+ * strategy timestamps are merged (the last supplied point wins at that
+ * timestamp). An incomplete baseline never produces a positive comparison.
  */
 export function comparePortfolioToBuyHold(
   strategyPoints: readonly PortfolioBenchmarkComparablePoint[],
-  baselinePoints: readonly PortfolioBenchmarkComparablePoint[],
+  baselinePoints: readonly PortfolioBenchmarkPoint[],
 ): PortfolioBenchmarkComparison {
-  const baselineByTimestamp = new Map<number, PortfolioBenchmarkComparablePoint>();
+  const strategyByTimestamp = new Map<number, PortfolioBenchmarkComparablePoint>();
+  for (const point of strategyPoints) {
+    if (!Number.isFinite(point.timestamp)) throw new Error('strategy timestamp must be finite');
+    strategyByTimestamp.set(point.timestamp, point);
+  }
+  const mergedStrategyPoints = [...strategyByTimestamp.values()].sort(
+    (left, right) => left.timestamp - right.timestamp,
+  );
+
+  const baselineByTimestamp = new Map<number, PortfolioBenchmarkPoint>();
   for (const point of baselinePoints) {
     if (!Number.isFinite(point.timestamp)) throw new Error('baseline timestamp must be finite');
-    if (baselineByTimestamp.has(point.timestamp)) {
-      throw new Error(`duplicate baseline timestamp ${point.timestamp}`);
+    const existing = baselineByTimestamp.get(point.timestamp);
+    if (existing === undefined || point.complete) {
+      baselineByTimestamp.set(point.timestamp, point);
     }
-    baselineByTimestamp.set(point.timestamp, point);
   }
+  const mergedBaselinePoints = [...baselineByTimestamp.values()].sort(
+    (left, right) => left.timestamp - right.timestamp,
+  );
+
+  const strategyFirstAt = mergedStrategyPoints[0]?.timestamp ?? null;
+  const strategyLastAt = mergedStrategyPoints.at(-1)?.timestamp ?? null;
+  const baselineFirstAt = strategyFirstAt;
+  const baselineLastAt = strategyLastAt;
+  const completeBaselinePoints = mergedBaselinePoints.filter(
+    (point) => point.complete && point.equityUsd !== null && point.totalPnlUsd !== null,
+  );
+  const baselineFirstKnownAt = completeBaselinePoints[0]?.timestamp ?? null;
+  const baselineLastKnownAt = completeBaselinePoints.at(-1)?.timestamp ?? null;
+  const firstBaseline = mergedBaselinePoints[0];
+  const lastBaseline = mergedBaselinePoints.at(-1);
+  const initialComplete =
+    strategyFirstAt !== null &&
+    firstBaseline?.timestamp === strategyFirstAt &&
+    firstBaseline.complete &&
+    firstBaseline.equityUsd !== null &&
+    firstBaseline.totalPnlUsd !== null;
+  const finalComplete =
+    strategyLastAt !== null &&
+    lastBaseline?.timestamp === strategyLastAt &&
+    lastBaseline.complete &&
+    lastBaseline.equityUsd !== null &&
+    lastBaseline.totalPnlUsd !== null;
 
   const points: PortfolioBenchmarkComparisonPoint[] = [];
   const missingBaselineTimestamps: number[] = [];
-  const seenStrategyTimestamps = new Set<number>();
-  for (const strategy of [...strategyPoints].sort(
-    (left, right) => left.timestamp - right.timestamp,
-  )) {
-    if (!Number.isFinite(strategy.timestamp)) throw new Error('strategy timestamp must be finite');
-    if (seenStrategyTimestamps.has(strategy.timestamp)) {
-      throw new Error(`duplicate strategy timestamp ${strategy.timestamp}`);
-    }
-    seenStrategyTimestamps.add(strategy.timestamp);
+  const incompleteReasons = new Set<string>();
+  if (mergedStrategyPoints.length === 0) incompleteReasons.add('empty_strategy_points');
+  if (mergedBaselinePoints.length === 0) incompleteReasons.add('empty_baseline');
+  if (!initialComplete) {
+    if (firstBaseline === undefined) incompleteReasons.add('baseline_missing_initial_point');
+    else if (firstBaseline.timestamp !== strategyFirstAt) {
+      incompleteReasons.add('baseline_first_timestamp_mismatch');
+    } else incompleteReasons.add('initial_baseline_unknown');
+  }
+  if (!finalComplete) {
+    if (lastBaseline === undefined) incompleteReasons.add('baseline_missing_final_point');
+    else if (lastBaseline.timestamp !== strategyLastAt) {
+      incompleteReasons.add('baseline_last_timestamp_mismatch');
+    } else incompleteReasons.add('final_baseline_unknown');
+  }
+
+  for (const strategy of mergedStrategyPoints) {
     const baseline = baselineByTimestamp.get(strategy.timestamp);
-    if (baseline === undefined) {
+    if (
+      baseline === undefined ||
+      !baseline.complete ||
+      baseline.equityUsd === null ||
+      baseline.totalPnlUsd === null
+    ) {
       missingBaselineTimestamps.push(strategy.timestamp);
       continue;
     }
@@ -210,9 +361,28 @@ export function comparePortfolioToBuyHold(
       strategyGainVsBuyHoldUsd: strategy.totalPnlUsd.minus(baseline.totalPnlUsd),
     });
   }
+  if (missingBaselineTimestamps.length > 0) {
+    incompleteReasons.add('missing_baseline_timestamps');
+  }
+
+  const complete =
+    mergedStrategyPoints.length > 0 &&
+    mergedBaselinePoints.length > 0 &&
+    initialComplete &&
+    finalComplete &&
+    missingBaselineTimestamps.length === 0;
   return {
     points,
     missingBaselineTimestamps,
-    complete: missingBaselineTimestamps.length === 0,
+    strategyFirstAt,
+    strategyLastAt,
+    baselineFirstAt,
+    baselineLastAt,
+    baselineFirstKnownAt,
+    baselineLastKnownAt,
+    initialComplete,
+    finalComplete,
+    complete,
+    incompleteReasons: [...incompleteReasons],
   };
 }
