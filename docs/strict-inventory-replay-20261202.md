@@ -80,3 +80,24 @@ Validation: 107 test files / 938 tests passed; `npm run typecheck` passed. These
 The separate WLFI-only event replay is also not profitable: its train subtotal is positive (`0.0072461519`) but its full terminal NAV PnL is `-0.0246223970`, and test is UNKNOWN. Partial-order cash flows must not replace full portfolio equity. Four-market results divide 10 USDT among four venue-symbol inventories and are not aligned to a single-coin live account.
 
 The generic two-CLI capture finished with 5,164 valid books and 70 public trades, zero book errors, zero unknown aggressors, and zero missing exchange timestamps. The native same-pair multi-asset capture is now running and writing independent per-asset databases. Mid-run inventory taker checks are not accepted results: BABYSHARK continuous PnL is `-0.1840083918` and WARD is `-0.0455364477`, both with one trade and worse than buy-hold. Final capture results must be recomputed after the complete window.
+
+## Final Native Candidate Replays
+
+The native 15-minute same-pair capture completed without book errors:
+
+- BABYSHARK: 1,867 valid books and 76 public trades.
+- WARD: 4,144 valid books and 13 public trades.
+- Both asset contracts were independently verified on Gate and Bitget using `data/backtests/rotation-native-20261202/market-metadata.json`.
+
+Final taker inventory results:
+
+| Candidate | Continuous trades | Continuous PnL (USDT) |      Buy-hold |      Test PnL | Strict result |
+| --------- | ----------------: | --------------------: | ------------: | ------------: | ------------- |
+| BABYSHARK |                 1 |         -0.0699139560 | -0.0721875515 | -0.1990221124 | REJECT        |
+| WARD      |                 1 |         -0.0687374645 | -0.0436748542 | -0.0727038594 | REJECT        |
+
+Reports: `data/backtests/rotation-native-20261202/babyshark-final.json` and `data/backtests/rotation-native-20261202/ward-final.json`.
+
+Both have only one direction with positive executable probes and no positive reverse execution. The first trade exhausts the cash/inventory needed for another same-direction trade. Both tests lose money and underperform same-inventory buy-hold; neither supplies sufficient duration or two-way sample evidence. They are rejected for a pure taker inventory-rotation strategy, not promoted to live trading.
+
+Next research priority is candidate discovery and actual inventory recovery, not relaxing these thresholds. A high displayed spread is not enough: require a funded exit, affordable and available recovery, and repeatable out-of-sample equity growth.
