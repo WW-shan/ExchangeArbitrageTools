@@ -388,11 +388,20 @@ function main(): void {
   const statuses: AssessmentStatus[] = [
     ...QUEUE_MODELS.map((model) => twoLeg[model].overallStatus),
   ];
+  const replay = stats.replay;
+  const dataMode = replay?.dataMode ?? 'CONTINUOUS_WS';
+  const rawStatus = overallStatus(statuses);
+  const assessmentStatus =
+    dataMode === 'OBSERVED_EVENT_SUBSET' && rawStatus !== 'UNKNOWN'
+      ? 'INSUFFICIENT_DATA'
+      : rawStatus;
   const payload = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
     assessment: {
-      status: overallStatus(statuses),
+      status: assessmentStatus,
+      dataMode,
+      replay,
       strictReady: false,
       warning:
         'Research replay only. Maker queue fills are unobservable counterfactuals; no live trading is performed.',
@@ -421,6 +430,7 @@ function main(): void {
       takerFeeOverrides: Object.fromEntries(
         [...takerFeeOverrides.entries()].map(([venue, value]) => [venue, value.toFixed()]),
       ),
+      replayProvenance: replay,
     },
     rowCounts: stats,
     coverage: {
@@ -555,6 +565,7 @@ function emptyLoadStats(): MakerQueueLoadStats {
     wsMarkets: [],
     tradeWsMarkets: [],
     excludedMarkets: [],
+    replay: null,
   };
 }
 
@@ -591,6 +602,7 @@ function mergeLoadStats(target: MakerQueueLoadStats, source: MakerQueueLoadStats
   target.excludedMarkets = [
     ...new Set([...target.excludedMarkets, ...source.excludedMarkets]),
   ].sort();
+  if (target.replay === null) target.replay = source.replay;
 }
 
 function combineStatuses(statuses: readonly AssessmentStatus[]): AssessmentStatus {

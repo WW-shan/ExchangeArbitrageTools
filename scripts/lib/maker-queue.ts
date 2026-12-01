@@ -71,6 +71,13 @@ export interface VenueFees {
   takerBps: Decimal;
 }
 
+export interface MakerQueueReplayMetadata {
+  dataMode: 'OBSERVED_EVENT_SUBSET' | 'CONTINUOUS_WS' | 'UNKNOWN';
+  continuousRecording: boolean;
+  sourceDb: string | null;
+  eventCount: number | null;
+}
+
 export interface MakerQueueLoadStats {
   ticks: {
     rowsRead: number;
@@ -94,6 +101,7 @@ export interface MakerQueueLoadStats {
   wsMarkets: string[];
   tradeWsMarkets: string[];
   excludedMarkets: string[];
+  replay: MakerQueueReplayMetadata | null;
 }
 
 export interface MakerQueueData {
@@ -108,6 +116,41 @@ export interface MakerQueueLoadOptions {
   venues: readonly string[];
   symbols: readonly string[] | 'all';
   maxBookDepth?: number;
+}
+
+function readReplayExportMetadata(database: DatabaseSync): MakerQueueReplayMetadata | null {
+  const table = database
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'replay_export_metadata'",
+    )
+    .get() as { name?: string } | undefined;
+  if (table === undefined) return null;
+  const rows = database
+    .prepare('SELECT key, value_json FROM replay_export_metadata')
+    .all() as Array<{ key: string; value_json: string }>;
+  const values = new Map<string, unknown>();
+  for (const row of rows) {
+    try {
+      values.set(String(row.key), JSON.parse(String(row.value_json)) as unknown);
+    } catch {
+      values.set(String(row.key), null);
+    }
+  }
+  const rawDataMode = values.get('dataMode');
+  const dataMode =
+    rawDataMode === 'OBSERVED_EVENT_SUBSET'
+      ? 'OBSERVED_EVENT_SUBSET'
+      : rawDataMode === 'CONTINUOUS_WS'
+        ? 'CONTINUOUS_WS'
+        : 'UNKNOWN';
+  const rawSourceDb = values.get('sourceDb');
+  const rawEventCount = Number(values.get('eventCount'));
+  return {
+    dataMode,
+    continuousRecording: values.get('continuousRecording') === true,
+    sourceDb: typeof rawSourceDb === 'string' ? rawSourceDb : null,
+    eventCount: Number.isInteger(rawEventCount) && rawEventCount >= 0 ? rawEventCount : null,
+  };
 }
 
 interface RawTickRow {
@@ -274,6 +317,7 @@ export function loadMakerQueueData(options: MakerQueueLoadOptions): MakerQueueDa
       wsMarkets: [],
       tradeWsMarkets: [...tradeWsMarkets].sort(),
       excludedMarkets: [],
+      replay: readReplayExportMetadata(tickDb),
     };
 
     for (const rawRow of tickIterator) {
