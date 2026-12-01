@@ -19,6 +19,11 @@ import {
   type PortfolioTickLoadResult,
 } from './lib/portfolio-db.js';
 import type { TickBook } from './lib/tick-backtest.js';
+import {
+  buildBuyAndHoldBenchmark,
+  comparePortfolioToBuyHold,
+  type PortfolioBenchmarkComparisonPoint,
+} from './lib/portfolio-benchmark.js';
 
 const ZERO = new Decimal(0);
 const DEFAULT_FEES = 'gateio=2.97,bitget=2';
@@ -785,6 +790,7 @@ export interface SymbolSplitOutcome {
   missingVenues: PortfolioVenueId[];
   observations: { total: number; gateio: number; bitget: number };
   initialBalances: Record<PortfolioVenueId, PortfolioVenueBalance>;
+  books: Readonly<Record<PortfolioVenueId, readonly TickBook[]>>;
   result: PortfolioBacktestResult | null;
 }
 
@@ -830,6 +836,7 @@ export function runSymbolSplit(input: {
       missingVenues,
       observations,
       initialBalances: input.initialBalances,
+      books: input.books,
       result: null,
     };
   }
@@ -840,6 +847,7 @@ export function runSymbolSplit(input: {
       missingVenues,
       observations,
       initialBalances: input.initialBalances,
+      books: input.books,
       result: null,
     };
   }
@@ -849,6 +857,7 @@ export function runSymbolSplit(input: {
     missingVenues,
     observations,
     initialBalances: input.initialBalances,
+    books: input.books,
     result: runPortfolioBacktest({
       executionMode: 'parallel_fok',
       symbol: input.symbol,
@@ -1090,6 +1099,21 @@ export interface SerializedPortfolioSplit {
   finalUnliquidatableBase: Record<PortfolioVenueId, number>;
   batches: SerializedPortfolioBatch[];
   equityCurve: SerializedEquityPoint[];
+  buyHoldBenchmark?: {
+    initialEquityUsd: number;
+    finalEquityUsd: number;
+    totalPnlUsd: number;
+    strategyGainVsBuyHoldUsd: number;
+    strategyBeatsBuyHold: boolean;
+    complete: boolean;
+    missingBaselineTimestamps: number[];
+  };
+  benchmarkCurve?: Array<{
+    at: number;
+    buyHoldEquityUsd: number;
+    buyHoldTotalPnlUsd: number;
+    strategyGainVsBuyHoldUsd: number;
+  }>;
 }
 
 function serializeVenueBalance(balance: PortfolioVenueBalance): SerializedVenueBalance {
@@ -1213,12 +1237,55 @@ export function serializePortfolioSplit(input: {
   start: number | null;
   end: number | null;
   observations: { total: number; gateio: number; bitget: number };
+  fees: Readonly<Record<PortfolioVenueId, Decimal>>;
+  books?: Readonly<Record<PortfolioVenueId, readonly TickBook[]>>;
 }): SerializedPortfolioSplit {
   const statusCounts: Record<string, number> = {};
   for (const batch of input.result.batches) {
     statusCounts[batch.status] = (statusCounts[batch.status] ?? 0) + 1;
   }
   const at = input.start ?? input.result.equityCurve[0]?.at ?? 0;
+  const benchmark = input.books
+    ? comparePortfolioToBuyHold(
+        [
+          {
+            timestamp: at,
+            equityUsd: input.result.initialEquityUsd,
+            totalPnlUsd: ZERO,
+          },
+          ...input.result.equityCurve.map((point) => ({
+            timestamp: point.at,
+            equityUsd: point.equityUsd,
+            totalPnlUsd: point.equityUsd.minus(input.result.initialEquityUsd),
+          })),
+        ],
+        buildBuyAndHoldBenchmark({
+          initialInventories: input.initialBalances,
+          books: input.books,
+          feeBps: input.fees,
+        }),
+      )
+    : undefined;
+  const benchmarkCurve = benchmark?.points.map((point: PortfolioBenchmarkComparisonPoint) => ({
+    at: point.timestamp,
+    buyHoldEquityUsd: numberJson(point.baselineEquityUsd),
+    buyHoldTotalPnlUsd: numberJson(point.baselineTotalPnlUsd),
+    strategyGainVsBuyHoldUsd: numberJson(point.strategyGainVsBuyHoldUsd),
+  }));
+  const lastBenchmark = benchmarkCurve?.at(-1);
+  const firstBenchmark = benchmarkCurve?.[0];
+  const benchmarkSummary =
+    lastBenchmark && firstBenchmark
+      ? {
+          initialEquityUsd: numberJson(firstBenchmark.buyHoldEquityUsd),
+          finalEquityUsd: numberJson(lastBenchmark.buyHoldEquityUsd),
+          totalPnlUsd: numberJson(lastBenchmark.buyHoldTotalPnlUsd),
+          strategyGainVsBuyHoldUsd: numberJson(lastBenchmark.strategyGainVsBuyHoldUsd),
+          strategyBeatsBuyHold: lastBenchmark.strategyGainVsBuyHoldUsd > 0,
+          complete: benchmark?.complete ?? false,
+          missingBaselineTimestamps: benchmark?.missingBaselineTimestamps ?? [],
+        }
+      : undefined;
   return {
     start: input.start,
     end: input.end,
@@ -1253,6 +1320,8 @@ export function serializePortfolioSplit(input: {
       serializeInitialPoint(input.result, input.initialBalances, at),
       ...input.result.equityCurve.map((point) => serializePoint(point, 'mark')),
     ],
+    ...(benchmarkSummary ? { buyHoldBenchmark: benchmarkSummary } : {}),
+    ...(benchmarkCurve ? { benchmarkCurve } : {}),
   };
 }
 
@@ -1443,6 +1512,8 @@ export function buildPortfolioReport(input: BuildPortfolioReportInput): Portfoli
         start: range.start,
         end: range.end,
         observations: outcome.observations,
+        fees: input.options.fees,
+        books: outcome.books,
       });
     };
     symbolReports.push({

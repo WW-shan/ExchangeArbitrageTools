@@ -748,23 +748,42 @@ interface LoadedTickData {
 function loadTickData(dbPath: string, requestedSymbols: readonly string[] | 'all'): LoadedTickData {
   if (!existsSync(dbPath)) throw new Error(`database not found: ${dbPath}`);
   const db = new DatabaseSync(dbPath, { readOnly: true });
+  let availableSymbols: string[];
   let rows: RawTickRow[];
   try {
+    availableSymbols = (
+      db
+        .prepare(
+          `SELECT DISTINCT unified_symbol
+           FROM tick_books
+           WHERE venue_id IN ('gateio', 'bitget')
+           ORDER BY unified_symbol ASC`,
+        )
+        .all() as Array<{ unified_symbol: string }>
+    )
+      .map((row) => String(row.unified_symbol).trim().toUpperCase())
+      .filter(Boolean);
+    const selectedSymbols =
+      requestedSymbols === 'all'
+        ? availableSymbols
+        : requestedSymbols.map((symbol) => symbol.trim().toUpperCase()).filter(Boolean);
+    if (selectedSymbols.length === 0) throw new Error('no symbols selected');
+    const symbolFilter =
+      requestedSymbols === 'all'
+        ? ''
+        : ` AND UPPER(unified_symbol) IN (${selectedSymbols.map(() => '?').join(', ')})`;
     rows = db
       .prepare(
         `SELECT id, tick_id, venue_id, unified_symbol, fetched_at, bids_json, asks_json, error
          FROM tick_books
-         WHERE venue_id IN ('gateio', 'bitget')
+         WHERE venue_id IN ('gateio', 'bitget')${symbolFilter}
          ORDER BY fetched_at ASC, id ASC`,
       )
-      .all() as unknown as RawTickRow[];
+      .all(...(requestedSymbols === 'all' ? [] : selectedSymbols)) as unknown as RawTickRow[];
   } finally {
     db.close();
   }
 
-  const availableSymbols = [
-    ...new Set(rows.map((row) => String(row.unified_symbol).trim().toUpperCase())),
-  ].sort();
   const selectedSymbols =
     requestedSymbols === 'all'
       ? availableSymbols

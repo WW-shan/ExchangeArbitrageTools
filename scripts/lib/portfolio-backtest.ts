@@ -45,6 +45,7 @@ export interface PortfolioBacktestInput {
   notionalCapUsd: Decimal;
   singleLegFailure?: PortfolioSingleLegFailure;
   exitBooks?: Readonly<Partial<Record<PortfolioVenueId, TickBook>>>;
+  maxEquityPoints?: number;
 }
 
 export type PortfolioBatchStatus = 'closed' | 'hedged' | 'hedged_partial' | 'unhedged';
@@ -705,6 +706,11 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
   const batches: PortfolioBatch[] = [];
   const rejectionReasons: Record<string, number> = {};
   const equityCurve: PortfolioEquityPoint[] = [];
+  const equityTimes = new Set<number>();
+  const maxEquityPoints = input.maxEquityPoints ?? 1000;
+  if (!Number.isInteger(maxEquityPoints) || maxEquityPoints < 2) {
+    throw new Error('maxEquityPoints must be an integer >= 2');
+  }
   const initialEquityUsd = states.gateio.usdt
     .plus(states.gateio.costBasisUsd)
     .plus(states.bitget.usdt)
@@ -742,6 +748,22 @@ export function runPortfolioBacktest(input: PortfolioBacktestInput): PortfolioBa
     peakEquityUsd = maxDecimal(peakEquityUsd, point.equityUsd);
     maxDrawdownUsd = maxDecimal(maxDrawdownUsd, point.drawdownUsd);
     equityCurve.push(point);
+    equityTimes.add(at);
+    if (equityCurve.length > maxEquityPoints) {
+      const sampled: PortfolioEquityPoint[] = [];
+      for (const point of equityCurve) {
+        if (batches.some((batch) => batch.executedAt === point.at || batch.closedAt === point.at)) {
+          sampled.push(point);
+        }
+      }
+      for (let index = 0; index < maxEquityPoints - 1; index += 1) {
+        const sourceIndex = Math.floor((index * (equityCurve.length - 1)) / (maxEquityPoints - 1));
+        const point = equityCurve[sourceIndex]!;
+        if (!sampled.includes(point)) sampled.push(point);
+      }
+      sampled.sort((left, right) => left.at - right.at);
+      equityCurve.splice(0, equityCurve.length, ...sampled);
+    }
     return point;
   };
 

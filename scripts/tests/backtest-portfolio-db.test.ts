@@ -464,6 +464,7 @@ describe('tick DB loading and report output', () => {
       start: 1_000,
       end: 2_000,
       observations: { total: 0, gateio: 0, bitget: 0 },
+      fees: { gateio: D('2.97'), bitget: D('2') },
     });
     expect(split.initialEquityUsd).toBe(200);
     expect(split.finalLiquidationEquityUsd).toBe(200);
@@ -490,6 +491,7 @@ describe('tick DB loading and report output', () => {
           missingVenues: [],
           observations: { total: 0, gateio: 0, bitget: 0 },
           initialBalances,
+          books: { gateio: [], bitget: [] },
           result,
         },
       ]).initialEquityUsd.toFixed(),
