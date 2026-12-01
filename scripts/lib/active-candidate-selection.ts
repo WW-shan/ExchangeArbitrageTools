@@ -15,6 +15,7 @@ const DEFAULT_MIN_KNOWN_AGGRESSOR_RATIO = 0.95;
 const DEFAULT_MIN_VALID_L2_EVENTS = 2;
 const DEFAULT_MIN_BOTH_SIDES_EVENTS = 1;
 const DEFAULT_MIN_TRANSIENT_EPISODES = 1;
+const DEFAULT_MIN_REVERSE_EXECUTABLE_EPISODES = 0;
 const DEFAULT_MAX_BOOK_AGE_MS = 5_000;
 const DEFAULT_MAX_PAIR_SKEW_MS = 1_500;
 const DEFAULT_MAX_ACTIVITY_AGE_MS = 180_000;
@@ -29,6 +30,7 @@ export interface ActiveCandidateSelectionOptions {
   minValidL2Events?: number;
   minBothSidesEvents?: number;
   minTransientEpisodes?: number;
+  minReverseExecutableEpisodes?: number;
   maxBookAgeMs?: number;
   maxPairSkewMs?: number;
   maxActivityAgeMs?: number;
@@ -138,6 +140,7 @@ export interface ActiveCandidateReport {
     minValidL2Events: number;
     minBothSidesEvents: number;
     minTransientEpisodes: number;
+    minReverseExecutableEpisodes: number;
     maxBookAgeMs: number;
     maxPairSkewMs: number;
     maxActivityAgeMs: number;
@@ -759,6 +762,7 @@ function evaluateGroup(input: {
     minValidL2Events: number;
     minBothSidesEvents: number;
     minTransientEpisodes: number;
+    minReverseExecutableEpisodes: number;
     maxActivityAgeMs: number;
   };
 }): ActiveCandidateGroupEvidence {
@@ -831,6 +835,9 @@ function evaluateGroup(input: {
   }
   if (episodes.transientEpisodeCount < input.options.minTransientEpisodes) {
     failures.push('transient_episode_below_min');
+  }
+  if (episodes.reverseExecutableEpisodeCount < input.options.minReverseExecutableEpisodes) {
+    failures.push('no_reverse_executable_episode');
   }
   if (episodes.persistentEpisodeCount > 0 && episodes.transientEpisodeCount === 0) {
     failures.push('persistent_spread_without_transient_evidence');
@@ -915,6 +922,10 @@ export function buildActiveCandidateReport(input: {
     minTransientEpisodes: positiveInteger(
       input.options?.minTransientEpisodes,
       DEFAULT_MIN_TRANSIENT_EPISODES,
+    ),
+    minReverseExecutableEpisodes: nonNegativeInteger(
+      input.options?.minReverseExecutableEpisodes,
+      DEFAULT_MIN_REVERSE_EXECUTABLE_EPISODES,
     ),
     maxBookAgeMs: positiveInteger(input.options?.maxBookAgeMs, DEFAULT_MAX_BOOK_AGE_MS),
     maxPairSkewMs: positiveInteger(input.options?.maxPairSkewMs, DEFAULT_MAX_PAIR_SKEW_MS),

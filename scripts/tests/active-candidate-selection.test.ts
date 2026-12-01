@@ -264,6 +264,8 @@ function buildFixture(input: {
   eventCount?: number;
   transient?: boolean;
   netBps?: string;
+  reverse?: boolean;
+  episodeTradeEvidence?: 'BOTH_SIDES' | 'ONE_SIDE' | 'NONE' | 'UNKNOWN';
 }): { database: DatabaseSync; jsonl: string } {
   const directory = tempDir();
   const dbPath = join(directory, 'discovery.sqlite');
@@ -311,6 +313,8 @@ function buildFixture(input: {
     base: input.base,
     at: input.at + 1,
     transient: input.transient ?? true,
+    reverse: input.reverse ?? false,
+    tradeEvidence: input.episodeTradeEvidence,
   });
   return { database, jsonl: jsonlPath };
 }
@@ -593,5 +597,81 @@ describe('active candidate selection', () => {
     expect(report.groupCount).toBe(2);
     expect(new Set(report.groups.map((group) => group.identityKey)).size).toBe(2);
     database.close();
+  });
+
+  it('keeps reverse-zero candidates eligible when the reverse episode filter is disabled', () => {
+    const at = 5_000_000;
+    const { database, jsonl } = buildFixture({
+      base: 'UP',
+      identityKey: `ethereum:${GATE_WALLET}`,
+      at,
+    });
+    const report = buildActiveCandidateReport({
+      database,
+      discoveryDbPath: jsonl,
+      discoveryJsonlPath: jsonl,
+      jsonl: parseDiscoverySelectionJsonl(jsonl),
+      options: { now: at + 10, lookbackMs: 300_000 },
+    });
+    const group = report.groups[0];
+    expect(report.options.minReverseExecutableEpisodes).toBe(0);
+    expect(group?.episodes.reverseExecutableEpisodeCount).toBe(0);
+    expect(group?.eligible).toBe(true);
+    database.close();
+  });
+
+  it('requires reverse executable episodes rather than both-sides trade evidence when enabled', () => {
+    const at = 6_000_000;
+    const noReverse = buildFixture({
+      base: 'NES',
+      identityKey: `ethereum:${GATE_WALLET}`,
+      at,
+      reverse: false,
+      episodeTradeEvidence: 'BOTH_SIDES',
+    });
+    const report = buildActiveCandidateReport({
+      database: noReverse.database,
+      discoveryDbPath: noReverse.jsonl,
+      discoveryJsonlPath: noReverse.jsonl,
+      jsonl: parseDiscoverySelectionJsonl(noReverse.jsonl),
+      options: { now: at + 10, lookbackMs: 300_000, minReverseExecutableEpisodes: 1 },
+    });
+    const group = report.groups[0];
+    expect(report.groupCount).toBe(1);
+    expect(group?.episodes.bothSidesEpisodeCount).toBe(1);
+    expect(group?.episodes.reverseExecutableEpisodeCount).toBe(0);
+    expect(group?.eligible).toBe(false);
+    expect(group?.failures).toContain('no_reverse_executable_episode');
+    expect(buildActiveReplaySelectionFile({ report, limit: 2 }).groups).toEqual([]);
+    noReverse.database.close();
+
+    const reverse = buildFixture({
+      base: 'WLFI',
+      identityKey: `ethereum:${GATE_WALLET}`,
+      at: at + 100,
+      reverse: true,
+      episodeTradeEvidence: 'ONE_SIDE',
+    });
+    const permissive = buildActiveCandidateReport({
+      database: reverse.database,
+      discoveryDbPath: reverse.jsonl,
+      discoveryJsonlPath: reverse.jsonl,
+      jsonl: parseDiscoverySelectionJsonl(reverse.jsonl),
+      options: { now: at + 110, lookbackMs: 300_000, minReverseExecutableEpisodes: 1 },
+    });
+    const strict = buildActiveCandidateReport({
+      database: reverse.database,
+      discoveryDbPath: reverse.jsonl,
+      discoveryJsonlPath: reverse.jsonl,
+      jsonl: parseDiscoverySelectionJsonl(reverse.jsonl),
+      options: { now: at + 110, lookbackMs: 300_000, minReverseExecutableEpisodes: 2 },
+    });
+    expect(permissive.groups[0]?.episodes.bothSidesEpisodeCount).toBe(0);
+    expect(permissive.groups[0]?.episodes.reverseExecutableEpisodeCount).toBe(1);
+    expect(permissive.groups[0]?.eligible).toBe(true);
+    expect(strict.groupCount).toBe(1);
+    expect(strict.eligibleGroupCount).toBe(0);
+    expect(strict.groups[0]?.failures).toContain('no_reverse_executable_episode');
+    reverse.database.close();
   });
 });

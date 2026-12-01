@@ -19,6 +19,14 @@ function positiveIntegerArg(name: string, fallback: number): number {
   return value;
 }
 
+function nonNegativeIntegerArg(name: string, fallback: number): number {
+  const value = Number(arg(name, String(fallback)));
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative integer`);
+  }
+  return value;
+}
+
 function ratioArg(name: string, fallback: number): number {
   const value = Number(arg(name, String(fallback)));
   if (!Number.isFinite(value) || value < 0 || value > 1) {
@@ -63,6 +71,7 @@ function main(): void {
         minValidL2Events: positiveIntegerArg('--min-valid-l2-events', 2),
         minBothSidesEvents: positiveIntegerArg('--min-both-sides-events', 1),
         minTransientEpisodes: positiveIntegerArg('--min-transient-episodes', 1),
+        minReverseExecutableEpisodes: nonNegativeIntegerArg('--min-reverse-episodes', 0),
         maxBookAgeMs: positiveIntegerArg('--max-book-age-ms', 5_000),
         maxPairSkewMs: positiveIntegerArg('--max-pair-skew-ms', 1_500),
         maxActivityAgeMs: positiveIntegerArg('--max-activity-age-ms', 180_000),
