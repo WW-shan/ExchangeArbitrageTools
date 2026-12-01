@@ -1,12 +1,22 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Decimal } from '@arb/core';
 import {
-  buildEquityCurve,
+  buildIndependentSplitEquity,
+  buildSplitEquityCsv,
+  determineSplitStatus,
+  parseTrainFraction,
+  SPLIT_STATUS_CRITERIA,
+  splitByObservationTime,
+  type SplitMetrics,
+} from './lib/backtest-split.js';
+import {
   parseBookLevels,
   runTickBacktest,
   type AggregateSummary,
+  type TickBacktestResult,
+  type TickBacktestTrade,
   type TickBook,
 } from './lib/tick-backtest.js';
 
@@ -81,9 +91,71 @@ function serializeGroups(
   );
 }
 
-function csvCell(value: string | number): string {
-  const text = String(value);
-  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+function serializeTrade(trade: TickBacktestTrade): Record<string, string | number> {
+  return {
+    closedAt: trade.closedAt,
+    unifiedSymbol: trade.unifiedSymbol,
+    direction: trade.direction,
+    notional: trade.notional.toFixed(),
+    grossBps: numberJson(trade.grossBps),
+    feesBps: numberJson(trade.feesBps),
+    netBps: numberJson(trade.netBps),
+    pnlUsd: numberJson(trade.pnlUsd),
+    buyBookAgeMs: trade.buyBookAgeMs,
+    sellBookAgeMs: trade.sellBookAgeMs,
+    gapMs: trade.gapMs,
+  };
+}
+
+function splitMetricsOf(result: TickBacktestResult, observations: number): SplitMetrics {
+  return {
+    observations,
+    samplesEvaluated: result.samplesEvaluated,
+    samplesRejected: result.samplesRejected,
+    tradeCount: result.count,
+    totalPnl: result.totalPnl,
+  };
+}
+
+function serializeSplitResult(
+  result: TickBacktestResult,
+  input: { start: number | null; end: number | null; observations: number },
+): Record<string, unknown> {
+  return {
+    start: input.start,
+    end: input.end,
+    bookCount: input.observations,
+    samplesEvaluated: result.samplesEvaluated,
+    samplesRejected: result.samplesRejected,
+    samplesAccepted: result.samplesAccepted,
+    count: result.count,
+    pnl: numberJson(result.totalPnl),
+    drawdown: numberJson(result.maxDrawdown),
+    meanPnl: numberJson(result.meanPnl),
+    medianPnl: numberJson(result.medianPnl),
+    p05: numberJson(result.p05),
+    p50: numberJson(result.p50),
+    p95: numberJson(result.p95),
+    winRate: result.winRate,
+    meanNetBps: numberJson(result.meanNetBps),
+    maxGapObserved: result.maxGapObserved,
+    trades: result.trades.map(serializeTrade),
+    byPair: serializeGroups(result.byPair),
+    byDirection: serializeGroups(result.byDirection),
+    byNotional: serializeGroups(result.byNotional),
+    rejection: {
+      count: result.samplesRejected,
+      reasons: result.rejectionReasons,
+    },
+  };
+}
+
+function resolveSplitCsvPath(raw: string, outputDir: string, stamp: string): string {
+  const fileName = `tick-backtest-equity-${stamp}.csv`;
+  const trimmed = raw.trim();
+  if (!trimmed) return join(outputDir, fileName);
+  const target = resolve(trimmed);
+  return /\.csv$/i.test(trimmed) ? target : join(target, fileName);
 }
 
 interface TickRow {
@@ -157,6 +229,8 @@ function main(): void {
   const notionals = parseNotionals(arg('--notional', '3,5,10'));
   const fees = parseFees(arg('--fees', 'gateio=2.97,bitget=2,weex=10'));
   const outputDir = resolve(arg('--out', 'data/backtests'));
+  const trainFraction = parseTrainFraction(arg('--train-fraction', '0.7'));
+  const splitOutputArg = arg('--split-output', '');
 
   const db = new DatabaseSync(dbPath, { readOnly: true });
   let books: TickBook[];
@@ -173,13 +247,30 @@ function main(): void {
     throw new Error(`missing taker fee for venue(s): ${missingFees.join(', ')}; pass --fees`);
   }
 
-  const result = runTickBacktest(books, {
+  const runOptions = {
     maxGapMs,
     executionLatencyMs,
     notionalSizes: notionals,
     minNetBps,
     fees,
     pairs,
+  };
+  const split = splitByObservationTime(books, trainFraction);
+  const trainResult = runTickBacktest(split.train, runOptions);
+  const testResult = runTickBacktest(split.test, runOptions);
+  const statusDecision = determineSplitStatus(
+    splitMetricsOf(trainResult, split.train.length),
+    splitMetricsOf(testResult, split.test.length),
+  );
+  const trainPayload = serializeSplitResult(trainResult, {
+    start: split.trainStart,
+    end: split.trainEnd,
+    observations: split.train.length,
+  });
+  const testPayload = serializeSplitResult(testResult, {
+    start: split.testStart,
+    end: split.testEnd,
+    observations: split.test.length,
   });
   const feeAssumptions = Object.fromEntries(
     Object.keys(fees)
@@ -189,70 +280,72 @@ function main(): void {
   const payload = {
     generatedAt: new Date().toISOString(),
     db: dbPath,
+    observationCount: books.length,
     filters: {
       pairs,
       maxGapMs,
       executionLatencyMs,
       notional: notionals.map((value) => value.toFixed()),
       minNetBps: numberJson(minNetBps),
+      trainFraction,
+      splitMode: 'chronological_time',
     },
-    samplesEvaluated: result.samplesEvaluated,
-    samplesRejected: result.samplesRejected,
-    samplesAccepted: result.samplesAccepted,
-    count: result.count,
-    totalPnl: numberJson(result.totalPnl),
-    meanPnl: numberJson(result.meanPnl),
-    medianPnl: numberJson(result.medianPnl),
-    p05: numberJson(result.p05),
-    p50: numberJson(result.p50),
-    p95: numberJson(result.p95),
-    winRate: result.winRate,
-    maxDrawdown: numberJson(result.maxDrawdown),
-    maxGapObserved: result.maxGapObserved,
     feeAssumptions,
-    rejectionReasons: result.rejectionReasons,
-    byPair: serializeGroups(result.byPair),
-    byDirection: serializeGroups(result.byDirection),
-    byNotional: serializeGroups(result.byNotional),
+    status: statusDecision.status,
+    statusReasons: statusDecision.reasons,
+    statusCriteria: SPLIT_STATUS_CRITERIA,
+    assessment: 'discovery_upper_bound',
+    strictReady: false,
+    strictBlockers: [
+      'notional_sizes_are_simulated_independently',
+      'inventory_and_capital_constraints_not_modeled',
+      'partial_fills_and_failure_costs_not_modeled',
+      'repeated_events_can_recount_persistent_opportunities',
+      'independent_episode_thresholds_not_enforced',
+    ],
+    split: {
+      mode: 'chronological_time',
+      trainFraction,
+      cutoffAt: split.cutoffAt,
+      trainStart: split.trainStart,
+      trainEnd: split.trainEnd,
+      testStart: split.testStart,
+      testEnd: split.testEnd,
+    },
+    train: trainPayload,
+    test: testPayload,
   };
 
   mkdirSync(outputDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const jsonPath = join(outputDir, `tick-backtest-${stamp}.json`);
-  const csvPath = join(outputDir, `tick-backtest-${stamp}.csv`);
+  const splitCsvPath = resolveSplitCsvPath(splitOutputArg, outputDir, stamp);
   writeFileSync(jsonPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-
-  const header =
-    'closed_at,unified_symbol,direction,notional,gross_bps,fees_bps,net_bps,pnl_usd,equity_usd,drawdown_usd,buy_book_age_ms,sell_book_age_ms,gap_ms';
-  const equityRows = buildEquityCurve(result.trades).map((point) =>
-    [
-      point.trade.closedAt,
-      point.trade.unifiedSymbol,
-      point.trade.direction,
-      point.trade.notional.toFixed(),
-      point.trade.grossBps.toFixed(6),
-      point.trade.feesBps.toFixed(6),
-      point.trade.netBps.toFixed(6),
-      point.trade.pnlUsd.toFixed(10),
-      point.equityUsd.toFixed(10),
-      point.drawdownUsd.toFixed(10),
-      point.trade.buyBookAgeMs,
-      point.trade.sellBookAgeMs,
-      point.trade.gapMs,
-    ]
-      .map(csvCell)
-      .join(','),
-  );
-  writeFileSync(csvPath, `${[header, ...equityRows].join('\n')}\n`, 'utf8');
+  mkdirSync(dirname(splitCsvPath), { recursive: true });
+  const equityPoints = buildIndependentSplitEquity({
+    train: trainResult.trades,
+    test: testResult.trades,
+  });
+  writeFileSync(splitCsvPath, buildSplitEquityCsv(equityPoints), 'utf8');
   console.log(
     JSON.stringify({
       json: jsonPath,
-      csv: csvPath,
-      samplesEvaluated: result.samplesEvaluated,
-      samplesRejected: result.samplesRejected,
-      count: result.count,
-      totalPnl: numberJson(result.totalPnl),
-      maxGapObserved: result.maxGapObserved,
+      equityCsv: splitCsvPath,
+      status: statusDecision.status,
+      statusReasons: statusDecision.reasons,
+      cutoffAt: split.cutoffAt,
+      train: {
+        start: split.trainStart,
+        end: split.trainEnd,
+        count: trainResult.count,
+        pnl: numberJson(trainResult.totalPnl),
+      },
+      test: {
+        start: split.testStart,
+        end: split.testEnd,
+        count: testResult.count,
+        pnl: numberJson(testResult.totalPnl),
+      },
     }),
   );
 }

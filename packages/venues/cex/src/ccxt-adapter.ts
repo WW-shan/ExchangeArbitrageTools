@@ -729,7 +729,10 @@ export class CcxtCexAdapter implements CexAdapter {
       timeout: 15_000,
       options: {
         defaultType: this.#marketType === 'perp' ? 'swap' : 'spot',
-        adjustForTimeDifference: true,
+        // Bitget's fetchTime probe can reset on the same restricted network
+        // as currency discovery. Public market loading does not need it; keep
+        // private API clock handling separate from this public fallback.
+        adjustForTimeDifference: this.#exchangeId !== 'bitget',
         // Gate's CCXT fetchMarkets defaults to spot + swap + future + option.
         // The extra delivery endpoint is irrelevant to S1 and can fail a
         // spot-only probe on its own. Keep the public market load spot-only.
@@ -841,7 +844,16 @@ export class CcxtCexAdapter implements CexAdapter {
   }
 
   async loadMarkets(): Promise<MarketMetadata[]> {
-    const markets = await this.call(false, () => this.#exchange.loadMarkets());
+    let markets: Record<string, Market>;
+    try {
+      markets = await this.call(false, () => this.#exchange.loadMarkets());
+    } catch (error) {
+      // CCXT caches the rejected load promise on the exchange instance. Clear
+      // it so a later attempt can recover instead of replaying the failure.
+      this.clearMarketsLoading();
+      if (!this.shouldRetryBitgetSpotWithoutCurrencies(error)) throw error;
+      markets = await this.loadBitgetSpotMarketsWithoutCurrencies();
+    }
     return Object.values(markets)
       .filter((market) => {
         const typed = market as Market & { spot?: boolean; swap?: boolean };
@@ -854,6 +866,73 @@ export class CcxtCexAdapter implements CexAdapter {
         supportsIoc: this.capabilities.ioc,
         supportsFok: this.capabilities.fok,
       }));
+  }
+
+  private shouldRetryBitgetSpotWithoutCurrencies(error: unknown): boolean {
+    if (this.#exchangeId !== 'bitget' || this.#marketType !== 'spot') return false;
+    const { status, rateLimited, permissionDenied, transient, message } =
+      classifyCcxtFailure(error);
+    if (rateLimited || permissionDenied || !transient) return false;
+    if (status !== undefined && status >= 400 && status < 500) return false;
+    // Only bypass currency discovery when that specific part of Bitget's
+    // loadMarkets path failed. A failure of the spot symbol endpoint itself
+    // must not be hidden behind a retry that calls the same endpoint again.
+    return (
+      /\/api\/v2\/spot\/public\/coins/i.test(message) ||
+      /\/api\/v2\/margin\/currencies/i.test(message) ||
+      /fetchCurrencies/i.test(message)
+    );
+  }
+
+  private async loadBitgetSpotMarketsWithoutCurrencies(): Promise<Record<string, Market>> {
+    const exchange = this.#exchange;
+    const previousFetchCurrencies = exchange.has['fetchCurrencies'];
+    const exchangeWithMargin = exchange as unknown as {
+      publicMarginGetV2MarginCurrencies?: (params?: Record<string, unknown>) => Promise<unknown>;
+    };
+    const fetchMarginCurrencies = exchangeWithMargin.publicMarginGetV2MarginCurrencies;
+    if (typeof fetchMarginCurrencies !== 'function') {
+      return exchange.loadMarkets(true);
+    }
+    const previousFetchMarkets = exchange.options['fetchMarkets'];
+    const hadFetchMarkets = Object.prototype.hasOwnProperty.call(exchange.options, 'fetchMarkets');
+    const hadOwnMarginEndpoint = Object.prototype.hasOwnProperty.call(
+      exchange,
+      'publicMarginGetV2MarginCurrencies',
+    );
+
+    exchange.has['fetchCurrencies'] = false;
+    delete exchange.options['cachedCurrencies'];
+    exchange.options['fetchMarkets'] = { types: ['spot'] };
+    // Bitget's spot market loader also requests margin currencies. That endpoint
+    // resets alongside /spot/public/coins on some networks; an empty margin
+    // response is sufficient because S1 only needs spot symbols and fees.
+    exchangeWithMargin.publicMarginGetV2MarginCurrencies = async () => ({ data: [] });
+    try {
+      return await this.call(false, () => exchange.loadMarkets(true));
+    } catch (error) {
+      this.clearMarketsLoading();
+      throw error;
+    } finally {
+      if (hadOwnMarginEndpoint) {
+        exchangeWithMargin.publicMarginGetV2MarginCurrencies = fetchMarginCurrencies;
+      } else {
+        delete exchangeWithMargin.publicMarginGetV2MarginCurrencies;
+      }
+      if (previousFetchCurrencies === undefined) delete exchange.has['fetchCurrencies'];
+      else exchange.has['fetchCurrencies'] = previousFetchCurrencies;
+      delete exchange.options['cachedCurrencies'];
+      if (hadFetchMarkets) exchange.options['fetchMarkets'] = previousFetchMarkets;
+      else delete exchange.options['fetchMarkets'];
+    }
+  }
+
+  private clearMarketsLoading(): void {
+    (
+      this.#exchange as unknown as {
+        marketsLoading?: Promise<Record<string, Market>> | undefined;
+      }
+    ).marketsLoading = undefined;
   }
 
   async fetchOrderBook(symbol: string, depth: number): Promise<OrderBookSnapshot> {

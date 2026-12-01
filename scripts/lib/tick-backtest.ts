@@ -20,6 +20,17 @@ export interface StrictJoin {
   gapMs: number;
 }
 
+export type ExecutionBookSelectionFailure =
+  'no_execution_book' | 'stale_execution_book' | 'execution_gap_exceeded';
+
+export interface ExecutionBookSelection {
+  buyBook: TickBook;
+  sellBook: TickBook;
+  buyBookAgeMs: number;
+  sellBookAgeMs: number;
+  gapMs: number;
+}
+
 export interface WalkBuyResult {
   baseAmount: Decimal;
   quoteSpent: Decimal;
@@ -210,17 +221,6 @@ function compareBooks(left: TickBook, right: TickBook): number {
   return left.fetchedAt - right.fetchedAt || left.id - right.id;
 }
 
-function lowerBoundByTime(books: readonly TickBook[], time: number): number {
-  let low = 0;
-  let high = books.length;
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2);
-    if (books[middle]!.fetchedAt < time) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-}
-
 export function strictJoinBooks(
   left: readonly TickBook[],
   right: readonly TickBook[],
@@ -232,17 +232,26 @@ export function strictJoinBooks(
   const leftSorted = [...left].sort(compareBooks);
   const rightSorted = [...right].sort(compareBooks);
   const joins: StrictJoin[] = [];
-  for (const leftBook of leftSorted) {
-    let index = lowerBoundByTime(rightSorted, leftBook.fetchedAt - maxGapMs);
-    while (index < rightSorted.length) {
-      const rightBook = rightSorted[index]!;
-      if (rightBook.fetchedAt > leftBook.fetchedAt + maxGapMs) break;
-      joins.push({
-        left: leftBook,
-        right: rightBook,
-        gapMs: Math.abs(leftBook.fetchedAt - rightBook.fetchedAt),
-      });
-      index += 1;
+  let leftIndex = 0;
+  let rightIndex = 0;
+  let latestLeft: TickBook | undefined;
+  let latestRight: TickBook | undefined;
+  while (leftIndex < leftSorted.length || rightIndex < rightSorted.length) {
+    const nextLeftAt = leftSorted[leftIndex]?.fetchedAt ?? Number.POSITIVE_INFINITY;
+    const nextRightAt = rightSorted[rightIndex]?.fetchedAt ?? Number.POSITIVE_INFINITY;
+    const eventAt = Math.min(nextLeftAt, nextRightAt);
+    while (leftIndex < leftSorted.length && leftSorted[leftIndex]!.fetchedAt === eventAt) {
+      latestLeft = leftSorted[leftIndex]!;
+      leftIndex += 1;
+    }
+    while (rightIndex < rightSorted.length && rightSorted[rightIndex]!.fetchedAt === eventAt) {
+      latestRight = rightSorted[rightIndex]!;
+      rightIndex += 1;
+    }
+    if (!latestLeft || !latestRight) continue;
+    const gapMs = Math.abs(latestLeft.fetchedAt - latestRight.fetchedAt);
+    if (gapMs <= maxGapMs) {
+      joins.push({ left: latestLeft, right: latestRight, gapMs });
     }
   }
   return joins;
@@ -260,6 +269,36 @@ export function latestBookAtOrBefore(
     else high = middle;
   }
   return low > 0 ? books[low - 1] : undefined;
+}
+
+export function selectExecutionBooksAt(input: {
+  buyBooks: readonly TickBook[];
+  sellBooks: readonly TickBook[];
+  executionTime: number;
+  maxGapMs: number;
+}):
+  | { ok: true; selection: ExecutionBookSelection }
+  | { ok: false; reason: ExecutionBookSelectionFailure } {
+  if (!Number.isFinite(input.maxGapMs) || input.maxGapMs < 0) {
+    throw new Error('maxGapMs must be a non-negative finite number');
+  }
+  if (!Number.isFinite(input.executionTime)) {
+    throw new Error('executionTime must be finite');
+  }
+  const buyBook = latestBookAtOrBefore(input.buyBooks, input.executionTime);
+  const sellBook = latestBookAtOrBefore(input.sellBooks, input.executionTime);
+  if (!buyBook || !sellBook) return { ok: false, reason: 'no_execution_book' };
+  const buyBookAgeMs = input.executionTime - buyBook.fetchedAt;
+  const sellBookAgeMs = input.executionTime - sellBook.fetchedAt;
+  if (buyBookAgeMs > input.maxGapMs || sellBookAgeMs > input.maxGapMs) {
+    return { ok: false, reason: 'stale_execution_book' };
+  }
+  const gapMs = Math.abs(buyBook.fetchedAt - sellBook.fetchedAt);
+  if (gapMs > input.maxGapMs) return { ok: false, reason: 'execution_gap_exceeded' };
+  return {
+    ok: true,
+    selection: { buyBook, sellBook, buyBookAgeMs, sellBookAgeMs, gapMs },
+  };
 }
 
 function percentile(values: readonly Decimal[], fraction: number): Decimal {
@@ -414,13 +453,19 @@ export function runTickBacktest(
             samplesEvaluated += 1;
             const buyBooks = venueMap.get(direction.buyVenue)!;
             const sellBooks = venueMap.get(direction.sellVenue)!;
-            const buyBook = latestBookAtOrBefore(buyBooks, executionTime);
-            const sellBook = latestBookAtOrBefore(sellBooks, executionTime);
-            if (!buyBook || !sellBook) {
+            const selected = selectExecutionBooksAt({
+              buyBooks,
+              sellBooks,
+              executionTime,
+              maxGapMs: options.maxGapMs,
+            });
+            if (!selected.ok) {
               samplesRejected += 1;
-              incrementReason(rejectionReasons, 'no_execution_book');
+              incrementReason(rejectionReasons, selected.reason);
               continue;
             }
+            const { buyBook, sellBook, buyBookAgeMs, sellBookAgeMs, gapMs } = selected.selection;
+            if (gapMs > maxGapObserved) maxGapObserved = gapMs;
             if (buyBook.asks.length === 0 || sellBook.bids.length === 0) {
               samplesRejected += 1;
               incrementReason(rejectionReasons, 'empty_book');
@@ -459,9 +504,9 @@ export function runTickBacktest(
                 feesBps: simulated.trade.feesBps,
                 netBps: simulated.trade.netBps,
                 pnlUsd: simulated.trade.pnlUsd,
-                buyBookAgeMs: Math.max(0, executionTime - buyBook.fetchedAt),
-                sellBookAgeMs: Math.max(0, executionTime - sellBook.fetchedAt),
-                gapMs: join.gapMs,
+                buyBookAgeMs,
+                sellBookAgeMs,
+                gapMs,
               });
             }
             if (sampleTrades === 0) {

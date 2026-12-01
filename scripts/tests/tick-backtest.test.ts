@@ -3,6 +3,7 @@ import { Decimal } from '@arb/core';
 import {
   latestBookAtOrBefore,
   runTickBacktest,
+  selectExecutionBooksAt,
   strictJoinBooks,
   walkBuyAsks,
   walkSellBids,
@@ -97,6 +98,33 @@ describe('strict tick joins', () => {
     const bitget = book(2, 'bitget', 1_250, [['101', '10']], [['100', '10']]);
     expect(strictJoinBooks([gate], [bitget], 250)).toHaveLength(1);
   });
+
+  it('emits one join per observation event instead of a cartesian join', () => {
+    const gate = [
+      book(1, 'gateio', 1_000, [['100', '10']], [['99', '10']]),
+      book(2, 'gateio', 1_100, [['102', '10']], [['101', '10']]),
+    ];
+    const bitget = [
+      book(3, 'bitget', 1_000, [['104', '10']], [['110', '10']]),
+      book(4, 'bitget', 1_100, [['106', '10']], [['112', '10']]),
+    ];
+
+    const joins = strictJoinBooks(gate, bitget, 250);
+    expect(joins.map((join) => [join.left.id, join.right.id])).toEqual([
+      [1, 3],
+      [2, 4],
+    ]);
+
+    const result = runTickBacktest([...gate, ...bitget], {
+      maxGapMs: 250,
+      executionLatencyMs: 0,
+      notionalSizes: [new Decimal(5)],
+      minNetBps: new Decimal(0),
+      fees: zeroFees,
+    });
+    expect(result.samplesEvaluated).toBe(4);
+    expect(result.count).toBe(2);
+  });
 });
 
 describe('execution latency', () => {
@@ -113,7 +141,7 @@ describe('execution latency', () => {
 
     expect(latestBookAtOrBefore(gate, 1_200)?.id).toBe(2);
     const result = runTickBacktest([...gate, ...bitget], {
-      maxGapMs: 10,
+      maxGapMs: 100,
       executionLatencyMs: 100,
       notionalSizes: [new Decimal(5)],
       minNetBps: new Decimal(0),
@@ -131,5 +159,61 @@ describe('execution latency', () => {
   it('skips when no captured book exists at or before the execution time', () => {
     const futureOnly = [book(1, 'gateio', 2_000, [['100', '1']], [['99', '1']])];
     expect(latestBookAtOrBefore(futureOnly, 1_999)).toBeUndefined();
+  });
+
+  it('selects only books known at the execution time and never future data', () => {
+    const gate = [
+      book(1, 'gateio', 1_000, [['100', '10']], [['99', '10']]),
+      book(2, 'gateio', 2_000, [['50', '10']], [['49', '10']]),
+    ];
+    const bitget = [book(3, 'bitget', 1_000, [['104', '10']], [['110', '10']])];
+
+    const selected = selectExecutionBooksAt({
+      buyBooks: gate,
+      sellBooks: bitget,
+      executionTime: 1_000,
+      maxGapMs: 250,
+    });
+    expect(selected.ok).toBe(true);
+    if (selected.ok) {
+      expect(selected.selection.buyBook.id).toBe(1);
+      expect(selected.selection.sellBook.id).toBe(3);
+      expect(selected.selection.buyBookAgeMs).toBe(0);
+      expect(selected.selection.sellBookAgeMs).toBe(0);
+    }
+  });
+
+  it('rejects execution books that are older than max-gap-ms at execution time', () => {
+    const gate = [book(1, 'gateio', 1_000, [['100', '10']], [['99', '10']])];
+    const bitget = [book(2, 'bitget', 1_000, [['104', '10']], [['110', '10']])];
+    const result = runTickBacktest([...gate, ...bitget], {
+      maxGapMs: 250,
+      executionLatencyMs: 500,
+      notionalSizes: [new Decimal(5)],
+      minNetBps: new Decimal(0),
+      fees: zeroFees,
+    });
+
+    expect(result.samplesEvaluated).toBe(2);
+    expect(result.count).toBe(0);
+    expect(result.rejectionReasons.stale_execution_book).toBe(2);
+  });
+
+  it('evaluates both directions once from the same decision event', () => {
+    const gate = [book(1, 'gateio', 1_000, [['100', '10']], [['105', '10']])];
+    const bitget = [book(2, 'bitget', 1_000, [['104', '10']], [['110', '10']])];
+    const result = runTickBacktest([...gate, ...bitget], {
+      maxGapMs: 250,
+      executionLatencyMs: 0,
+      notionalSizes: [new Decimal(5)],
+      minNetBps: new Decimal(0),
+      fees: zeroFees,
+    });
+
+    expect(result.samplesEvaluated).toBe(2);
+    expect(result.trades.map((trade) => trade.direction).sort()).toEqual([
+      'bitget->gateio',
+      'gateio->bitget',
+    ]);
   });
 });

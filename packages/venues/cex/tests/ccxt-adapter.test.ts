@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import ccxt from 'ccxt';
+import ccxt, { type Currencies, type Exchange } from 'ccxt';
 import { Decimal } from 'decimal.js';
 import {
   classifyCcxtFailure,
@@ -544,6 +544,279 @@ describe('ccxt market denomination aliases', () => {
       expect(markets[0]?.minAmount?.toFixed()).toBe('100');
     } finally {
       prototype.loadMarkets = original;
+    }
+  });
+});
+
+describe('ccxt Bitget market loading fallback', () => {
+  it('loads spot markets without currencies when Bitget currency discovery resets', async () => {
+    const OriginalBitget = ccxt.bitget as unknown as new (
+      config?: Record<string, unknown>,
+    ) => Exchange;
+    let exchange: Exchange | undefined;
+    let initialFetchMarkets: unknown;
+    let fetchCurrenciesCalls = 0;
+    let spotSymbolCalls = 0;
+    let marginCalls = 0;
+    let fetchCurrenciesDuringSpotSymbols: unknown;
+    let fetchMarketsOptionDuringSpotSymbols: unknown;
+
+    class MockBitget extends OriginalBitget {
+      constructor(config?: Record<string, unknown>) {
+        super(config);
+        exchange = this;
+        initialFetchMarkets = this.options['fetchMarkets'];
+      }
+
+      override async fetchCurrencies(): Promise<Currencies> {
+        fetchCurrenciesCalls += 1;
+        throw new Error(
+          'bitget GET https://api.bitget.com/api/v2/spot/public/coins fetch failed: ECONNRESET',
+        );
+      }
+
+      async publicSpotGetV2SpotPublicSymbols(): Promise<unknown> {
+        spotSymbolCalls += 1;
+        fetchCurrenciesDuringSpotSymbols = this.has['fetchCurrencies'];
+        fetchMarketsOptionDuringSpotSymbols = this.options['fetchMarkets'];
+        return {
+          data: [
+            {
+              symbol: 'WARDUSDT',
+              baseCoin: 'WARD',
+              quoteCoin: 'USDT',
+              minTradeAmount: '0',
+              maxTradeAmount: '10000000000',
+              takerFeeRate: '0.002',
+              makerFeeRate: '0.002',
+              pricePrecision: '6',
+              quantityPrecision: '4',
+              quotePrecision: '6',
+              status: 'online',
+              minTradeUSDT: '5',
+              buyLimitPriceRatio: '0.05',
+              sellLimitPriceRatio: '0.05',
+            },
+          ],
+        };
+      }
+
+      async publicMarginGetV2MarginCurrencies(): Promise<unknown> {
+        marginCalls += 1;
+        throw new Error('margin currency endpoint should be stubbed during fallback');
+      }
+    }
+
+    (ccxt as unknown as Record<string, unknown>).bitget = MockBitget;
+    try {
+      const adapter = createCcxtAdapter('bitget', createPublicRuntime(10), { readOnly: true });
+      const markets = await adapter.loadMarkets();
+
+      expect(fetchCurrenciesCalls).toBe(1);
+      expect(spotSymbolCalls).toBe(1);
+      expect(marginCalls).toBe(0);
+      expect(fetchCurrenciesDuringSpotSymbols).toBe(false);
+      expect(fetchMarketsOptionDuringSpotSymbols).toEqual({ types: ['spot'] });
+      expect(exchange?.has['fetchCurrencies']).toBe(true);
+      expect(exchange?.options['cachedCurrencies']).toBeUndefined();
+      expect(exchange?.options['fetchMarkets']).toEqual(initialFetchMarkets);
+      expect(markets).toHaveLength(1);
+      expect(markets[0]).toMatchObject({
+        exchangeSymbol: 'WARD/USDT',
+        unifiedSymbol: 'WARD/USDT',
+        base: 'WARD',
+        quote: 'USDT',
+        active: true,
+      });
+
+      const cachedMarkets = await adapter.loadMarkets();
+      expect(cachedMarkets).toHaveLength(1);
+      expect(fetchCurrenciesCalls).toBe(1);
+      expect(spotSymbolCalls).toBe(1);
+    } finally {
+      (ccxt as unknown as Record<string, unknown>).bitget = OriginalBitget;
+    }
+  });
+
+  it('does not bypass currency discovery for a business error', async () => {
+    const OriginalBitget = ccxt.bitget as unknown as new (
+      config?: Record<string, unknown>,
+    ) => Exchange;
+    let spotSymbolCalls = 0;
+
+    class MockBitget extends OriginalBitget {
+      override async fetchCurrencies(): Promise<Currencies> {
+        const error = new Error(
+          'bitget GET https://api.bitget.com/api/v2/spot/public/coins 400 Bad Request',
+        );
+        Object.assign(error, { response: { status: 400 } });
+        throw error;
+      }
+
+      async publicSpotGetV2SpotPublicSymbols(): Promise<unknown> {
+        spotSymbolCalls += 1;
+        return { data: [] };
+      }
+    }
+
+    (ccxt as unknown as Record<string, unknown>).bitget = MockBitget;
+    try {
+      const adapter = createCcxtAdapter('bitget', createPublicRuntime(10), { readOnly: true });
+      await expect(adapter.loadMarkets()).rejects.toThrow(/400 Bad Request/);
+      expect(spotSymbolCalls).toBe(0);
+    } finally {
+      (ccxt as unknown as Record<string, unknown>).bitget = OriginalBitget;
+    }
+  });
+
+  it('falls back when the margin-currency sidecar fails after currencies load', async () => {
+    const OriginalBitget = ccxt.bitget as unknown as new (
+      config?: Record<string, unknown>,
+    ) => Exchange;
+    let exchange: Exchange | undefined;
+    let fetchCurrenciesCalls = 0;
+    let spotSymbolCalls = 0;
+    let marginCalls = 0;
+
+    class MockBitget extends OriginalBitget {
+      constructor(config?: Record<string, unknown>) {
+        super(config);
+        exchange = this;
+      }
+
+      override async fetchCurrencies(): Promise<Currencies> {
+        fetchCurrenciesCalls += 1;
+        return {};
+      }
+
+      async publicSpotGetV2SpotPublicSymbols(): Promise<unknown> {
+        spotSymbolCalls += 1;
+        return {
+          data: [
+            {
+              symbol: 'WARDUSDT',
+              baseCoin: 'WARD',
+              quoteCoin: 'USDT',
+              status: 'online',
+              takerFeeRate: '0.002',
+              makerFeeRate: '0.002',
+              pricePrecision: '6',
+              quantityPrecision: '4',
+              minTradeUSDT: '5',
+            },
+          ],
+        };
+      }
+
+      async publicMarginGetV2MarginCurrencies(): Promise<unknown> {
+        marginCalls += 1;
+        throw new Error(
+          'bitget GET https://api.bitget.com/api/v2/margin/currencies fetch failed: ECONNRESET',
+        );
+      }
+    }
+
+    (ccxt as unknown as Record<string, unknown>).bitget = MockBitget;
+    try {
+      const adapter = createCcxtAdapter('bitget', createPublicRuntime(10), { readOnly: true });
+      const markets = await adapter.loadMarkets();
+      expect(fetchCurrenciesCalls).toBe(1);
+      expect(spotSymbolCalls).toBe(2);
+      expect(marginCalls).toBe(1);
+      expect(markets).toHaveLength(1);
+      expect(markets[0]?.base).toBe('WARD');
+      expect(exchange?.options['cachedCurrencies']).toBeUndefined();
+    } finally {
+      (ccxt as unknown as Record<string, unknown>).bitget = OriginalBitget;
+    }
+  });
+
+  it('does not retry the spot symbol endpoint when that endpoint itself fails', async () => {
+    const OriginalBitget = ccxt.bitget as unknown as new (
+      config?: Record<string, unknown>,
+    ) => Exchange;
+    let fetchCurrenciesCalls = 0;
+    let spotSymbolCalls = 0;
+
+    class MockBitget extends OriginalBitget {
+      override async fetchCurrencies(): Promise<Currencies> {
+        fetchCurrenciesCalls += 1;
+        return {};
+      }
+
+      async publicSpotGetV2SpotPublicSymbols(): Promise<unknown> {
+        spotSymbolCalls += 1;
+        throw new Error(
+          'bitget GET https://api.bitget.com/api/v2/spot/public/symbols fetch failed: ECONNRESET',
+        );
+      }
+
+      async publicMarginGetV2MarginCurrencies(): Promise<unknown> {
+        return { data: [] };
+      }
+    }
+
+    (ccxt as unknown as Record<string, unknown>).bitget = MockBitget;
+    try {
+      const adapter = createCcxtAdapter('bitget', createPublicRuntime(10), { readOnly: true });
+      await expect(adapter.loadMarkets()).rejects.toThrow(/spot\/public\/symbols/);
+      expect(fetchCurrenciesCalls).toBe(1);
+      expect(spotSymbolCalls).toBe(1);
+    } finally {
+      (ccxt as unknown as Record<string, unknown>).bitget = OriginalBitget;
+    }
+  });
+
+  it('clears a failed market load so a later attempt can retry', async () => {
+    const OriginalBitget = ccxt.bitget as unknown as new (
+      config?: Record<string, unknown>,
+    ) => Exchange;
+    let exchange: Exchange | undefined;
+    let fetchCurrenciesCalls = 0;
+    let spotSymbolCalls = 0;
+    let clockMs = 0;
+    const clock = {
+      now: () => clockMs,
+      sleep: async (ms: number) => {
+        clockMs += ms;
+      },
+    };
+
+    class MockBitget extends OriginalBitget {
+      constructor(config?: Record<string, unknown>) {
+        super(config);
+        exchange = this;
+      }
+
+      override async fetchCurrencies(): Promise<Currencies> {
+        fetchCurrenciesCalls += 1;
+        throw new Error(
+          'bitget GET https://api.bitget.com/api/v2/spot/public/coins fetch failed: ECONNRESET',
+        );
+      }
+
+      async publicSpotGetV2SpotPublicSymbols(): Promise<unknown> {
+        spotSymbolCalls += 1;
+        throw new Error(
+          'bitget GET https://api.bitget.com/api/v2/spot/public/symbols fetch failed: ECONNRESET',
+        );
+      }
+    }
+
+    (ccxt as unknown as Record<string, unknown>).bitget = MockBitget;
+    try {
+      const adapter = createCcxtAdapter('bitget', createPublicRuntime(10, clock), {
+        readOnly: true,
+      });
+      await expect(adapter.loadMarkets()).rejects.toThrow(/spot\/public\/symbols/);
+      expect(spotSymbolCalls).toBe(1);
+      expect((exchange as unknown as { marketsLoading?: unknown }).marketsLoading).toBeUndefined();
+
+      await expect(adapter.loadMarkets()).rejects.toThrow(/spot\/public\/symbols/);
+      expect(fetchCurrenciesCalls).toBe(2);
+      expect(spotSymbolCalls).toBe(2);
+    } finally {
+      (ccxt as unknown as Record<string, unknown>).bitget = OriginalBitget;
     }
   });
 });

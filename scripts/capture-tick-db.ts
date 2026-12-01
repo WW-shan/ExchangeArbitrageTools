@@ -265,6 +265,7 @@ async function main(): Promise<void> {
   const intervalMs = positiveInteger(arg('--interval-ms', '250'), '--interval-ms');
   const depth = positiveInteger(arg('--depth', '10'), '--depth');
   const timeoutMs = positiveInteger(arg('--timeout-ms', '15000'), '--timeout-ms');
+  const proxyUrl = arg('--proxy', process.env.ARB_SOCKS_PROXY ?? '');
   const defaultRps = Math.max(1, Math.ceil((bases.length * 1000) / intervalMs) + 1);
   const requestsPerSecond = positiveInteger(arg('--rps', String(defaultRps)), '--rps');
   const dbPath = arg('--db', 'data/ticks/backtest-ticks.sqlite');
@@ -315,6 +316,7 @@ async function main(): Promise<void> {
     for (const venueId of venues) {
       const adapter = createCexAdapter(venueId, createPublicRuntime(requestsPerSecond), {
         readOnly: true,
+        ...(proxyUrl ? { proxyUrl } : {}),
       });
       adapters.set(venueId, adapter);
       let markets: Awaited<ReturnType<CexAdapter['loadMarkets']>> = [];
