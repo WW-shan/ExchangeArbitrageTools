@@ -78,8 +78,55 @@ describe('active replay identity selection', () => {
     expect(plans[1]?.identityKey).toBe('bsc:0xea37a8de1de2d9d10772eeb569e28bfa5cb17707');
   });
 
-  it('rejects duplicate identities or identical venue pairs', () => {
+  it('parses two identities on the same venue pair into separate databases', () => {
+    const wardContract = '0xf5cb7cc90040aa717a16887c8b7d7c10a7c60984';
+    const babySharkContract = '0x2222222222222222222222222222222222222222';
+    const selection: ActiveReplaySelectionFile = {
+      quote: 'USDT',
+      groups: [
+        {
+          base: 'WARD',
+          chain: 'bsc',
+          contract: wardContract,
+          venues: ['gateio', 'bitget'],
+          venuePair: 'bitget:gateio',
+        },
+        {
+          base: 'BABYSHARK',
+          chain: 'bsc',
+          contract: babySharkContract,
+          venues: ['gateio', 'bitget'],
+          venuePair: 'bitget:gateio',
+        },
+      ],
+    };
+    const plans = parseActiveReplaySelection(selection, options);
+    expect(plans).toHaveLength(2);
+    expect(plans[0]?.identityKey).toBe(`bsc:${wardContract}`);
+    expect(plans[1]?.identityKey).toBe(`bsc:${babySharkContract}`);
+    expect(plans[0]?.venuePair).toBe('bitget:gateio');
+    expect(plans[1]?.venuePair).toBe('bitget:gateio');
+    expect(plans[0]?.dbPath).toBe(resolve('data/ticks/active-replay-ward-20261202.sqlite'));
+    expect(plans[1]?.dbPath).toBe(resolve('data/ticks/active-replay-babyshark-20261202.sqlite'));
+    expect(plans[0]?.dbPath).not.toBe(plans[1]?.dbPath);
+  });
+
+  it('rejects duplicate identities, bases, and database paths', () => {
     expect(() => validateActiveReplayGroups([plan(), plan()])).toThrow(/duplicate identity/);
+    expect(() =>
+      validateActiveReplayGroups([
+        plan(),
+        plan({
+          base: 'WLFI',
+          chain: 'bsc',
+          contract: '0xf5cb7cc90040aa717a16887c8b7d7c10a7c60984',
+          identityKey: 'bsc:0xf5cb7cc90040aa717a16887c8b7d7c10a7c60984',
+          venues: ['gateio', 'bitget'],
+          venuePair: 'bitget:gateio',
+          dbPath: resolve('data/ticks/wlfi-bsc.sqlite'),
+        }),
+      ]),
+    ).toThrow(/duplicate base/);
     expect(() =>
       validateActiveReplayGroups([
         plan(),
@@ -90,10 +137,10 @@ describe('active replay identity selection', () => {
           identityKey: 'bsc:0xea37a8de1de2d9d10772eeb569e28bfa5cb17707',
           venues: ['gateio', 'bitget'],
           venuePair: 'bitget:gateio',
-          dbPath: resolve('data/ticks/jct.sqlite'),
+          dbPath: resolve('data/ticks/wlfi.sqlite'),
         }),
       ]),
-    ).toThrow(/different venue pair/);
+    ).toThrow(/dbPath must be unique/);
   });
 });
 

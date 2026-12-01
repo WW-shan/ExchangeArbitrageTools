@@ -210,7 +210,6 @@ export function canonicalVenuePair(venues: readonly string[]): string {
 export function validateActiveReplayGroups(groups: readonly ActiveReplayGroupPlan[]): void {
   if (groups.length < 2) throw new Error('at least two identity groups are required');
   const identities = new Set<string>();
-  const venuePairs = new Set<string>();
   const bases = new Set<string>();
   const dbPaths = new Set<string>();
   for (const group of groups) {
@@ -224,10 +223,6 @@ export function validateActiveReplayGroups(groups: readonly ActiveReplayGroupPla
     }
     if (identities.has(identityKey)) throw new Error(`duplicate identity: ${identityKey}`);
     identities.add(identityKey);
-    if (venuePairs.has(venuePair)) {
-      throw new Error(`each active replay group must use a different venue pair: ${venuePair}`);
-    }
-    venuePairs.add(venuePair);
     if (bases.has(group.base))
       throw new Error(`duplicate base in active replay groups: ${group.base}`);
     bases.add(group.base);
