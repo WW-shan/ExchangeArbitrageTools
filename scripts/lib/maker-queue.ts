@@ -80,6 +80,41 @@ export interface VenueFees {
   takerBps: Decimal;
 }
 
+export interface PreseedInventoryEntry {
+  baseQuantity: Decimal;
+  costBasisUsd: Decimal;
+  usdtBalanceUsd: Decimal;
+}
+
+export type PreseedInventoryByMarket = ReadonlyMap<string, PreseedInventoryEntry>;
+
+export interface InventoryConstraintAudit {
+  seedMarkets: string[];
+  seedNavUsd: Decimal;
+  seedCashUsd: Decimal;
+  seedCostBasisUsd: Decimal;
+  fillsSeen: number;
+  fillsKept: number;
+  makerFillsReduced: number;
+  hedgeFillsReduced: number;
+  makerBuyCashBlocked: number;
+  makerSellInventoryBlocked: number;
+  hedgeBuyCashBlocked: number;
+  hedgeSellInventoryBlocked: number;
+  zeroQuantityFills: number;
+  unknownFillsDropped: number;
+  unknownOrdersWithDroppedFills: number;
+  minimumCashByMarket: Record<string, Decimal>;
+  minimumBaseByMarket: Record<string, Decimal>;
+  endingCashByMarket: Record<string, Decimal>;
+  endingBaseByMarket: Record<string, Decimal>;
+}
+
+export interface InventoryConstrainedLedgerResult {
+  ledger: MakerOrderLedger[];
+  audit: InventoryConstraintAudit;
+}
+
 export interface MakerQueueReplayMetadata {
   dataMode: 'OBSERVED_EVENT_SUBSET' | 'CONTINUOUS_WS' | 'UNKNOWN';
   continuousRecording: boolean;
@@ -969,13 +1004,26 @@ export function executeHedge(input: {
   extraSlippageBps: Decimal;
   latencyMs?: number;
   windowEndAt?: number;
+  maxQuantity?: Decimal;
 }): HedgeResult {
   const latencyMs = normalizeLatencyMs(input.latencyMs ?? DEFAULT_HEDGE_LATENCY_MS);
   const executionAt = input.fillAt + latencyMs;
   if (input.windowEndAt !== undefined && !Number.isInteger(input.windowEndAt)) {
     throw new Error('windowEndAt must be an integer timestamp');
   }
-  const target = floorToStep(input.fillQuantity, input.constraints.amountStep);
+  const maximumQuantity = Decimal.min(input.fillQuantity, input.maxQuantity ?? input.fillQuantity);
+  if (maximumQuantity.lte(0)) {
+    return emptyHedge({
+      venueId: input.referenceVenueId,
+      fillQuantity: input.fillQuantity,
+      targetQuantity: ZERO,
+      status: 'unhedged',
+      reason: 'blocked_missing_seed_inventory',
+      latencyMs,
+      executionAt,
+    });
+  }
+  const target = floorToStep(maximumQuantity, input.constraints.amountStep);
   if (target.lte(0)) {
     return emptyHedge({
       venueId: input.referenceVenueId,
@@ -1619,6 +1667,392 @@ export function evaluateQueueOrder(input: {
     fills: fillEvaluations,
   };
 }
+/**
+ * Applies a portfolio-level inventory ledger to counterfactual maker fills.
+ * Every fill must be funded by preseeded base or quote balances. The function
+ * never borrows, never creates base, and caps a fill at the actual balance
+ * available at its execution time.
+ */
+export function constrainLedgerToPreseedInventory(input: {
+  ledger: readonly MakerOrderLedger[];
+  initialInventory: PreseedInventoryByMarket;
+}): InventoryConstrainedLedgerResult {
+  const cashByMarket = new Map<string, Decimal>();
+  const baseByMarket = new Map<string, Decimal>();
+  const minimumCashByMarket = new Map<string, Decimal>();
+  const minimumBaseByMarket = new Map<string, Decimal>();
+  let seedCashUsd = ZERO;
+  let seedCostBasisUsd = ZERO;
+
+  const ensureMarket = (key: string): void => {
+    if (!cashByMarket.has(key)) cashByMarket.set(key, ZERO);
+    if (!baseByMarket.has(key)) baseByMarket.set(key, ZERO);
+    if (!minimumCashByMarket.has(key)) minimumCashByMarket.set(key, ZERO);
+    if (!minimumBaseByMarket.has(key)) minimumBaseByMarket.set(key, ZERO);
+  };
+  for (const [key, entry] of input.initialInventory) {
+    if (!entry.baseQuantity.isFinite() || entry.baseQuantity.lt(0)) {
+      throw new Error(`${key}: preseed baseQuantity must be finite and non-negative`);
+    }
+    if (!entry.costBasisUsd.isFinite() || entry.costBasisUsd.lt(0)) {
+      throw new Error(`${key}: preseed costBasisUsd must be finite and non-negative`);
+    }
+    if (!entry.usdtBalanceUsd.isFinite() || entry.usdtBalanceUsd.lt(0)) {
+      throw new Error(`${key}: preseed usdtBalanceUsd must be finite and non-negative`);
+    }
+    ensureMarket(key);
+    cashByMarket.set(key, entry.usdtBalanceUsd);
+    baseByMarket.set(key, entry.baseQuantity);
+    minimumCashByMarket.set(key, entry.usdtBalanceUsd);
+    minimumBaseByMarket.set(key, entry.baseQuantity);
+    seedCashUsd = seedCashUsd.plus(entry.usdtBalanceUsd);
+    seedCostBasisUsd = seedCostBasisUsd.plus(entry.costBasisUsd);
+  }
+
+  const applyCash = (key: string, delta: Decimal): void => {
+    ensureMarket(key);
+    const next = (cashByMarket.get(key) ?? ZERO).plus(delta);
+    if (next.lt(0)) throw new Error(`${key}: inventory invariant violated: negative cash`);
+    cashByMarket.set(key, next);
+    const minimum = minimumCashByMarket.get(key) ?? ZERO;
+    if (next.lt(minimum)) minimumCashByMarket.set(key, next);
+  };
+  const applyBase = (key: string, delta: Decimal): void => {
+    ensureMarket(key);
+    const next = (baseByMarket.get(key) ?? ZERO).plus(delta);
+    if (next.lt(0)) throw new Error(`${key}: inventory invariant violated: negative base`);
+    baseByMarket.set(key, next);
+    const minimum = minimumBaseByMarket.get(key) ?? ZERO;
+    if (next.lt(minimum)) minimumBaseByMarket.set(key, next);
+  };
+
+  interface FillRef {
+    orderIndex: number;
+    fillIndex: number;
+    at: number;
+    placedAt: number;
+  }
+  const fillRefs: FillRef[] = [];
+  input.ledger.forEach((order, orderIndex) => {
+    order.fills.forEach((fill, fillIndex) => {
+      fillRefs.push({ orderIndex, fillIndex, at: fill.fill.at, placedAt: order.placedAt });
+    });
+  });
+  fillRefs.sort(
+    (left, right) =>
+      left.at - right.at ||
+      left.placedAt - right.placedAt ||
+      input.ledger[left.orderIndex]!.orderId.localeCompare(
+        input.ledger[right.orderIndex]!.orderId,
+      ) ||
+      left.fillIndex - right.fillIndex,
+  );
+
+  const adjustedByOrder = new Map<number, EvaluatedMakerFill[]>(
+    input.ledger.map((_, index) => [index, []]),
+  );
+  const constrainedOrders = new Set<number>();
+  const droppedUnknownReasonByOrder = new Map<number, string>();
+  let fillsKept = 0;
+  let makerFillsReduced = 0;
+  let hedgeFillsReduced = 0;
+  let makerBuyCashBlocked = 0;
+  let makerSellInventoryBlocked = 0;
+  let hedgeBuyCashBlocked = 0;
+  let hedgeSellInventoryBlocked = 0;
+  let zeroQuantityFills = 0;
+  let unknownFillsDropped = 0;
+
+  for (const ref of fillRefs) {
+    const order = input.ledger[ref.orderIndex]!;
+    const original = order.fills[ref.fillIndex]!;
+    const makerKey = `${order.venueId}|${order.symbol}`;
+    const referenceVenueId = order.referenceVenueId ?? order.venueId;
+    const referenceKey = `${referenceVenueId}|${order.symbol}`;
+    ensureMarket(makerKey);
+    ensureMarket(referenceKey);
+
+    const originalMakerQuantity = original.fill.quantity;
+    const makerGross = originalMakerQuantity.mul(original.fill.price);
+    const makerFeeRate = makerGross.gt(0) ? original.makerFeeUsd.div(makerGross) : ZERO;
+    let makerQuantity = originalMakerQuantity;
+    if (order.side === 'buy') {
+      const unitCost = original.fill.price.mul(ONE.plus(makerFeeRate));
+      const affordable = unitCost.gt(0) ? (cashByMarket.get(makerKey) ?? ZERO).div(unitCost) : ZERO;
+      makerQuantity = Decimal.min(makerQuantity, affordable);
+    } else {
+      makerQuantity = Decimal.min(makerQuantity, baseByMarket.get(makerKey) ?? ZERO);
+    }
+    if (makerQuantity.lt(originalMakerQuantity)) makerFillsReduced += 1;
+    if (makerQuantity.lt(originalMakerQuantity)) constrainedOrders.add(ref.orderIndex);
+    if (makerQuantity.lte(0)) {
+      zeroQuantityFills += 1;
+      if (original.hedge.status === 'unknown') {
+        unknownFillsDropped += 1;
+        droppedUnknownReasonByOrder.set(
+          ref.orderIndex,
+          `hedge_unknown:${original.hedge.reason ?? 'unspecified'}`,
+        );
+      }
+      if (order.side === 'buy') makerBuyCashBlocked += 1;
+      else makerSellInventoryBlocked += 1;
+      continue;
+    }
+
+    const makerRatio = makerQuantity.div(originalMakerQuantity);
+    const makerFeeUsd = original.makerFeeUsd.mul(makerRatio);
+    const makerCashUsd = original.makerCashUsd.mul(makerRatio);
+    applyBase(makerKey, order.side === 'buy' ? makerQuantity : makerQuantity.neg());
+    applyCash(
+      makerKey,
+      order.side === 'buy'
+        ? makerQuantity.mul(original.fill.price).plus(makerFeeUsd).neg()
+        : makerQuantity.mul(original.fill.price).minus(makerFeeUsd),
+    );
+
+    const originalHedgeQuantity = original.hedge.hedgedQuantity;
+    let hedgeQuantity = Decimal.min(originalHedgeQuantity, makerQuantity);
+    if (originalHedgeQuantity.gt(0)) {
+      if (order.side === 'buy') {
+        const available = baseByMarket.get(referenceKey) ?? ZERO;
+        const before = hedgeQuantity;
+        hedgeQuantity = Decimal.min(hedgeQuantity, available);
+        if (hedgeQuantity.lt(before)) hedgeSellInventoryBlocked += 1;
+      } else {
+        const unitCost = original.hedge.notionalUsd
+          .plus(original.hedge.feeUsd)
+          .plus(original.hedge.extraSlippageUsd)
+          .div(originalHedgeQuantity);
+        const affordable = unitCost.gt(0)
+          ? (cashByMarket.get(referenceKey) ?? ZERO).div(unitCost)
+          : ZERO;
+        const before = hedgeQuantity;
+        hedgeQuantity = Decimal.min(hedgeQuantity, affordable);
+        if (hedgeQuantity.lt(before)) hedgeBuyCashBlocked += 1;
+      }
+    }
+    if (hedgeQuantity.lt(originalHedgeQuantity)) hedgeFillsReduced += 1;
+    if (hedgeQuantity.lt(originalHedgeQuantity)) constrainedOrders.add(ref.orderIndex);
+
+    const hedgeScale = originalHedgeQuantity.gt(0)
+      ? hedgeQuantity.div(originalHedgeQuantity)
+      : ZERO;
+    const hedgeTargetQuantity = Decimal.min(original.hedge.targetQuantity, makerQuantity);
+    let hedgeStatus: HedgeStatus;
+    if (original.hedge.status === 'not_applicable') hedgeStatus = 'not_applicable';
+    else if (original.hedge.status === 'unknown') hedgeStatus = 'unknown';
+    else if (hedgeQuantity.lte(0)) hedgeStatus = 'unhedged';
+    else if (hedgeQuantity.gte(hedgeTargetQuantity)) hedgeStatus = 'hedged';
+    else hedgeStatus = 'partially_hedged';
+
+    const hedgeNotionalUsd = original.hedge.notionalUsd.mul(hedgeScale);
+    const hedgeFeeUsd = original.hedge.feeUsd.mul(hedgeScale);
+    const hedgeExtraSlippageUsd = original.hedge.extraSlippageUsd.mul(hedgeScale);
+    const hedgeNetCash = hedgeNotionalUsd.minus(hedgeFeeUsd).minus(hedgeExtraSlippageUsd);
+    if (hedgeQuantity.gt(0)) {
+      if (order.side === 'buy') {
+        applyBase(referenceKey, hedgeQuantity.neg());
+        applyCash(referenceKey, hedgeNetCash);
+      } else {
+        applyCash(referenceKey, hedgeNetCash.neg());
+        applyBase(referenceKey, hedgeQuantity);
+      }
+    }
+
+    let realizedPnlUsd: Decimal | null;
+    if (hedgeStatus === 'unknown' || hedgeStatus === 'not_applicable') {
+      realizedPnlUsd = null;
+    } else if (hedgeQuantity.lte(0)) {
+      realizedPnlUsd = ZERO;
+    } else {
+      const makerCashAllocated = makerCashUsd.mul(hedgeQuantity.div(makerQuantity));
+      realizedPnlUsd =
+        order.side === 'buy'
+          ? hedgeNetCash.minus(makerCashAllocated)
+          : makerCashAllocated.minus(hedgeNetCash);
+    }
+
+    const residualQuantity = makerQuantity.minus(hedgeQuantity);
+    let inventoryMarkoutUsd: Decimal | null = null;
+    if (original.inventoryMarkoutUsd !== null) {
+      const originalResidual = original.hedge.residualQuantity;
+      inventoryMarkoutUsd = originalResidual.gt(0)
+        ? original.inventoryMarkoutUsd.div(originalResidual).mul(residualQuantity)
+        : ZERO;
+    }
+    const markouts = Object.fromEntries(
+      MARKOUT_HORIZONS.map((horizon) => {
+        const mark = original.markouts[horizon];
+        return [horizon, { ...mark, usd: mark.usd === null ? null : mark.usd.mul(makerRatio) }];
+      }),
+    ) as Record<MarkoutHorizon, MarkoutResult>;
+    const adjusted: EvaluatedMakerFill = {
+      fill: { ...original.fill, quantity: makerQuantity },
+      makerFeeUsd,
+      makerCashUsd,
+      hedge: {
+        ...original.hedge,
+        status: hedgeStatus,
+        targetQuantity: hedgeTargetQuantity,
+        hedgedQuantity: hedgeQuantity,
+        residualQuantity,
+        notionalUsd: hedgeNotionalUsd,
+        feeUsd: hedgeFeeUsd,
+        extraSlippageUsd: hedgeExtraSlippageUsd,
+        reason:
+          hedgeQuantity.lt(originalHedgeQuantity) || makerQuantity.lt(originalMakerQuantity)
+            ? 'inventory_constrained'
+            : original.hedge.reason,
+      },
+      realizedPnlUsd,
+      markouts,
+      buyHoldPnlUsd:
+        original.buyHoldPnlUsd === null ? null : original.buyHoldPnlUsd.mul(makerRatio),
+      inventoryMarkoutUsd,
+    };
+    adjustedByOrder.get(ref.orderIndex)!.push(adjusted);
+    fillsKept += 1;
+  }
+
+  const reboundedLedger = input.ledger.map((order, index) => {
+    const fillEvaluations = adjustedByOrder.get(index) ?? [];
+    const filledQuantity = sumDecimals(fillEvaluations.map((fill) => fill.fill.quantity));
+    const makerFeeUsd = sumDecimals(fillEvaluations.map((fill) => fill.makerFeeUsd));
+    const hedgeQuantity = sumDecimals(fillEvaluations.map((fill) => fill.hedge.hedgedQuantity));
+    const hedgeTargetQuantity = sumDecimals(
+      fillEvaluations.map((fill) => fill.hedge.targetQuantity),
+    );
+    const residualQuantity = sumDecimals(
+      fillEvaluations.map((fill) => fill.hedge.residualQuantity),
+    );
+    const hedgeNotionalUsd = sumDecimals(fillEvaluations.map((fill) => fill.hedge.notionalUsd));
+    const hedgeFeeUsd = sumDecimals(fillEvaluations.map((fill) => fill.hedge.feeUsd));
+    const realizedValues = fillEvaluations.map((fill) => {
+      if (fill.hedge.status === 'unhedged' || fill.hedge.status === 'partially_hedged') {
+        return fill.realizedPnlUsd ?? ZERO;
+      }
+      return fill.realizedPnlUsd;
+    });
+    const realizedPnlUsd = allKnown(realizedValues) ? sumDecimals(realizedValues) : null;
+    const inventoryValues = fillEvaluations.map((fill) => fill.inventoryMarkoutUsd);
+    const inventoryMarkoutUsd =
+      fillEvaluations.length === 0
+        ? null
+        : allKnown(inventoryValues)
+          ? sumDecimals(inventoryValues)
+          : null;
+    const netPnlUsd =
+      realizedPnlUsd === null || inventoryMarkoutUsd === null
+        ? null
+        : realizedPnlUsd.plus(inventoryMarkoutUsd);
+    const buyHoldValues = fillEvaluations.map((fill) => fill.buyHoldPnlUsd);
+    const buyHoldPnlUsd =
+      fillEvaluations.length > 0 && allKnown(buyHoldValues) ? sumDecimals(buyHoldValues) : null;
+    const netVsBuyHoldUsd =
+      netPnlUsd === null || buyHoldPnlUsd === null ? null : netPnlUsd.minus(buyHoldPnlUsd);
+    const droppedUnknownReason = droppedUnknownReasonByOrder.get(index);
+    const pnlUnknownReason =
+      droppedUnknownReason !== undefined && fillEvaluations.length === 0
+        ? droppedUnknownReason
+        : fillEvaluations.length === 0 || netPnlUsd !== null
+          ? null
+          : fillEvaluations.some((fill) => fill.hedge.status === 'unknown')
+            ? `hedge_unknown:${fillEvaluations.find((fill) => fill.hedge.status === 'unknown')?.hedge.reason ?? 'unspecified'}`
+            : fillEvaluations.some(
+                  (fill) => fill.hedge.residualQuantity.gt(0) && fill.inventoryMarkoutUsd === null,
+                )
+              ? 'inventory_markout_unknown:missing_synchronized_reference_mark'
+              : realizedPnlUsd === null
+                ? 'realized_pnl_unknown'
+                : 'net_pnl_unknown';
+    const markout1s = weightedMarkout(fillEvaluations, '1s');
+    const markout10s = weightedMarkout(fillEvaluations, '10s');
+    const markout60s = weightedMarkout(fillEvaluations, '60s');
+    const hedgeStatuses = fillEvaluations.map((fill) => fill.hedge.status);
+    const hedgeStatus: HedgeStatus =
+      hedgeStatuses.length === 0
+        ? 'not_applicable'
+        : hedgeStatuses.every((status) => status === 'hedged')
+          ? 'hedged'
+          : hedgeStatuses.some((status) => status === 'unknown')
+            ? 'unknown'
+            : hedgeStatuses.some((status) => status === 'partially_hedged')
+              ? 'partially_hedged'
+              : 'unhedged';
+    const firstFill = fillEvaluations[0]?.fill;
+    const lastFill = fillEvaluations[fillEvaluations.length - 1]?.fill;
+    const reduced = filledQuantity.lt(order.filledQuantity);
+    const orderConstrained = constrainedOrders.has(index);
+    const status: OrderStatus =
+      fillEvaluations.length === 0
+        ? order.status === 'unknown' || droppedUnknownReason !== undefined
+          ? 'unknown'
+          : 'expired'
+        : reduced
+          ? 'partial'
+          : order.status;
+    const slippages = fillEvaluations
+      .map((fill) => fill.hedge.slippageBps)
+      .filter((value): value is Decimal => value !== null);
+    return {
+      ...order,
+      status,
+      reason: reduced || orderConstrained ? 'inventory_constrained' : order.reason,
+      filledQuantity,
+      fillRatio: order.requestedQuantity.gt(0) ? filledQuantity.div(order.requestedQuantity) : ZERO,
+      timeToFirstFillMs: firstFill === undefined ? null : firstFill.at - order.placedAt,
+      timeToFullFillMs:
+        status === 'filled' && lastFill !== undefined ? lastFill.at - order.placedAt : null,
+      makerFeeUsd,
+      hedgeStatus,
+      hedgeQuantity,
+      hedgeTargetQuantity,
+      residualQuantity,
+      hedgeNotionalUsd,
+      hedgeFeeUsd,
+      hedgeSlippageBps:
+        slippages.length === 0 ? null : sumDecimals(slippages).div(slippages.length),
+      realizedPnlUsd,
+      inventoryMarkoutUsd,
+      netPnlUsd,
+      markout1sBps: markout1s.bps,
+      markout1sUsd: markout1s.usd,
+      markout10sBps: markout10s.bps,
+      markout10sUsd: markout10s.usd,
+      markout60sBps: markout60s.bps,
+      markout60sUsd: markout60s.usd,
+      buyHoldPnlUsd,
+      netVsBuyHoldUsd,
+      pnlUnknownReason,
+      fills: fillEvaluations,
+    };
+  });
+
+  return {
+    ledger: reboundedLedger,
+    audit: {
+      seedMarkets: [...input.initialInventory.keys()].sort(),
+      seedNavUsd: seedCashUsd.plus(seedCostBasisUsd),
+      seedCashUsd,
+      seedCostBasisUsd,
+      fillsSeen: fillRefs.length,
+      fillsKept,
+      makerFillsReduced,
+      hedgeFillsReduced,
+      makerBuyCashBlocked,
+      makerSellInventoryBlocked,
+      hedgeBuyCashBlocked,
+      hedgeSellInventoryBlocked,
+      zeroQuantityFills,
+      unknownFillsDropped,
+      unknownOrdersWithDroppedFills: droppedUnknownReasonByOrder.size,
+      minimumCashByMarket: Object.fromEntries(minimumCashByMarket),
+      minimumBaseByMarket: Object.fromEntries(minimumBaseByMarket),
+      endingCashByMarket: Object.fromEntries(cashByMarket),
+      endingBaseByMarket: Object.fromEntries(baseByMarket),
+    },
+  };
+}
 export interface InventoryMarkToMarketPosition {
   venueId: string;
   symbol: string;
@@ -1705,6 +2139,7 @@ export function buildInventoryMarkToMarket(input: {
   booksByMarket: ReadonlyMap<string, readonly MakerQueueBook[]>;
   maxBookAgeMs: number;
   initialCapitalUsd: Decimal;
+  initialInventory?: PreseedInventoryByMarket;
 }): InventoryMarkToMarketResult {
   if (!input.initialCapitalUsd.isFinite() || input.initialCapitalUsd.lte(0)) {
     throw new Error('initialCapitalUsd must be positive');
@@ -1713,6 +2148,46 @@ export function buildInventoryMarkToMarket(input: {
     throw new Error('maxBookAgeMs must be a non-negative integer');
   }
   const positions = new Map<string, MutableInventoryPosition>();
+  const initialPositions = new Map<string, PreseedInventoryEntry>();
+  let initialCashUsd = input.initialCapitalUsd;
+  let initialCostBasisUsd = ZERO;
+  if (input.initialInventory !== undefined) {
+    initialCashUsd = ZERO;
+    for (const [key, entry] of input.initialInventory) {
+      if (!entry.baseQuantity.isFinite() || entry.baseQuantity.lt(0)) {
+        throw new Error(`${key}: preseed baseQuantity must be finite and non-negative`);
+      }
+      if (!entry.costBasisUsd.isFinite() || entry.costBasisUsd.lt(0)) {
+        throw new Error(`${key}: preseed costBasisUsd must be finite and non-negative`);
+      }
+      if (!entry.usdtBalanceUsd.isFinite() || entry.usdtBalanceUsd.lt(0)) {
+        throw new Error(`${key}: preseed usdtBalanceUsd must be finite and non-negative`);
+      }
+      if (positions.has(key)) throw new Error(`${key}: duplicate preseed inventory market`);
+      const separator = key.indexOf('|');
+      if (separator <= 0 || separator === key.length - 1) {
+        throw new Error(`${key}: preseed inventory key must be venue|symbol`);
+      }
+      const venueId = key.slice(0, separator);
+      const symbol = key.slice(separator + 1);
+      initialPositions.set(key, entry);
+      initialCashUsd = initialCashUsd.plus(entry.usdtBalanceUsd);
+      initialCostBasisUsd = initialCostBasisUsd.plus(entry.costBasisUsd);
+      positions.set(key, {
+        venueId,
+        symbol,
+        quantity: new Decimal(entry.baseQuantity),
+        minimumQuantity: new Decimal(entry.baseQuantity),
+        costBasisUsd: new Decimal(entry.costBasisUsd),
+      });
+    }
+    const seededNavUsd = initialCashUsd.plus(initialCostBasisUsd);
+    if (!seededNavUsd.eq(input.initialCapitalUsd)) {
+      throw new Error(
+        `preseed nav ${seededNavUsd.toFixed()} does not equal initialCapitalUsd ${input.initialCapitalUsd.toFixed()}`,
+      );
+    }
+  }
   let cashDeltaUsd = ZERO;
   for (const order of input.ledger) {
     const key = `${order.venueId}|${order.symbol}`;
@@ -1817,7 +2292,7 @@ export function buildInventoryMarkToMarket(input: {
   const perOrderBuyHoldUnknownOrders = perOrderFilled.filter(
     (order) => order.buyHoldPnlUsd === null,
   ).length;
-  const cashBalanceUsd = input.initialCapitalUsd.plus(cashDeltaUsd);
+  const cashBalanceUsd = initialCashUsd.plus(cashDeltaUsd);
   if (cashBalanceUsd.lt(0)) {
     requiresBorrow = true;
     unknownReason = 'negative_cash_requires_borrow';
@@ -1845,9 +2320,27 @@ export function buildInventoryMarkToMarket(input: {
       positions: markedPositions,
     };
   }
-  const realizedPnlUsd = cashDeltaUsd.plus(totalCostBasisUsd);
+  const realizedPnlUsd = cashDeltaUsd.plus(totalCostBasisUsd).minus(initialCostBasisUsd);
   const unrealizedPnlUsd = totalInventoryValueUsd.minus(totalCostBasisUsd);
-  const buyHoldPnlUsd = unrealizedPnlUsd;
+  let buyHoldPnlUsd: Decimal | null = unrealizedPnlUsd;
+  if (input.initialInventory !== undefined) {
+    let seededBuyHoldUsd = ZERO;
+    let seededBuyHoldKnown = true;
+    for (const [key, entry] of initialPositions) {
+      if (entry.baseQuantity.isZero()) continue;
+      const books = input.booksByMarket.get(key) ?? [];
+      const endBook = latestBookAtOrBefore(books, input.endAt, input.maxBookAgeMs);
+      const level = endBook === null ? undefined : bestBid(endBook);
+      if (level === undefined) {
+        seededBuyHoldKnown = false;
+        break;
+      }
+      seededBuyHoldUsd = seededBuyHoldUsd.plus(
+        entry.baseQuantity.mul(level.price).minus(entry.costBasisUsd),
+      );
+    }
+    buyHoldPnlUsd = seededBuyHoldKnown ? seededBuyHoldUsd : null;
+  }
   const terminalNetPnlUsd = realizedPnlUsd.plus(unrealizedPnlUsd);
   const finalEquityUsd = input.initialCapitalUsd.plus(terminalNetPnlUsd);
   return {

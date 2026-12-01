@@ -1,20 +1,21 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { Decimal } from '@arb/core';
+const ZERO = new Decimal(0);
+const TEN_THOUSAND = new Decimal(10_000);
 import {
-  DEFAULT_QUEUE_PARAMETERS,
   assessLedger,
   buildInventoryMarkToMarket,
   buildLedgerCurve,
   buildQueueEventStream,
+  constrainLedgerToPreseedInventory,
   evaluateQueueOrder,
   evaluationBookContext,
+  latestBookAtOrBefore,
   loadMakerQueueData,
   makerMarketKey,
   marketConstraintsFromMetadata,
-  mulberry32,
   parseMarketMetadataBundle,
-  simulateQueueOrder,
   summarizeLedger,
   venueFeesFromMetadata,
   type AssessmentStatus,
@@ -23,9 +24,12 @@ import {
   type MakerQueueBook,
   type MarketConstraints,
   type ModelSplitResult,
+  type PreseedInventoryByMarket,
+  type PreseedInventoryEntry,
   type TimeWindow,
   type VenueFees,
 } from './lib/maker-queue.js';
+import { allocateSharedQueueFills } from './lib/shared-queue-allocation.js';
 import {
   buildEventDrivenOrderPlans,
   type EventDrivenOrderPlan,
@@ -49,6 +53,11 @@ const EVENT_DRIVEN = {
   hedgeLatencyMs: 250,
   tradeBurstMinTrades: 3,
   tradeBurstWindowMs: 5_000,
+} as const;
+const PRESEED = {
+  totalNavUsd: '10',
+  baseFraction: '0.5',
+  maxBookAgeMs: 5_000,
 } as const;
 const FIXED_VENUE_BPS: Record<string, { makerBps: string; takerBps: string }> = {
   gateio: { makerBps: '2.97', takerBps: '2.97' },
@@ -79,6 +88,27 @@ interface SplitWindows {
   train: TimeWindow;
   test: TimeWindow;
 }
+interface PreseedMarketAllocation {
+  marketKey: string;
+  venueId: string;
+  symbol: string;
+  bookAt: number | null;
+  navUsd: Decimal;
+  baseBudgetUsd: Decimal;
+  quoteSpentUsd: Decimal;
+  feeUsd: Decimal;
+  cashUsd: Decimal;
+  baseQuantity: Decimal;
+  costBasisUsd: Decimal;
+  status: 'OK' | 'UNKNOWN';
+  reason: string | null;
+}
+interface SplitPreseed {
+  initialInventory: PreseedInventoryByMarket;
+  allocations: PreseedMarketAllocation[];
+  initialNavUsd: Decimal;
+  missing: string[];
+}
 interface GroupContext {
   group: ActiveReplayGroupSelection;
   symbol: string;
@@ -92,12 +122,24 @@ interface SplitPlanResult {
   rejectionCounts: EventDrivenRejectionCounts;
   outsideWindow: number;
 }
+interface QueueAllocationCounts {
+  orders: number;
+  allocationEvents: number;
+  fillEvents: number;
+  filledOrders: number;
+  partialOrders: number;
+  expiredOrders: number;
+  unknownOrders: number;
+}
+type ModelSplitResultWithQueueAudit = ModelSplitResult & {
+  queueAllocation: QueueAllocationCounts;
+};
 interface DirectionRun {
   groupIndex: number;
   direction: HedgeDirection;
   identityKey: string;
   wsProvenance: Record<Split, boolean>;
-  models: Record<SelectedModel, Record<Split, ModelSplitResult>>;
+  models: Record<SelectedModel, Record<Split, ModelSplitResultWithQueueAudit>>;
   serialized: Record<string, unknown>;
 }
 
@@ -148,6 +190,124 @@ function requireMarket(
   if (market === undefined) throw new Error(`metadata missing for ${venueId}|${symbol}`);
   if (!market.active) throw new Error(`market inactive for ${venueId}|${symbol}`);
   return market;
+}
+function buildPreseedInventory(input: {
+  groups: readonly GroupContext[];
+  metadata: ReturnType<typeof parseMarketMetadataBundle>;
+  windows: SplitWindows;
+  booksByMarket: ReadonlyMap<string, readonly MakerQueueBook[]>;
+  split: Split;
+}): SplitPreseed {
+  const window = input.windows[input.split];
+  const markets = new Map<string, { venueId: string; symbol: string }>();
+  for (const context of input.groups) {
+    for (const venueId of context.group.venues) {
+      const key = makerMarketKey(venueId, context.symbol);
+      markets.set(key, { venueId, symbol: context.symbol });
+    }
+  }
+  const marketEntries = [...markets.entries()].sort(([left], [right]) => left.localeCompare(right));
+  const totalUnits = new Decimal(PRESEED.totalNavUsd).mul(1_000_000);
+  const marketCount = marketEntries.length;
+  if (marketCount === 0) throw new Error('cannot preseed an empty market set');
+  const unitsPerMarket = totalUnits.div(marketCount).floor();
+  const remainderUnits = totalUnits.minus(unitsPerMarket.mul(marketCount)).toNumber();
+  const allocations: PreseedMarketAllocation[] = [];
+  const initialInventory = new Map<string, PreseedInventoryEntry>();
+  const missing: string[] = [];
+  let initialNavUsd = ZERO;
+
+  marketEntries.forEach(([marketKey, marketInfo], index) => {
+    const navUnits = unitsPerMarket.plus(index < remainderUnits ? 1 : 0);
+    const navUsd = navUnits.div(1_000_000);
+    const baseBudgetUsd = navUsd.mul(PRESEED.baseFraction);
+    const books = input.booksByMarket.get(marketKey) ?? [];
+    const book = latestBookAtOrBefore(books, window.start, PRESEED.maxBookAgeMs);
+    let quoteSpentUsd = ZERO;
+    let baseQuantity = ZERO;
+    let feeUsd = ZERO;
+    let cashUsd = navUsd;
+    let costBasisUsd = ZERO;
+    let status: 'OK' | 'UNKNOWN' = 'OK';
+    let reason: string | null = null;
+    if (book === null) {
+      status = 'UNKNOWN';
+      reason = 'missing_seed_book';
+      missing.push(`${marketKey}:missing_seed_book`);
+    } else {
+      let remainingQuoteUsd = baseBudgetUsd;
+      for (const level of book.asks) {
+        if (remainingQuoteUsd.lte(0)) break;
+        const levelQuantity = Decimal.min(level.amount, remainingQuoteUsd.div(level.price));
+        if (levelQuantity.lte(0)) continue;
+        baseQuantity = baseQuantity.plus(levelQuantity);
+        quoteSpentUsd = quoteSpentUsd.plus(levelQuantity.mul(level.price));
+        remainingQuoteUsd = remainingQuoteUsd.minus(levelQuantity.mul(level.price));
+      }
+      if (baseQuantity.lte(0)) {
+        status = 'UNKNOWN';
+        reason = 'missing_seed_depth';
+        missing.push(`${marketKey}:missing_seed_depth`);
+      } else if (remainingQuoteUsd.gt('0.000001')) {
+        status = 'UNKNOWN';
+        reason = 'insufficient_seed_depth';
+        missing.push(`${marketKey}:insufficient_seed_depth`);
+      }
+      const market = input.metadata.get(marketKey);
+      if (market === undefined) {
+        status = 'UNKNOWN';
+        reason = 'missing_seed_market_metadata';
+        missing.push(`${marketKey}:missing_seed_market_metadata`);
+      } else {
+        try {
+          const fees = venueFeesFromMetadata(market, fixedFeeOverride(marketInfo.venueId));
+          feeUsd = quoteSpentUsd.mul(fees.takerBps).div(TEN_THOUSAND);
+          cashUsd = navUsd.minus(quoteSpentUsd).minus(feeUsd);
+          costBasisUsd = quoteSpentUsd.plus(feeUsd);
+        } catch (error) {
+          status = 'UNKNOWN';
+          reason = `missing_seed_fee:${error instanceof Error ? error.message : String(error)}`;
+          missing.push(`${marketKey}:missing_seed_fee`);
+          feeUsd = ZERO;
+          cashUsd = navUsd;
+          costBasisUsd = ZERO;
+          baseQuantity = ZERO;
+          quoteSpentUsd = ZERO;
+        }
+      }
+    }
+    if (cashUsd.lt(0) || costBasisUsd.lt(0)) {
+      throw new Error(`${marketKey}: preseed produced negative cash or cost basis`);
+    }
+    initialInventory.set(marketKey, {
+      baseQuantity,
+      costBasisUsd,
+      usdtBalanceUsd: cashUsd,
+    });
+    initialNavUsd = initialNavUsd.plus(navUsd);
+    allocations.push({
+      marketKey,
+      venueId: marketInfo.venueId,
+      symbol: marketInfo.symbol,
+      bookAt: book?.availableAt ?? null,
+      navUsd,
+      baseBudgetUsd,
+      quoteSpentUsd,
+      feeUsd,
+      cashUsd,
+      baseQuantity,
+      costBasisUsd,
+      status,
+      reason,
+    });
+  });
+
+  if (!initialNavUsd.eq(PRESEED.totalNavUsd)) {
+    throw new Error(
+      `preseed nav ${initialNavUsd.toFixed()} does not equal configured ${PRESEED.totalNavUsd}`,
+    );
+  }
+  return { initialInventory, allocations, initialNavUsd, missing };
 }
 function loadGroup(group: ActiveReplayGroupSelection, dbDir: string): GroupContext {
   const symbol = `${group.base}/USDT`;
@@ -211,14 +371,22 @@ function unknownStats(result: Pick<ModelSplitResult, 'summary'>): Record<string,
     unknownPnlReasons: result.summary.unknownPnlReasons,
   };
 }
-function serializeSplit(result: ModelSplitResult): Record<string, unknown> {
+function serializeSplit(result: ModelSplitResultWithQueueAudit): Record<string, unknown> {
   return {
     summary: jsonSafe(result.summary),
     curve: jsonSafe(result.curve),
     unknown: unknownStats(result),
     inventoryBenchmark: jsonSafe(result.inventoryBenchmark),
     decision: result.decision,
+    queueAllocation: result.queueAllocation,
   };
+}
+function assertUniqueOrderIds(orders: readonly { orderId: string }[], label: string): void {
+  const seen = new Set<string>();
+  for (const order of orders) {
+    if (seen.has(order.orderId)) throw new Error(`${label}: duplicate orderId ${order.orderId}`);
+    seen.add(order.orderId);
+  }
 }
 function buildSplitPlans(
   context: GroupContext,
@@ -279,9 +447,8 @@ function simulateModelSplit(input: {
   referenceConstraints: MarketConstraints;
   makerFees: VenueFees;
   referenceFees: VenueFees;
-  seed: number;
   wsProvenanceComplete: boolean;
-}): ModelSplitResult {
+}): ModelSplitResultWithQueueAudit {
   const maxAge = FIXED_STRATEGY.maxReferenceAgeMs;
   const makerBooks = within(
     input.context.data.books.filter((book) => book.venueId === input.makerVenueId),
@@ -304,17 +471,37 @@ function simulateModelSplit(input: {
     60_000 + maxAge,
   );
   const events = buildQueueEventStream(makerBooks, makerTrades);
-  const random = mulberry32(input.seed);
-  const ledger: MakerOrderLedger[] = input.plans.orders.map((generated) => {
+  const effectivePlans = input.plans.orders.map((generated) => {
     const effectivePlan =
       generated.cancelAt === null
         ? generated.plan
         : { ...generated.plan, expiresAt: Math.min(generated.plan.expiresAt, generated.cancelAt) };
-    const simulation = simulateQueueOrder(effectivePlan, events, input.model, {
-      parameters: DEFAULT_QUEUE_PARAMETERS,
-      random,
-      maxEventGapMs: FIXED_STRATEGY.maxEventGapMs,
-    });
+    return { generated, effectivePlan };
+  });
+  assertUniqueOrderIds(
+    effectivePlans.map(({ effectivePlan }) => effectivePlan),
+    'model split effective plans',
+  );
+  const allocation = allocateSharedQueueFills({
+    orders: effectivePlans.map(({ effectivePlan }) => effectivePlan),
+    events,
+    model: input.model,
+    maxEventGapMs: FIXED_STRATEGY.maxEventGapMs,
+  });
+  const simulationsByOrderId = new Map(
+    effectivePlans.map(({ effectivePlan }, index) => {
+      const simulation = allocation.results[index];
+      if (simulation === undefined) {
+        throw new Error(`shared queue result missing for ${effectivePlan.orderId}`);
+      }
+      return [effectivePlan.orderId, simulation] as const;
+    }),
+  );
+  const ledger: MakerOrderLedger[] = effectivePlans.map(({ generated, effectivePlan }) => {
+    const simulation = simulationsByOrderId.get(effectivePlan.orderId);
+    if (simulation === undefined) {
+      throw new Error(`shared queue result missing for ${effectivePlan.orderId}`);
+    }
     return evaluateQueueOrder({
       plan: effectivePlan,
       scope: 'two_leg',
@@ -368,6 +555,15 @@ function simulateModelSplit(input: {
     ledger,
     curve: buildLedgerCurve(ledger),
     inventoryBenchmark,
+    queueAllocation: {
+      orders: effectivePlans.length,
+      allocationEvents: allocation.allocations.length,
+      fillEvents: allocation.results.reduce((sum, result) => sum + result.fills.length, 0),
+      filledOrders: allocation.results.filter((result) => result.status === 'filled').length,
+      partialOrders: allocation.results.filter((result) => result.status === 'partial').length,
+      expiredOrders: allocation.results.filter((result) => result.status === 'expired').length,
+      unknownOrders: allocation.results.filter((result) => result.status === 'unknown').length,
+    },
   };
 }
 function runDirection(
@@ -411,9 +607,9 @@ function runDirection(
       context.data.stats.tradeWsMarkets.includes(makerMarketKey(makerVenueId, order.plan.symbol)),
     );
   }
-  const models = {} as Record<SelectedModel, Record<Split, ModelSplitResult>>;
+  const models = {} as Record<SelectedModel, Record<Split, ModelSplitResultWithQueueAudit>>;
   for (const model of FIXED_STRATEGY.models) {
-    models[model] = {} as Record<Split, ModelSplitResult>;
+    models[model] = {} as Record<Split, ModelSplitResultWithQueueAudit>;
     for (const split of SPLITS) {
       models[model][split] = simulateModelSplit({
         context,
@@ -427,11 +623,6 @@ function runDirection(
         referenceConstraints,
         makerFees,
         referenceFees,
-        seed:
-          FIXED_STRATEGY.seed +
-          (direction === 'reverse' ? 1 : 0) +
-          (model === 'risk_averse' ? 100 : 0) +
-          (split === 'test' ? 10_000 : 0),
         wsProvenanceComplete: wsProvenance[split],
       });
     }
@@ -498,6 +689,7 @@ function buildPortfolio(
   model: SelectedModel,
   windows: SplitWindows,
   booksByMarket: ReadonlyMap<string, readonly MakerQueueBook[]>,
+  preseedBySplit: Record<Split, SplitPreseed>,
 ): Record<string, unknown> {
   const splitOutputs = {} as Record<Split, Record<string, unknown>>;
   const splitDecisions = {} as Record<Split, { status: AssessmentStatus; reasons: string[] }>;
@@ -507,6 +699,10 @@ function buildPortfolio(
         order,
         identityKey: run.identityKey,
       })),
+    );
+    assertUniqueOrderIds(
+      directional.map(({ order }) => order),
+      `portfolio ${model}/${split}`,
     );
     const allocation = applySharedCapitalConstraints(
       directional.map(({ order, identityKey }) => ({
@@ -519,9 +715,14 @@ function buildPortfolio(
       { capitalUsd: new Decimal(PORTFOLIO_CAPITAL_USD) },
     );
     const selectedIds = new Set(allocation.selected.map((order) => order.orderId));
-    const ledger = directional
+    const selectedLedger = directional
       .filter(({ order }) => selectedIds.has(order.orderId))
       .map(({ order }) => order);
+    const constrained = constrainLedgerToPreseedInventory({
+      ledger: selectedLedger,
+      initialInventory: preseedBySplit[split].initialInventory,
+    });
+    const ledger = constrained.ledger;
     const baseSummary = summarizeLedger(ledger);
     const inventoryBenchmark = buildInventoryMarkToMarket({
       ledger,
@@ -529,6 +730,7 @@ function buildPortfolio(
       booksByMarket,
       maxBookAgeMs: FIXED_STRATEGY.maxReferenceAgeMs,
       initialCapitalUsd: new Decimal(PORTFOLIO_CAPITAL_USD),
+      initialInventory: preseedBySplit[split].initialInventory,
     });
     const summary: LedgerSummary = {
       ...baseSummary,
@@ -538,18 +740,32 @@ function buildPortfolio(
           ? null
           : baseSummary.netPnlUsd.minus(inventoryBenchmark.buyHoldPnlUsd),
     };
-    const decision = assessLedger({
+    const assessed = assessLedger({
       scope: 'two_leg',
       summary,
       durationMs: windows[split].end - windows[split].start,
       wsProvenanceComplete: runs.every((run) => run.wsProvenance[split]),
     });
+    const decision =
+      inventoryBenchmark.status === 'UNKNOWN'
+        ? {
+            ...assessed,
+            status: 'UNKNOWN' as const,
+            reasons: [...new Set([...assessed.reasons, 'inventory_benchmark_unknown'])],
+          }
+        : assessed;
     splitDecisions[split] = decision;
     splitOutputs[split] = {
       summary: jsonSafe(summary),
       curve: jsonSafe(buildLedgerCurve(ledger)),
       unknown: unknownStats({ summary }),
       inventoryBenchmark: jsonSafe(inventoryBenchmark),
+      inventoryAudit: jsonSafe(constrained.audit),
+      inventorySeed: jsonSafe({
+        initialNavUsd: preseedBySplit[split].initialNavUsd,
+        missing: preseedBySplit[split].missing,
+        allocations: preseedBySplit[split].allocations,
+      }),
       decision,
       capital: {
         capitalUsd: PORTFOLIO_CAPITAL_USD,
@@ -634,6 +850,10 @@ function main(): void {
       booksByMarket.set(key, [...(booksByMarket.get(key) ?? []), book]);
     }
   }
+  const preseedBySplit = {
+    train: buildPreseedInventory({ groups, metadata, windows, booksByMarket, split: 'train' }),
+    test: buildPreseedInventory({ groups, metadata, windows, booksByMarket, split: 'test' }),
+  } satisfies Record<Split, SplitPreseed>;
   const runs = groups.flatMap((context, groupIndex) =>
     DIRECTIONS.map((direction) => runDirection(context, groupIndex, direction, metadata, windows)),
   );
@@ -645,14 +865,16 @@ function main(): void {
     directions: runs.filter((run) => run.groupIndex === groupIndex).map((run) => run.serialized),
   }));
   const portfolio = {
-    method: 'existing_applySharedCapitalConstraints',
+    method: 'shared_capital_plus_preseed_inventory_constraints',
     capitalUsd: PORTFOLIO_CAPITAL_USD,
     sharedAcrossMarketsAndDirections: true,
     marketKeyScope: 'identityKey',
+    preseedMethod: 'split_start_latest_known_book_half_cash_half_base_with_taker_fee',
+    preseed: jsonSafe(preseedBySplit),
     models: Object.fromEntries(
       FIXED_STRATEGY.models.map((model) => [
         model,
-        buildPortfolio(runs, model, windows, booksByMarket),
+        buildPortfolio(runs, model, windows, booksByMarket, preseedBySplit),
       ]),
     ),
   };
@@ -672,7 +894,8 @@ function main(): void {
       'Maker queue fills are unobservable counterfactuals; no live trading is performed.',
       'Event plans use maker-venue public trades only; reference-venue trades are ignored.',
       'Hedge execution is capped at each split end with a fixed 250ms latency.',
-      'Portfolio reuses existing applySharedCapitalConstraints with 10 USDT shared across markets and directions.',
+      'Portfolio uses 10 USDT shared across markets and directions; every split starts from a 50/50 cash/base preseed bought at the latest book known at split start, with taker fees included.',
+      'Counterfactual fills are reduced whenever maker cash, maker base, reference cash, or reference base is insufficient; no borrowing or synthetic base is allowed.',
     ],
     inputs: {
       selection: selectionPath,
@@ -681,6 +904,7 @@ function main(): void {
       strategy: {
         ...FIXED_STRATEGY,
         portfolioCapitalUsd: PORTFOLIO_CAPITAL_USD,
+        preseeding: PRESEED,
         ...EVENT_DRIVEN,
       },
       windows,
