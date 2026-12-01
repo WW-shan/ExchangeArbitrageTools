@@ -30,6 +30,7 @@
     "backtest:history": "tsx scripts/backtest-history.ts",
     "backtest:ticks": "tsx scripts/backtest-tick-db.ts",
     "capture:ticks": "tsx scripts/capture-tick-db.ts",
+    "capture:ws-ticks": "tsx scripts/capture-ws-ticks.ts",
     "capture:fixture": "tsx scripts/capture-fixture.ts",
     "replay": "tsx scripts/replay.ts",
     "verify:tokens": "tsx scripts/verify-tokens.ts",
