@@ -618,9 +618,11 @@ describe('SQLite storage', () => {
     expect(result.health).toBe(1);
     expect(result.riskEvents).toBe(1);
 
-    const ids = (db.prepare('SELECT id FROM opportunities ORDER BY id').all() as Array<{
-      id: number;
-    }>).map((row) => row.id);
+    const ids = (
+      db.prepare('SELECT id FROM opportunities ORDER BY id').all() as Array<{
+        id: number;
+      }>
+    ).map((row) => row.id);
     expect(ids).toContain(valid.id);
     expect(ids).toContain(pinned.id);
     expect(ids).not.toContain(unreferenced.id);
@@ -687,6 +689,53 @@ describe('SQLite storage', () => {
     expect(
       repo.latestHotOrderbook('gateio', 'WARD/USDT', { maxAgeMs: 1000, now: now + 5000 }),
     ).toBeUndefined();
+    repo.close();
+  });
+
+  it('upserts a hot orderbook batch atomically and serves the latest book', () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    repo.upsertVenue({ id: 'gateio', type: 'cex', name: 'Gate.io', tier: 'S', now });
+    repo.upsertVenue({ id: 'mexc', type: 'cex', name: 'MEXC', tier: 'S', now });
+    const hotBook = (
+      venueId: string,
+      symbol: string,
+      fetchedAt: number,
+      ask: string,
+    ): OrderBookSnapshot => ({
+      venueId,
+      exchangeSymbol: symbol,
+      fetchedAt,
+      asks: [{ price: new Decimal(ask), amount: new Decimal(100) }],
+      bids: [{ price: new Decimal(ask).minus('0.0001'), amount: new Decimal(200) }],
+      source: 'websocket',
+    });
+
+    repo.recordHotOrderbookBatch([
+      hotBook('gateio', 'WARD/USDT', now, '0.001600'),
+      hotBook('mexc', 'WARD/USDT', now, '0.001700'),
+      hotBook('gateio', 'WARD/USDT', now + 100, '0.001620'),
+    ]);
+
+    expect((db.prepare('SELECT COUNT(*) AS n FROM hot_orderbooks').get() as { n: number }).n).toBe(
+      2,
+    );
+    const latest = repo.latestHotOrderbook('gateio', 'WARD/USDT', {
+      maxAgeMs: 1000,
+      now: now + 100,
+    });
+    expect(latest?.asks[0]?.price.toFixed()).toBe('0.00162');
+
+    expect(() =>
+      repo.recordHotOrderbookBatch([
+        hotBook('gateio', 'NEW/USDT', now + 200, '2.5'),
+        hotBook('missing-venue', 'NEW/USDT', now + 200, '2.5'),
+      ]),
+    ).toThrow();
+    const failedBatch = db
+      .prepare("SELECT COUNT(*) AS n FROM hot_orderbooks WHERE exchange_symbol = 'NEW/USDT'")
+      .get() as { n: number };
+    expect(failedBatch.n).toBe(0);
     repo.close();
   });
 

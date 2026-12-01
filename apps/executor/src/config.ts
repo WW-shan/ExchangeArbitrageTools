@@ -112,6 +112,7 @@ export interface PreparationCalibrationEntry {
 
 export interface AutoRotationConfig {
   enabled: boolean;
+  abEnabled: boolean;
   pairs: RotationPairConfig[];
   preparation: AutoRotationPreparationConfig;
   residualHedge: AutoResidualHedgeConfig;
@@ -220,8 +221,8 @@ function stringArray(source: Table, key: string, fallback: string[]): string[] {
 
 function legModeValue(source: Table, key: string, fallback: LegExecutionMode): LegExecutionMode {
   const value = source[key] ?? fallback;
-  if (value !== 'serial' && value !== 'parallel_fok') {
-    throw new Error(`config value ${key} must be serial or parallel_fok`);
+  if (value !== 'serial' && value !== 'parallel_fok' && value !== 'maker_taker') {
+    throw new Error(`config value ${key} must be serial, parallel_fok, or maker_taker`);
   }
   return value;
 }
@@ -542,6 +543,7 @@ function autoRotationConfig(value: unknown, handoffMaxAgeMs: number): AutoRotati
   }
   return {
     enabled: booleanValue(rotation, 'enabled', false),
+    abEnabled: booleanValue(rotation, 'ab_enabled', false),
     pairs: rotationPairs(rotation.pairs),
     preparation: {
       enabled: preparationEnabled,
@@ -981,4 +983,3 @@ export function loadExecutorConfig(
   validateSafetyBounds(config);
   return config;
 }
-

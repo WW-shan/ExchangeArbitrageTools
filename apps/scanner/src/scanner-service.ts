@@ -47,8 +47,18 @@ import {
   type CexAdapter,
 } from '@arb/venues-cex';
 import { persistSimulatedOpportunity } from './persistence.js';
-import { buildMarketUniverse } from './universe.js';
+import {
+  buildAutoCandidateUniverse,
+  buildMarketUniverse,
+  type AutoCandidateVenueInput,
+} from './universe.js';
+import {
+  opportunityToCandidateSample,
+  rankCandidateOpportunities,
+  type CandidateScore,
+} from './candidate-scorer.js';
 import { FeedRecorder } from './feed-recorder.js';
+import { HotBookWriter } from './hot-book-writer.js';
 import { PercentileEntryGate } from './entry-gate.js';
 import { BookSanityMonitor, bookDeviationBps } from './book-sanity.js';
 import { depthBoundNotional } from './depth.js';
@@ -134,7 +144,7 @@ export interface ScannerServiceOptions {
   settings: CostSettings;
   quoteCurrency: string;
   baseAssets: string[];
-  assetUniverseMode?: 'top_volume' | 'explicit';
+  assetUniverseMode?: 'top_volume' | 'explicit' | 'auto_candidate';
   maxBaseAssets?: number;
   quoteCurrencies?: string[];
   min24hQuoteVolumeUsd?: Decimal;
@@ -228,7 +238,7 @@ export class ScannerService {
   readonly #repository: ArbitrageRepository;
   readonly #settings: CostSettings;
   readonly #baseAssets: string[];
-  readonly #assetUniverseMode: 'top_volume' | 'explicit';
+  readonly #assetUniverseMode: 'top_volume' | 'explicit' | 'auto_candidate';
   readonly #maxBaseAssets: number;
   readonly #quoteCurrencies: string[];
   readonly #min24hQuoteVolumeUsd: Decimal;
@@ -316,6 +326,7 @@ export class ScannerService {
   #sizingCandidates = 0;
   #bookStore?: BookStore;
   #feedRecorder?: FeedRecorder;
+  #hotBookWriter?: HotBookWriter;
   #subscribedKeys = new Set<string>();
   #restRotation = 0;
   #bookSanityCursor = 0;
@@ -327,6 +338,8 @@ export class ScannerService {
   #subscriptionsDirty = false;
   #lastSubscriptionSyncAt = 0;
   #lastEpisodeCloseAt = 0;
+  #candidateLastSavedAt = 0;
+  #candidateSamples = new Array<OpportunityResult>();
   #closed = false;
 
   constructor(options: ScannerServiceOptions) {
@@ -465,9 +478,7 @@ export class ScannerService {
       await this.discoverVenue(venue);
       counts[venue.adapter.venueId] = venue.markets.length;
     });
-    await this.runWithConcurrency(this.#venues, this.#fetchConcurrency, (venue) =>
-      this.refreshUniverse(venue),
-    );
+    await this.refreshUniverses();
     this.rebuildIndexes();
     this.#universeBuiltAt = this.#clock();
     this.seedHotFromRoutes();
@@ -497,6 +508,24 @@ export class ScannerService {
           this.onBookUpdate(book);
         },
       });
+      if (this.#persistSnapshots) {
+        this.#hotBookWriter = new HotBookWriter({
+          repository: this.#repository,
+          onError: (error) => {
+            try {
+              this.#repository.recordRiskEvent(
+                'warning',
+                'hot_orderbook_flush_failed',
+                String(error).slice(0, 200),
+                {},
+                this.#clock(),
+              );
+            } catch {
+              // The database is already failing; never let telemetry retry it here.
+            }
+          },
+        });
+      }
       this.syncSubscriptions();
     }
     return counts;
@@ -615,7 +644,7 @@ export class ScannerService {
       now: cycleStartedAt,
     });
     if (cycleStartedAt - this.#universeBuiltAt >= this.#universeRefreshMs) {
-      for (const venue of this.#venues) await this.refreshUniverse(venue);
+      await this.refreshUniverses();
       this.#universeBuiltAt = this.#clock();
       this.rebuildIndexes();
       this.syncSubscriptions();
@@ -826,6 +855,9 @@ export class ScannerService {
         repeatCount: live.repeatCount,
         entry,
       });
+    }
+    if (input.now - this.#candidateLastSavedAt >= 60_000) {
+      this.saveCandidateStatistics(input.now);
     }
     if (observed.length < 2) return;
 
@@ -1391,6 +1423,7 @@ export class ScannerService {
       });
     }
     const closeAt = this.#clock();
+    if (closeAt - this.#candidateLastSavedAt >= 60_000) this.saveCandidateStatistics(closeAt);
     if (closeAt - this.#lastEpisodeCloseAt >= 1000) {
       this.#lastEpisodeCloseAt = closeAt;
       this.#repository.closeStaleEpisodes(closeAt, this.#episodeGapMs);
@@ -1409,6 +1442,17 @@ export class ScannerService {
   }
 
   private onBookUpdate(book: OrderBookSnapshot): void {
+    if (this.#hotBookWriter) {
+      const validation = validateOrderBook(book, {
+        expectedVenueId: book.venueId,
+        expectedSymbol: book.exchangeSymbol,
+        maxAgeMs: this.#settings.maxOrderbookAgeMs,
+        now: this.#clock(),
+        maxFeedLatencyMs: this.#maxFeedLatencyMs,
+        maxFreezeMs: this.#maxFreezeMs,
+      });
+      if (validation.valid) this.#hotBookWriter.onBook(validation.book);
+    }
     const key = `${book.venueId}|${book.exchangeSymbol}`;
     const levels = Math.max(1, this.#hotDepthLevels);
     const side = (rows: OrderBookSnapshot['bids']): string =>
@@ -1713,23 +1757,42 @@ export class ScannerService {
     return active;
   }
 
+  private async refreshUniverses(): Promise<void> {
+    if (this.#assetUniverseMode !== 'auto_candidate') {
+      await this.runWithConcurrency(this.#venues, this.#fetchConcurrency, (venue) =>
+        this.refreshUniverse(venue),
+      );
+      return;
+    }
+
+    const now = this.#clock();
+    const inputs: AutoCandidateVenueInput[] = [];
+    await this.runWithConcurrency(this.#venues, this.#fetchConcurrency, async (venue) => {
+      inputs.push({
+        venueId: venue.adapter.venueId,
+        markets: venue.markets,
+        tickers: await this.fetchTickers(venue, now),
+      });
+    });
+    const entries = buildAutoCandidateUniverse({
+      venues: inputs,
+      quoteCurrencies: this.#quoteCurrencies,
+      maxBaseAssets: this.#maxBaseAssets,
+      minQuoteVolumeUsd: this.#min24hQuoteVolumeUsd,
+      seedBaseAssets: this.#baseAssets,
+      now,
+    });
+    for (const venue of this.#venues) {
+      const venueEntries = entries.filter((entry) => entry.venueId === venue.adapter.venueId);
+      this.#repository.replaceMarketUniverse(venue.adapter.venueId, venueEntries, now);
+      this.#universe.set(venue.adapter.venueId, venueEntries);
+    }
+  }
+
   private async refreshUniverse(venue: ScannerVenue): Promise<void> {
     const now = this.#clock();
     const explicit = this.#assetUniverseMode === 'explicit';
-    let tickers: TickerSnapshot[] = [];
-    if (!explicit && venue.adapter.fetchTickers) {
-      try {
-        tickers = await venue.adapter.fetchTickers();
-      } catch (error) {
-        this.#repository.recordRiskEvent(
-          'warning',
-          'ticker_fetch_failed',
-          String(error),
-          { venueId: venue.adapter.venueId },
-          now,
-        );
-      }
-    }
+    const tickers = explicit ? [] : await this.fetchTickers(venue, now);
     const entries = buildMarketUniverse({
       markets: venue.markets,
       tickers,
@@ -1741,6 +1804,22 @@ export class ScannerService {
     });
     this.#repository.replaceMarketUniverse(venue.adapter.venueId, entries, now);
     this.#universe.set(venue.adapter.venueId, entries);
+  }
+
+  private async fetchTickers(venue: ScannerVenue, now: number): Promise<TickerSnapshot[]> {
+    if (!venue.adapter.fetchTickers) return [];
+    try {
+      return await venue.adapter.fetchTickers();
+    } catch (error) {
+      this.#repository.recordRiskEvent(
+        'warning',
+        'ticker_fetch_failed',
+        String(error),
+        { venueId: venue.adapter.venueId },
+        now,
+      );
+      return [];
+    }
   }
 
   private async prefetchBooks(active: Map<string, MarketUniverseEntry[]>): Promise<void> {
@@ -1825,9 +1904,45 @@ export class ScannerService {
 
   private record(opportunity: OpportunityResult, summary: ScanSummary): StoredOpportunity {
     const stored = this.#repository.recordOpportunity(opportunity, this.#episodeGapMs);
+    if (
+      opportunity.valid &&
+      (opportunity.strategy === 'S1' || opportunity.strategy === 'DISLOCATION')
+    ) {
+      this.#candidateSamples.push(opportunity);
+      if (this.#candidateSamples.length > 5000) this.#candidateSamples.shift();
+    }
     if (opportunity.valid) summary.validOpportunities += 1;
     else summary.rejectedOpportunities += 1;
     return stored;
+  }
+
+  private saveCandidateStatistics(now = this.#clock()): number {
+    const scored = rankCandidateOpportunities(
+      this.#candidateSamples.map(opportunityToCandidateSample),
+      now,
+    );
+    if (scored.length > 0) this.#repository.recordCandidateStatisticsBatch(scored);
+    const grouped = new Map<string, CandidateScore>();
+    for (const row of scored) {
+      if (row.windowKind !== '15m') continue;
+      const key = `${row.instrument}|${row.venueBuy}|${row.venueSell}`;
+      const previous = grouped.get(key);
+      if (!previous || row.score.greaterThan(previous.score)) grouped.set(key, row);
+    }
+    let rank = 0;
+    for (const row of [...grouped.values()].sort((a, b) => b.score.comparedTo(a.score))) {
+      this.#repository.upsertCandidatePair({
+        instrument: row.instrument,
+        enabled: rank < 20,
+        active: rank === 0,
+        score: row.score,
+        lastSeenAt: row.windowEnd,
+        updatedAt: now,
+      });
+      rank += 1;
+    }
+    this.#candidateLastSavedAt = now;
+    return scored.length;
   }
 
   private async simulateS1Paper(
@@ -2190,9 +2305,6 @@ export class ScannerService {
     }
     const result: FetchedBook = { book: validation.book, valid: true, reasons: [] };
     this.#bookCache.set(key, result);
-    if (this.#persistSnapshots && validation.book.source === 'websocket') {
-      this.#repository.recordHotOrderbook(validation.book);
-    }
     return result;
   }
 
@@ -2203,6 +2315,7 @@ export class ScannerService {
     for (const wake of waiters) wake();
     this.#bookStore?.close();
     this.#feedRecorder?.close();
+    this.#hotBookWriter?.close();
     for (const venue of this.#venues) {
       try {
         await venue.adapter.close?.();

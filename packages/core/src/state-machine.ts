@@ -17,6 +17,10 @@ export type BatchState =
   | 'PARALLEL_SUBMITTING'
   | 'PARALLEL_RECONCILING'
   | 'PARALLEL_REJECTED'
+  | 'MAKER_SUBMITTING'
+  | 'MAKER_WORKING'
+  | 'MAKER_RECONCILING'
+  | 'MAKER_REJECTED'
   | 'BALANCE_MISMATCH'
   | 'SAFE_STOP'
   | 'CLOSED';
@@ -29,6 +33,7 @@ const transitions: Readonly<Record<BatchState, readonly BatchState[]>> = {
     'BALANCE_MISMATCH',
     'LEG1_SUBMITTING',
     'PARALLEL_SUBMITTING',
+    'MAKER_SUBMITTING',
     'SAFE_STOP',
   ],
   PREFLIGHT_FAILED: [],
@@ -46,6 +51,10 @@ const transitions: Readonly<Record<BatchState, readonly BatchState[]>> = {
   PARALLEL_SUBMITTING: ['PARALLEL_RECONCILING', 'SAFE_STOP'],
   PARALLEL_RECONCILING: ['CLOSED', 'PARALLEL_REJECTED', 'SAFE_STOP'],
   PARALLEL_REJECTED: [],
+  MAKER_SUBMITTING: ['MAKER_WORKING', 'MAKER_REJECTED', 'SAFE_STOP'],
+  MAKER_WORKING: ['MAKER_RECONCILING', 'MAKER_REJECTED', 'SAFE_STOP'],
+  MAKER_RECONCILING: ['LEG1_RECONCILING', 'LEG2_RECONCILING', 'CLOSED', 'SAFE_STOP'],
+  MAKER_REJECTED: [],
   BALANCE_MISMATCH: ['SAFE_STOP'],
   SAFE_STOP: ['LEG1_RECONCILING', 'LEG2_RECONCILING', 'PARALLEL_RECONCILING', 'CLOSED'],
   CLOSED: [],
@@ -89,8 +98,12 @@ export class BatchStateMachine {
   }
 
   isTerminal(): boolean {
-    return ['CLOSED', 'PREFLIGHT_FAILED', 'LEG1_REJECTED', 'PARALLEL_REJECTED'].includes(
-      this.#state,
-    );
+    return [
+      'CLOSED',
+      'PREFLIGHT_FAILED',
+      'LEG1_REJECTED',
+      'PARALLEL_REJECTED',
+      'MAKER_REJECTED',
+    ].includes(this.#state);
   }
 }

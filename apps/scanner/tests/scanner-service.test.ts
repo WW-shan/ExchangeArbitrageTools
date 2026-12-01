@@ -411,6 +411,164 @@ describe('scanner service', () => {
     repo.close();
   });
 
+  it('includes a non-seed new coin in auto_candidate mode', async () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const venue = (venueId: string): ScannerVenue => ({
+      adapter: {
+        ...adapter(venueId, '2.50', '2.49'),
+        loadMarkets: async () => [market(venueId, 'WARD', 'USDT'), market(venueId, 'NEW', 'USDT')],
+        fetchTickers: async () => [
+          {
+            venueId,
+            exchangeSymbol: 'WARD/USDT',
+            quoteVolume: new Decimal('100000'),
+            timestamp: now,
+          },
+          {
+            venueId,
+            exchangeSymbol: 'NEW/USDT',
+            quoteVolume: new Decimal('5000000'),
+            timestamp: now,
+          },
+        ],
+      },
+      health: new VenueHealthTracker(),
+      markets: [],
+    });
+    const scanner = new ScannerService({
+      venues: [venue('gateio'), venue('mexc')],
+      repository: repo,
+      settings: {
+        minProfitUsd: new Decimal('0.25'),
+        safetyBufferBps: new Decimal(15),
+        minNetProfitBps: new Decimal(20),
+        maxOrderbookAgeMs: 3000,
+        maxSlippageBps: new Decimal(50),
+        maxGasCostUsd: new Decimal('0.50'),
+        maxTransferTaxBps: new Decimal(0),
+      },
+      quoteCurrency: 'USDT',
+      baseAssets: ['WARD'],
+      assetUniverseMode: 'auto_candidate',
+      maxBaseAssets: 1,
+      quoteCurrencies: ['USDT'],
+      min24hQuoteVolumeUsd: new Decimal(0),
+      requestedNotional: new Decimal(30),
+      orderBookDepth: 50,
+      maxTriangularPaths: 0,
+      persistSnapshots: false,
+      clock: () => now,
+    });
+    await scanner.initialize();
+    expect(repo.listMarketUniverse('gateio').map((entry) => entry.base)).toEqual(['NEW']);
+    expect(repo.listMarketUniverse('mexc').map((entry) => entry.base)).toEqual(['NEW']);
+    repo.close();
+  });
+
+  it('keeps explicit mode restricted to configured base assets', async () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const venue = (venueId: string): ScannerVenue => ({
+      adapter: {
+        ...adapter(venueId, '2.50', '2.49'),
+        loadMarkets: async () => [market(venueId, 'WARD', 'USDT'), market(venueId, 'NEW', 'USDT')],
+        fetchTickers: async () => [
+          {
+            venueId,
+            exchangeSymbol: 'NEW/USDT',
+            quoteVolume: new Decimal('5000000'),
+            timestamp: now,
+          },
+        ],
+      },
+      health: new VenueHealthTracker(),
+      markets: [],
+    });
+    const scanner = new ScannerService({
+      venues: [venue('gateio'), venue('mexc')],
+      repository: repo,
+      settings: {
+        minProfitUsd: new Decimal('0.25'),
+        safetyBufferBps: new Decimal(15),
+        minNetProfitBps: new Decimal(20),
+        maxOrderbookAgeMs: 3000,
+        maxSlippageBps: new Decimal(50),
+        maxGasCostUsd: new Decimal('0.50'),
+        maxTransferTaxBps: new Decimal(0),
+      },
+      quoteCurrency: 'USDT',
+      baseAssets: ['WARD'],
+      assetUniverseMode: 'explicit',
+      maxBaseAssets: 10,
+      quoteCurrencies: ['USDT'],
+      requestedNotional: new Decimal(30),
+      orderBookDepth: 50,
+      maxTriangularPaths: 0,
+      persistSnapshots: false,
+      clock: () => now,
+    });
+    await scanner.initialize();
+    expect(repo.listMarketUniverse('gateio').map((entry) => entry.base)).toEqual(['WARD']);
+    expect(repo.listMarketUniverse('mexc').map((entry) => entry.base)).toEqual(['WARD']);
+    repo.close();
+  });
+
+  it('keeps top_volume ranking independent of configured base assets', async () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const venue = (venueId: string): ScannerVenue => ({
+      adapter: {
+        ...adapter(venueId, '2.50', '2.49'),
+        loadMarkets: async () => [market(venueId, 'WARD', 'USDT'), market(venueId, 'NEW', 'USDT')],
+        fetchTickers: async () => [
+          {
+            venueId,
+            exchangeSymbol: 'WARD/USDT',
+            quoteVolume: new Decimal('100000'),
+            timestamp: now,
+          },
+          {
+            venueId,
+            exchangeSymbol: 'NEW/USDT',
+            quoteVolume: new Decimal('5000000'),
+            timestamp: now,
+          },
+        ],
+      },
+      health: new VenueHealthTracker(),
+      markets: [],
+    });
+    const scanner = new ScannerService({
+      venues: [venue('gateio'), venue('mexc')],
+      repository: repo,
+      settings: {
+        minProfitUsd: new Decimal('0.25'),
+        safetyBufferBps: new Decimal(15),
+        minNetProfitBps: new Decimal(20),
+        maxOrderbookAgeMs: 3000,
+        maxSlippageBps: new Decimal(50),
+        maxGasCostUsd: new Decimal('0.50'),
+        maxTransferTaxBps: new Decimal(0),
+      },
+      quoteCurrency: 'USDT',
+      baseAssets: ['WARD'],
+      assetUniverseMode: 'top_volume',
+      maxBaseAssets: 1,
+      quoteCurrencies: ['USDT'],
+      min24hQuoteVolumeUsd: new Decimal(0),
+      requestedNotional: new Decimal(30),
+      orderBookDepth: 50,
+      maxTriangularPaths: 0,
+      persistSnapshots: false,
+      clock: () => now,
+    });
+    await scanner.initialize();
+    expect(repo.listMarketUniverse('gateio').map((entry) => entry.base)).toEqual(['NEW']);
+    expect(repo.listMarketUniverse('mexc').map((entry) => entry.base)).toEqual(['NEW']);
+    repo.close();
+  });
+
   it('ranks triangular candidates and only exact-simulates the top N', async () => {
     const db = openDatabase(':memory:');
     const repo = new ArbitrageRepository(db);

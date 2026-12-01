@@ -266,6 +266,18 @@ async function main(): Promise<void> {
       preflightCache,
       settings: config.settings,
     });
+    const engineFactory = (legMode: import('./coordinator.js').LegExecutionMode) =>
+      new CexLiveExecutor({
+        repository,
+        gate,
+        limits: config.riskLimits,
+        liveEnabled: config.liveEnabled,
+        autoExecutionEnabled: config.autoRotation.enabled,
+        legMode,
+        maxPostFillExitLossUsd: config.maxPostFillExitLossUsd,
+        preflightCache,
+        settings: config.settings,
+      });
 
     if (options.auto) {
       if (!config.autoRotation.enabled) {
@@ -293,6 +305,7 @@ async function main(): Promise<void> {
         config,
         adapters,
         engine,
+        engineFactory,
         preflightCache,
         accountStatusCredentials: [...credentials.values()],
         ...(transferRuntime ? { transferVenues: transferRuntime.venues } : {}),
@@ -401,4 +414,3 @@ main().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
-

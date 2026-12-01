@@ -31,6 +31,12 @@ export interface VenueCapabilities {
   websocket: boolean;
   ioc: boolean;
   fok: boolean;
+  /**
+   * Whether the adapter may submit post-only orders. Optional at the type
+   * level only because the custom Hotcoin adapter predates this capability;
+   * the CCXT factory always reports an explicit boolean.
+   */
+  postOnly?: boolean;
 }
 
 export type TransferDirection = 'deposit' | 'withdrawal';
@@ -106,7 +112,15 @@ export interface OrderRequest {
   amount: Decimal;
   price?: Decimal;
   timeInForce?: 'GTC' | 'IOC' | 'FOK';
+  postOnly?: boolean;
   clientOrderId: string;
+}
+
+export interface WatchStreamArgs {
+  since?: number;
+  limit?: number;
+  params?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 export interface OrderState {
@@ -123,6 +137,26 @@ export interface OrderState {
   fee?: Decimal;
   feeCurrency?: string;
   status: 'open' | 'closed' | 'canceled' | 'rejected' | 'unknown';
+  raw: unknown;
+}
+
+export interface TradeState {
+  venueId: string;
+  id: string;
+  venueTradeId: string;
+  orderId?: string;
+  venueOrderId?: string;
+  clientOrderId?: string;
+  symbol: string;
+  side: 'buy' | 'sell';
+  type?: string;
+  price: Decimal;
+  amount: Decimal;
+  cost?: Decimal;
+  fee?: Decimal;
+  feeCurrency?: string;
+  takerOrMaker?: 'taker' | 'maker' | string;
+  timestamp?: number;
   raw: unknown;
 }
 
@@ -203,6 +237,29 @@ export interface CexAdapter {
     symbol: string,
     depth: number,
     onBook: (book: OrderBookSnapshot) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  watchOrders?(
+    symbol: string | undefined,
+    args: WatchStreamArgs | undefined,
+    onOrders: (orders: OrderState[]) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  watchMyTrades?(
+    symbol: string | undefined,
+    args: WatchStreamArgs | undefined,
+    onTrades: (trades: TradeState[]) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  watchBalance?(
+    args: WatchStreamArgs | undefined,
+    onBalance: (balances: BalanceSnapshot[]) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  watchBalance?(
+    symbol: string | undefined,
+    args: WatchStreamArgs | undefined,
+    onBalance: (balances: BalanceSnapshot[]) => void,
     signal?: AbortSignal,
   ): Promise<void>;
   fetchCurrencies?(): Promise<CurrencyMetadata[]>;

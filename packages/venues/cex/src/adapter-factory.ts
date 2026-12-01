@@ -11,9 +11,12 @@ export interface CexAdapterFactoryOptions {
   proxyUrl?: string;
   supportsIoc?: boolean;
   supportsFok?: boolean;
+  supportsPostOnly?: boolean;
   tier?: VenueTier;
   marketType?: VenueMarketType;
 }
+
+const DEFAULT_POST_ONLY_VENUES: ReadonlySet<string> = new Set(['gateio', 'bitget']);
 
 /**
  * Construct the correct spot adapter for a venue. Hotcoin is intentionally
@@ -27,7 +30,7 @@ export function createCexAdapter(
 ): CexAdapter {
   if (venueId === 'hotcoin') {
     if (options.sandbox) throw new Error('Hotcoin does not expose a sandbox endpoint');
-    return new HotcoinAdapter({
+    const adapter = new HotcoinAdapter({
       runtime,
       ...(options.credentials ? { credentials: options.credentials } : {}),
       ...(options.readOnly !== undefined ? { readOnly: options.readOnly } : {}),
@@ -36,6 +39,11 @@ export function createCexAdapter(
       ...(options.supportsFok !== undefined ? { supportsFok: options.supportsFok } : {}),
       ...(options.tier !== undefined ? { tier: options.tier } : {}),
     });
+    if (adapter.capabilities.postOnly === undefined) adapter.capabilities.postOnly = false;
+    return adapter;
   }
-  return createCcxtAdapter(venueId, runtime, options);
+  return createCcxtAdapter(venueId, runtime, {
+    ...options,
+    supportsPostOnly: options.supportsPostOnly ?? DEFAULT_POST_ONLY_VENUES.has(venueId),
+  });
 }

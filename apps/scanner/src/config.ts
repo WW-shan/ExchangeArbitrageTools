@@ -7,7 +7,7 @@ export interface ScannerConfig {
   enabledVenues: string[];
   monitorOnlyVenues: string[];
   quoteCurrency: string;
-  assetUniverseMode: 'top_volume' | 'explicit';
+  assetUniverseMode: 'top_volume' | 'explicit' | 'auto_candidate';
   maxBaseAssets: number;
   quoteCurrencies: string[];
   min24hQuoteVolumeUsd: Decimal;
@@ -253,8 +253,14 @@ export function loadConfig(path = 'config/default.toml'): AppConfig {
     quote.trim().toUpperCase(),
   );
   const assetUniverseMode = stringValue(scanner, 'asset_universe_mode', 'top_volume');
-  if (assetUniverseMode !== 'top_volume' && assetUniverseMode !== 'explicit') {
-    throw new Error('config value asset_universe_mode must be top_volume or explicit');
+  if (
+    assetUniverseMode !== 'top_volume' &&
+    assetUniverseMode !== 'explicit' &&
+    assetUniverseMode !== 'auto_candidate'
+  ) {
+    throw new Error(
+      'config value asset_universe_mode must be top_volume, explicit, or auto_candidate',
+    );
   }
   const crossVenueMode = stringValue(scanner, 'cross_venue_mode', 'off');
   if (crossVenueMode !== 'off' && crossVenueMode !== 'inventory') {

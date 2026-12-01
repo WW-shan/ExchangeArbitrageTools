@@ -87,6 +87,139 @@ export function buildMarketUniverse(options: UniverseOptions): MarketUniverseEnt
   return result;
 }
 
+export interface AutoCandidateVenueInput {
+  venueId: string;
+  markets: readonly MarketMetadata[];
+  tickers: readonly TickerSnapshot[];
+}
+
+export interface AutoCandidateUniverseOptions {
+  venues: readonly AutoCandidateVenueInput[];
+  quoteCurrencies: readonly string[];
+  maxBaseAssets: number;
+  minQuoteVolumeUsd: Decimal;
+  /** Explicit assets are a seed/fallback whitelist, never a permanent filter. */
+  seedBaseAssets?: readonly string[];
+  minVenueCount?: number;
+  maxTickerAgeMs?: number;
+  now?: number;
+}
+
+interface AutoCandidateMarket {
+  market: MarketMetadata;
+  quoteVolume: Decimal;
+}
+
+interface AutoCandidateGroup {
+  base: string;
+  quote: string;
+  byVenue: Map<string, AutoCandidateMarket>;
+}
+
+function autoCandidateTier(rank: number): 'top100' | 'top500' {
+  return rank < 100 ? 'top100' : 'top500';
+}
+
+/**
+ * Rank shared bases across venues by executable volume. Unlike
+ * buildMarketUniverse, this deliberately does not filter to the configured
+ * seed list: seeds are only added when the volume ranking cannot fill the
+ * requested slots. A new high-volume listing therefore enters the universe
+ * without a config change.
+ */
+export function buildAutoCandidateUniverse(
+  options: AutoCandidateUniverseOptions,
+): MarketUniverseEntry[] {
+  const quotes = new Set(options.quoteCurrencies.map((quote) => quote.trim().toUpperCase()));
+  const seeds = new Set(
+    (options.seedBaseAssets ?? []).map((base) => base.trim().toUpperCase()).filter(Boolean),
+  );
+  const minVenueCount = Math.max(2, options.minVenueCount ?? 2);
+  const maxTickerAgeMs = Math.max(0, options.maxTickerAgeMs ?? 15 * 60 * 1000);
+  const now = options.now ?? Date.now();
+  const groups = new Map<string, AutoCandidateGroup>();
+
+  for (const venue of options.venues) {
+    const tickers = new Map(venue.tickers.map((ticker) => [ticker.exchangeSymbol, ticker]));
+    for (const market of venue.markets) {
+      if (!market.active) continue;
+      const quote = market.quote.trim().toUpperCase();
+      if (!quotes.has(quote)) continue;
+      const ticker = tickers.get(market.exchangeSymbol);
+      if (!ticker || !Number.isFinite(ticker.timestamp) || ticker.timestamp <= 0) continue;
+      if (now - ticker.timestamp > maxTickerAgeMs) continue;
+      const { value, hasVolume } = quoteVolumeFor(ticker);
+      if (!hasVolume || value.lt(options.minQuoteVolumeUsd)) continue;
+      const base = market.base.trim().toUpperCase();
+      const key = `${quote}|${base}`;
+      const group = groups.get(key) ?? { base, quote, byVenue: new Map() };
+      const existing = group.byVenue.get(venue.venueId);
+      if (!existing || value.gt(existing.quoteVolume)) {
+        group.byVenue.set(venue.venueId, { market, quoteVolume: value });
+      }
+      groups.set(key, group);
+    }
+  }
+
+  const ranked = [...groups.values()]
+    .filter((group) => group.byVenue.size >= minVenueCount)
+    .map((group) => {
+      const venues = [...group.byVenue.values()];
+      const minVolume = Decimal.min(...venues.map((venue) => venue.quoteVolume));
+      const totalVolume = venues.reduce(
+        (sum, venue) => sum.plus(venue.quoteVolume),
+        new Decimal(0),
+      );
+      return { group, minVolume, totalVolume };
+    })
+    .sort((left, right) => {
+      const min = right.minVolume.comparedTo(left.minVolume);
+      if (min !== 0) return min;
+      const total = right.totalVolume.comparedTo(left.totalVolume);
+      if (total !== 0) return total;
+      return left.group.base.localeCompare(right.group.base);
+    });
+
+  const maxBaseAssets = Math.max(0, options.maxBaseAssets);
+  const selected = ranked.slice(0, maxBaseAssets);
+  if (selected.length < maxBaseAssets && seeds.size > 0) {
+    for (const group of groups.values()) {
+      if (selected.length >= maxBaseAssets) break;
+      if (!seeds.has(group.base)) continue;
+      if (group.byVenue.size < minVenueCount) continue;
+      if (
+        selected.some((row) => row.group.base === group.base && row.group.quote === group.quote)
+      ) {
+        continue;
+      }
+      const venues = [...group.byVenue.values()];
+      selected.push({
+        group,
+        minVolume: Decimal.min(...venues.map((venue) => venue.quoteVolume)),
+        totalVolume: venues.reduce((sum, venue) => sum.plus(venue.quoteVolume), new Decimal(0)),
+      });
+    }
+  }
+
+  const entries: MarketUniverseEntry[] = [];
+  selected.forEach((row, rank) => {
+    const byVenue = [...row.group.byVenue.entries()].sort(([left], [right]) =>
+      left.localeCompare(right),
+    );
+    for (const [venueId, candidate] of byVenue) {
+      entries.push({
+        venueId,
+        exchangeSymbol: candidate.market.exchangeSymbol,
+        base: row.group.base,
+        quote: row.group.quote,
+        quoteVolume24h: candidate.quoteVolume,
+        tier: autoCandidateTier(rank),
+      });
+    }
+  });
+  return entries;
+}
+
 export interface LongTailVenueInput {
   venueId: string;
   markets: readonly MarketMetadata[];

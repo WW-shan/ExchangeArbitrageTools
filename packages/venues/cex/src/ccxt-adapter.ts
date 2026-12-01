@@ -13,7 +13,14 @@ import {
   type TickerSnapshot,
   type VenueTier,
 } from '@arb/core';
-import ccxt, { type Exchange, type Market, type Order, type OrderBook } from 'ccxt';
+import ccxt, {
+  type Balances,
+  type Exchange,
+  type Market,
+  type Order,
+  type OrderBook,
+  type Trade,
+} from 'ccxt';
 import type {
   AdapterRuntime,
   AccountCapabilityObservation,
@@ -27,10 +34,12 @@ import type {
   OrderQuery,
   OrderRequest,
   OrderState,
+  TradeState,
   TransferQuery,
   TransferRecord,
   TransferStatus,
   VenueCapabilities,
+  WatchStreamArgs,
   WithdrawalRequest,
   WithdrawalSubmission,
 } from './types.js';
@@ -57,6 +66,19 @@ interface ProExchangeLike {
     limit?: number,
     params?: Record<string, unknown>,
   ): Promise<OrderBook>;
+  watchOrders?(
+    symbol?: string,
+    since?: number,
+    limit?: number,
+    params?: Record<string, unknown>,
+  ): Promise<Order[]>;
+  watchMyTrades?(
+    symbol?: string,
+    since?: number,
+    limit?: number,
+    params?: Record<string, unknown>,
+  ): Promise<Trade[]>;
+  watchBalance?(params?: Record<string, unknown>): Promise<Balances>;
   close(): Promise<void>;
 }
 
@@ -559,6 +581,110 @@ function normalizeOrder(
   };
 }
 
+function normalizeTrade(trade: Trade, venueId: string, fallbackSymbol?: string): TradeState {
+  const id = stringOrUndefined(trade.id) ?? '';
+  const orderId = stringOrUndefined(trade.order);
+  const clientOrderId = stringOrUndefined(
+    (trade as unknown as Record<string, unknown>).clientOrderId,
+  );
+  const price = decimalOrUndefined(trade.price) ?? ZERO;
+  const amount = decimalOrUndefined(trade.amount) ?? ZERO;
+  const cost = decimalOrUndefined(trade.cost);
+  const fee = decimalOrUndefined(trade.fee?.cost);
+  const currency = feeCurrency(trade.fee?.currency);
+  const timestamp = normalizeExchangeTimestamp(numberOrUndefined(trade.timestamp));
+  return {
+    venueId,
+    id,
+    venueTradeId: id,
+    ...(orderId ? { orderId, venueOrderId: orderId } : {}),
+    ...(clientOrderId ? { clientOrderId } : {}),
+    symbol: stringOrUndefined(trade.symbol) ?? fallbackSymbol ?? '',
+    side: trade.side === 'sell' ? 'sell' : 'buy',
+    ...(trade.type ? { type: String(trade.type) } : {}),
+    price,
+    amount,
+    ...(cost !== undefined ? { cost } : {}),
+    ...(fee !== undefined ? { fee: fee.abs() } : {}),
+    ...(currency ? { feeCurrency: currency } : {}),
+    ...(trade.takerOrMaker ? { takerOrMaker: String(trade.takerOrMaker) } : {}),
+    ...(timestamp !== undefined ? { timestamp } : {}),
+    raw: trade,
+  };
+}
+
+function normalizeBalances(
+  venueId: string,
+  balances: Balances,
+  fetchedAt: number,
+): BalanceSnapshot[] {
+  const record = balances as unknown as Record<string, unknown>;
+  const freeBalances = recordOrUndefined(record.free);
+  const usedBalances = recordOrUndefined(record.used);
+  const totalBalances = recordOrUndefined(record.total);
+
+  // fetchBalance returns { free: { USDT: ... }, used: ..., total: ... },
+  // while CCXT Pro watchBalance resolves { USDT: { free, used, total }, info }.
+  if (freeBalances || usedBalances || totalBalances) {
+    const currencies = new Set([
+      ...Object.keys(freeBalances ?? {}),
+      ...Object.keys(usedBalances ?? {}),
+      ...Object.keys(totalBalances ?? {}),
+    ]);
+    return [...currencies].map((currency) => {
+      const free = decimalOrUndefined(freeBalances?.[currency]) ?? new Decimal(0);
+      const used = decimalOrUndefined(usedBalances?.[currency]) ?? new Decimal(0);
+      return {
+        venueId,
+        accountId: 'default',
+        currency,
+        free,
+        used,
+        total: decimalOrUndefined(totalBalances?.[currency]) ?? free.plus(used),
+        fetchedAt,
+      };
+    });
+  }
+
+  return Object.entries(record).flatMap(([currency, value]) => {
+    if (currency === 'info' || currency === 'timestamp' || currency === 'datetime') return [];
+    const balance = recordOrUndefined(value);
+    if (!balance) return [];
+    const free = decimalOrUndefined(balance.free) ?? new Decimal(0);
+    const used = decimalOrUndefined(balance.used) ?? new Decimal(0);
+    return [
+      {
+        venueId,
+        accountId: 'default',
+        currency,
+        free,
+        used,
+        total: decimalOrUndefined(balance.total) ?? free.plus(used),
+        fetchedAt,
+      },
+    ];
+  });
+}
+
+function parseWatchArgs(args: WatchStreamArgs | undefined): {
+  since?: number;
+  limit?: number;
+  params?: Record<string, unknown>;
+} {
+  if (!args) return {};
+  const hasNestedArgs =
+    args.since !== undefined || args.limit !== undefined || args.params !== undefined;
+  if (!hasNestedArgs) return { params: args };
+  const since = numberOrUndefined(args.since);
+  const limit = numberOrUndefined(args.limit);
+  const params = recordOrUndefined(args.params);
+  return {
+    ...(since !== undefined ? { since } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(params ? { params } : {}),
+  };
+}
+
 export interface CcxtAdapterOptions {
   venueId?: string;
   exchangeId: string;
@@ -570,6 +696,7 @@ export interface CcxtAdapterOptions {
   proxyUrl?: string;
   supportsIoc?: boolean;
   supportsFok?: boolean;
+  supportsPostOnly?: boolean;
   marketType?: VenueMarketType;
 }
 
@@ -655,6 +782,7 @@ export class CcxtCexAdapter implements CexAdapter {
       websocket: Boolean(proExchangeRegistry()[proExchangeId(options.exchangeId)]),
       ioc: options.supportsIoc ?? false,
       fok: options.supportsFok ?? false,
+      postOnly: options.supportsPostOnly ?? false,
     };
   }
 
@@ -662,6 +790,15 @@ export class CcxtCexAdapter implements CexAdapter {
     this.#exchange.apiKey = credentials.apiKey;
     this.#exchange.secret = credentials.secret;
     if (credentials.password) this.#exchange.password = credentials.password;
+    this.#config.apiKey = credentials.apiKey;
+    this.#config.secret = credentials.secret;
+    if (credentials.password) this.#config.password = credentials.password;
+    if (this.#proExchange) {
+      const pro = this.#proExchange as unknown as Record<string, unknown>;
+      pro.apiKey = credentials.apiKey;
+      pro.secret = credentials.secret;
+      if (credentials.password) pro.password = credentials.password;
+    }
   }
 
   private async call<T>(
@@ -797,6 +934,92 @@ export class CcxtCexAdapter implements CexAdapter {
       if (signal?.aborted) return;
       const receivedAt = this.#runtime.clock?.now() ?? Date.now();
       onBook(this.normalizeBook(symbol, book, receivedAt, 'websocket'));
+    }
+  }
+
+  async watchOrders(
+    symbol: string | undefined,
+    args: WatchStreamArgs | undefined,
+    onOrders: (orders: OrderState[]) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const exchange = this.proExchange();
+    const watch = exchange.watchOrders;
+    if (typeof watch !== 'function') {
+      throw new Error(`CCXT Pro does not support watchOrders for ${this.#exchangeId}`);
+    }
+    await this.ensureProProxyModules(exchange);
+    const parsed = parseWatchArgs(args);
+    while (!signal?.aborted) {
+      const orders = await watch.call(exchange, symbol, parsed.since, parsed.limit, parsed.params);
+      if (signal?.aborted) return;
+      onOrders(orders.map((order) => normalizeOrder(order, this.venueId)));
+    }
+  }
+
+  async watchMyTrades(
+    symbol: string | undefined,
+    args: WatchStreamArgs | undefined,
+    onTrades: (trades: TradeState[]) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const exchange = this.proExchange();
+    const watch = exchange.watchMyTrades;
+    if (typeof watch !== 'function') {
+      throw new Error(`CCXT Pro does not support watchMyTrades for ${this.#exchangeId}`);
+    }
+    await this.ensureProProxyModules(exchange);
+    const parsed = parseWatchArgs(args);
+    while (!signal?.aborted) {
+      const trades = await watch.call(exchange, symbol, parsed.since, parsed.limit, parsed.params);
+      if (signal?.aborted) return;
+      onTrades(trades.map((trade) => normalizeTrade(trade, this.venueId, symbol)));
+    }
+  }
+
+  watchBalance(
+    args: WatchStreamArgs | undefined,
+    onBalance: (balances: BalanceSnapshot[]) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  watchBalance(
+    symbol: string | undefined,
+    args: WatchStreamArgs | undefined,
+    onBalance: (balances: BalanceSnapshot[]) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  async watchBalance(
+    argsOrSymbol: WatchStreamArgs | string | undefined,
+    argsOrCallback: WatchStreamArgs | ((balances: BalanceSnapshot[]) => void) | undefined,
+    callbackOrSignal?: ((balances: BalanceSnapshot[]) => void) | AbortSignal,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    let args: WatchStreamArgs | undefined;
+    let onBalance: ((balances: BalanceSnapshot[]) => void) | undefined;
+    let abortSignal = signal;
+    if (typeof argsOrCallback === 'function') {
+      args = typeof argsOrSymbol === 'string' ? undefined : argsOrSymbol;
+      onBalance = argsOrCallback;
+      if (callbackOrSignal instanceof AbortSignal) abortSignal = callbackOrSignal;
+    } else {
+      args = argsOrCallback;
+      if (typeof callbackOrSignal === 'function') onBalance = callbackOrSignal;
+      else if (callbackOrSignal instanceof AbortSignal) abortSignal = callbackOrSignal;
+    }
+    if (!onBalance) throw new Error('watchBalance requires a callback');
+
+    const exchange = this.proExchange();
+    const watch = exchange.watchBalance;
+    if (typeof watch !== 'function') {
+      throw new Error(`CCXT Pro does not support watchBalance for ${this.#exchangeId}`);
+    }
+    await this.ensureProProxyModules(exchange);
+    const parsed = parseWatchArgs(args);
+    while (!abortSignal?.aborted) {
+      const balances = await watch.call(exchange, parsed.params);
+      if (abortSignal?.aborted) return;
+      const fetchedAt = this.#runtime.clock?.now() ?? Date.now();
+      onBalance(normalizeBalances(this.venueId, balances, fetchedAt));
     }
   }
 
@@ -977,22 +1200,7 @@ export class CcxtCexAdapter implements CexAdapter {
     this.setCredentials(keys);
     const balances = await this.call(true, () => this.#exchange.fetchBalance(), 'execution');
     const fetchedAt = this.#runtime.clock?.now() ?? Date.now();
-    const totals = (balances.total ?? {}) as Record<string, unknown>;
-    const freeBalances = (balances.free ?? {}) as Record<string, unknown>;
-    const usedBalances = (balances.used ?? {}) as Record<string, unknown>;
-    return Object.entries(totals).map(([currency, total]) => {
-      const free = decimalOrUndefined(freeBalances[currency]) ?? new Decimal(0);
-      const used = decimalOrUndefined(usedBalances[currency]) ?? new Decimal(0);
-      return {
-        venueId: this.venueId,
-        accountId: 'default',
-        currency,
-        free,
-        used,
-        total: decimalOrUndefined(total) ?? free.plus(used),
-        fetchedAt,
-      };
-    });
+    return normalizeBalances(this.venueId, balances, fetchedAt);
   }
 
   async fetchAccountStatus(
@@ -1237,6 +1445,21 @@ export class CcxtCexAdapter implements CexAdapter {
     const params: Record<string, unknown> = {};
     if (request.clientOrderId) params.clientOrderId = request.clientOrderId;
     if (request.timeInForce) params.timeInForce = request.timeInForce;
+    if (request.postOnly === true) {
+      if (!this.capabilities.postOnly) {
+        throw new Error(`${this.venueId} post-only orders are not enabled for this adapter`);
+      }
+      if (request.type !== 'limit') {
+        throw new Error('post-only orders must be limit orders');
+      }
+      if (request.timeInForce === 'IOC' || request.timeInForce === 'FOK') {
+        throw new Error('post-only orders cannot use IOC or FOK time in force');
+      }
+      // CCXT's unified postOnly flag maps to each venue's native flag (for
+      // example Gate's poc tif and Bitget's post_only force). Never retry a
+      // post-only rejection without this flag.
+      params.postOnly = true;
+    }
     const order = await this.call(
       true,
       () =>
@@ -1366,6 +1589,7 @@ export function createCcxtAdapter(
     proxyUrl?: string;
     supportsIoc?: boolean;
     supportsFok?: boolean;
+    supportsPostOnly?: boolean;
     tier?: VenueTier;
     marketType?: VenueMarketType;
   } = {},
@@ -1376,9 +1600,12 @@ export function createCcxtAdapter(
   const definition = venueDefinition(exchangeId);
   const tier = options.tier ?? definition?.tier ?? CEX_TIERS[exchangeId] ?? 'B';
   const marketType = options.marketType ?? definition?.marketType ?? 'spot';
+  const resolvedExchangeId = resolveCcxtExchangeId(exchangeId);
+  const supportsPostOnly =
+    options.supportsPostOnly ?? (resolvedExchangeId === 'gate' || resolvedExchangeId === 'bitget');
   return new CcxtCexAdapter({
     venueId: exchangeId,
-    exchangeId: resolveCcxtExchangeId(exchangeId),
+    exchangeId: resolvedExchangeId,
     tier,
     marketType,
     runtime,
@@ -1388,6 +1615,7 @@ export function createCcxtAdapter(
     ...(options.proxyUrl !== undefined ? { proxyUrl: options.proxyUrl } : {}),
     ...(options.supportsIoc !== undefined ? { supportsIoc: options.supportsIoc } : {}),
     ...(options.supportsFok !== undefined ? { supportsFok: options.supportsFok } : {}),
+    supportsPostOnly,
   });
 }
 

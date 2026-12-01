@@ -116,7 +116,7 @@ describe('executor configuration', () => {
     ).toThrow('20 USDT');
     expect(() =>
       loadExecutorConfig(configWith([`leg_mode = 'serial'`, `leg_mode = 'parallel'`]), {}),
-    ).toThrow('serial or parallel_fok');
+    ).toThrow('serial, parallel_fok, or maker_taker');
     expect(() =>
       loadExecutorConfig(configWith(['max_open_batches = 1', 'requests_per_second = 0']), {}),
     ).toThrow('requests_per_second');

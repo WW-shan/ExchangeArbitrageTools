@@ -508,4 +508,47 @@ export const MIGRATIONS = [
       );
     `,
   },
+  {
+    version: 13,
+    name: 'candidate_statistics_and_execution_mode',
+    sql: `
+      CREATE INDEX IF NOT EXISTS opportunities_strategy_instrument_time_idx
+        ON opportunities(strategy, instrument_buy, sampled_at DESC);
+      CREATE INDEX IF NOT EXISTS executions_strategy_time_idx
+        ON executions(strategy, opened_at DESC);
+      CREATE INDEX IF NOT EXISTS orders_execution_status_idx
+        ON orders(execution_id, status);
+
+      ALTER TABLE orders ADD COLUMN time_in_force TEXT;
+      ALTER TABLE orders ADD COLUMN post_only INTEGER;
+
+      CREATE TABLE candidate_statistics (
+        instrument TEXT NOT NULL,
+        venue_buy TEXT NOT NULL,
+        venue_sell TEXT NOT NULL,
+        window_start INTEGER NOT NULL,
+        window_end INTEGER NOT NULL,
+        window_kind TEXT NOT NULL,
+        opportunity_count INTEGER NOT NULL DEFAULT 0,
+        total_duration_ms INTEGER NOT NULL DEFAULT 0,
+        total_executable_notional TEXT NOT NULL DEFAULT '0',
+        average_net_profit_bps TEXT NOT NULL DEFAULT '0',
+        peak_net_profit_bps TEXT NOT NULL DEFAULT '0',
+        score TEXT NOT NULL DEFAULT '0',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (instrument, venue_buy, venue_sell, window_kind, window_start)
+      );
+      CREATE INDEX candidate_statistics_score_idx
+        ON candidate_statistics(window_kind, window_end DESC, score DESC);
+
+      CREATE TABLE candidate_pair_registry (
+        instrument TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 0,
+        score TEXT NOT NULL DEFAULT '0',
+        last_seen_at INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+    `,
+  },
 ] as const;

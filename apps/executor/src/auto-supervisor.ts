@@ -57,6 +57,7 @@ export interface AutoRotationSupervisorOptions {
   config: ExecutorConfig;
   adapters: Readonly<Record<string, RecoveryVenue>>;
   engine: CexLiveExecutor;
+  engineFactory?: (legMode: import('./coordinator.js').LegExecutionMode) => CexLiveExecutor;
   preflightCache?: PreflightCache;
   shouldStop?: () => boolean;
   sleep?: (ms: number) => Promise<void>;
@@ -883,6 +884,17 @@ export async function runAutoRotationSupervisor(
   const sleep = options.sleep ?? sleepDefault;
   const { repository, config, adapters, engine } = options;
   const transferVenues = options.transferVenues;
+  const abModeByRoute = new Map<string, 'parallel_fok' | 'maker_taker'>();
+  const abModeForRoute = (
+    instrument: string,
+    direction: string,
+  ): 'parallel_fok' | 'maker_taker' => {
+    const key = `${instrument}|${direction}`;
+    const mode = abModeByRoute.get(key) === 'parallel_fok' ? 'maker_taker' : 'parallel_fok';
+    abModeByRoute.set(key, mode);
+    repository.recordAudit('executor', 'ab_mode_selected', { instrument, direction, mode });
+    return mode;
+  };
   if (!config.autoRotation.enabled) throw new Error('auto_rotation.enabled is false');
   const markets = await loadMarkets(adapters, config);
   const instruments = config.autoRotation.pairs.map((pair) => `${pair.base}/${pair.quote}`);
@@ -1716,7 +1728,12 @@ export async function runAutoRotationSupervisor(
         : {}),
     });
     try {
-      const result = await engine.execute({
+      const instrument = opportunity.instrumentKey;
+      const executionEngine =
+        intent !== 'inventory_preparation' && config.autoRotation.abEnabled
+          ? (options.engineFactory ?? (() => engine))(abModeForRoute(instrument, direction))
+          : engine;
+      const result = await executionEngine.execute({
         batchId,
         opportunity,
         opportunityId: loaded.id,

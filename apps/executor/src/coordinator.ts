@@ -65,7 +65,7 @@ export type ExecutionConfirmationMode = 'manual' | 'automatic';
 
 function feeInQuote(input: {
   fee: Decimal;
-  feeCurrency?: string;
+  feeCurrency?: string | undefined;
   base: string;
   quote: string;
   price: Decimal;
@@ -86,7 +86,7 @@ function baseFeeAmount(input: { fee: Decimal; feeCurrency?: string; base: string
 export type LiveExecutionOutcome =
   'BLOCKED' | 'PREFLIGHT_FAILED' | 'LEG1_REJECTED' | 'PARALLEL_REJECTED' | 'CLOSED' | 'SAFE_STOP';
 
-export type LegExecutionMode = 'serial' | 'parallel_fok';
+export type LegExecutionMode = 'serial' | 'parallel_fok' | 'maker_taker';
 
 export interface LiveExecutionResult {
   batchId: string;
@@ -153,6 +153,7 @@ interface ParallelFokPlan {
   sellMultiplier: Decimal;
   buyBalanceBaseline: VenueBalanceBaseline;
   sellBalanceBaseline: VenueBalanceBaseline;
+  markOrderSubmitted?: () => void;
   transition: (to: BatchState) => void;
   safeStop: (reason: string) => LiveExecutionResult;
   outcome: (value: LiveExecutionOutcome, realized?: Decimal) => LiveExecutionResult;
@@ -673,6 +674,15 @@ export class CexLiveExecutor {
       transition('PREFLIGHT_FAILED');
       return outcome('PREFLIGHT_FAILED');
     }
+    const makerTaker = this.#legMode === 'maker_taker';
+    if (
+      makerTaker &&
+      (!request.buy.adapter.capabilities.postOnly || !request.sell.adapter.capabilities.postOnly)
+    ) {
+      reasons.push('maker_taker_post_only_unsupported');
+      transition('PREFLIGHT_FAILED');
+      return outcome('PREFLIGHT_FAILED');
+    }
     const parallelFok = this.#legMode === 'parallel_fok';
     if (parallelFok && (!request.buy.market.supportsFok || !request.sell.market.supportsFok)) {
       reasons.push('parallel_fok_unsupported');
@@ -994,9 +1004,35 @@ export class CexLiveExecutor {
         states: () => states,
       });
     }
+    if (makerTaker) {
+      return this.executeMakerTaker({
+        request,
+        executionId,
+        preflightAt,
+        buyPrice: leg1Price,
+        sellPrice: plannedSellPrice,
+        buyAmount: plannedLeg1Amount,
+        sellAmount: plannedLeg2Amount,
+        buyMultiplier,
+        sellMultiplier,
+        buyBalanceBaseline: balanceBaselines.buy,
+        sellBalanceBaseline: balanceBaselines.sell,
+        markOrderSubmitted: () => {
+          ordersSubmitted += 1;
+        },
+        transition,
+        safeStop,
+        outcome,
+        states: () => states,
+      });
+    }
 
     transition('LEG1_SUBMITTING');
-    const leg1TimeInForce = request.buy.market.supportsIoc ? ('IOC' as const) : ('FOK' as const);
+    const leg1TimeInForce = makerTaker
+      ? ('GTC' as const)
+      : request.buy.market.supportsIoc
+        ? ('IOC' as const)
+        : ('FOK' as const);
     const leg1Request = {
       symbol: request.buy.market.exchangeSymbol,
       side: 'buy' as const,
@@ -1005,6 +1041,7 @@ export class CexLiveExecutor {
       price: leg1Price,
       timeInForce: leg1TimeInForce,
       clientOrderId: `${request.batchId}-L1`,
+      ...(makerTaker ? { postOnly: true } : {}),
     };
     this.prepareOrder(request, 1, leg1Request);
     let leg1: OrderState;
@@ -1858,6 +1895,318 @@ export class CexLiveExecutor {
     return plan.outcome('CLOSED', realized);
   }
 
+  private async executeMakerTaker(plan: ParallelFokPlan): Promise<LiveExecutionResult> {
+    const { request } = plan;
+    const makerLeg = 1 as const;
+    const makerVenue = request.buy;
+    const makerPrice = plan.buyPrice;
+    const makerMultiplier = plan.buyMultiplier;
+    const makerRequest = {
+      symbol: makerVenue.market.exchangeSymbol,
+      side: 'buy' as const,
+      type: 'limit' as const,
+      amount: plan.buyAmount,
+      price: makerPrice,
+      timeInForce: 'GTC' as const,
+      postOnly: true,
+      clientOrderId: `${request.batchId}-L1`,
+    };
+    const fillFrom = (order: OrderState) => ({
+      makerFilledCanonical: canonicalAmountFromExchange(order.filled, makerMultiplier),
+      makerAverageCanonical: order.averagePrice
+        ? canonicalPriceFromExchange(order.averagePrice, makerMultiplier)
+        : undefined,
+      makerFeeQuote: feeInQuote({
+        fee: order.fee ?? ZERO,
+        feeCurrency: order.feeCurrency,
+        base: request.buy.market.base,
+        quote: request.buy.market.quote,
+        price: makerPrice,
+      }),
+    });
+    this.prepareOrder(request, 1, makerRequest);
+    plan.transition('MAKER_SUBMITTING');
+    try {
+      plan.markOrderSubmitted?.();
+      const submitted = await makerVenue.adapter.createOrder!(makerRequest, makerVenue.credentials);
+      this.persistOrder(request, makerLeg, submitted);
+      plan.transition('MAKER_WORKING');
+      if (submitted.status !== 'open') {
+        const reconciled = await this.reconcile(
+          request,
+          makerVenue,
+          makerLeg,
+          submitted,
+          makerLeg === 1 ? plan.buyBalanceBaseline : plan.sellBalanceBaseline,
+          'GTC',
+        );
+        if (!reconciled.ok) return plan.safeStop(reconciled.reason);
+        if (reconciled.order.filled.lte(0)) {
+          plan.transition('MAKER_RECONCILING');
+          plan.transition('CLOSED');
+          const closedAt = this.#clock();
+          this.#repository.updateExecutionStatus(plan.executionId, 'CLOSED', {
+            realizedProfit: ZERO,
+            closedAt,
+            grossSpread: ZERO,
+            fees: ZERO,
+            latencyMs: Math.max(0, closedAt - plan.preflightAt),
+            metadata: {
+              states: [...plan.states()],
+              outcome: 'CLOSED',
+              mode: 'maker_taker',
+              result: 'no_fill',
+            },
+          });
+          return plan.outcome('CLOSED', ZERO);
+        }
+        return this.hedgeMakerFill(plan, fillFrom(reconciled.order));
+      }
+      const cancelDeadline =
+        this.#clock() + Math.min(30_000, Math.max(0, SUBMIT_BOOK_MAX_AGE_MS * 10));
+      let working = submitted;
+      while (this.#clock() < cancelDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const fetched = await makerVenue.adapter.fetchOrder!(
+          this.orderQuery(request, makerVenue, makerLeg, working),
+          makerVenue.credentials,
+        );
+        working = fetched;
+        this.updatePersistedOrder(request, makerLeg, fetched, 'maker_poll');
+        if (fetched.filled.gt(0) || fetched.status !== 'open') {
+          return this.hedgeMakerFill(plan, fillFrom(fetched));
+        }
+      }
+      const canceled = await this.cancelRemaining(request, makerVenue, makerLeg, working);
+      let final: OrderState;
+      if (!canceled.ok) {
+        const reconciled = await this.reconcile(
+          request,
+          makerVenue,
+          makerLeg,
+          working,
+          makerLeg === 1 ? plan.buyBalanceBaseline : plan.sellBalanceBaseline,
+          'GTC',
+        );
+        if (!reconciled.ok) {
+          this.recordUnhedgedInventory(
+            request,
+            plan.executionId,
+            canonicalAmountFromExchange(working.filled, makerMultiplier),
+            this.conservativePrice(
+              working.averagePrice
+                ? canonicalPriceFromExchange(working.averagePrice, makerMultiplier)
+                : makerPrice,
+              plan.sellPrice,
+            ),
+            'maker_cancel_unconfirmed',
+          );
+          return plan.safeStop(reconciled.reason);
+        }
+        final = reconciled.order;
+        if (final.status === 'open' || final.status === 'unknown') {
+          this.recordUnhedgedInventory(
+            request,
+            plan.executionId,
+            canonicalAmountFromExchange(final.filled, makerMultiplier),
+            this.conservativePrice(
+              final.averagePrice
+                ? canonicalPriceFromExchange(final.averagePrice, makerMultiplier)
+                : makerPrice,
+              plan.sellPrice,
+            ),
+            'maker_cancel_unconfirmed',
+          );
+          return plan.safeStop('maker_cancel_unconfirmed');
+        }
+      } else {
+        final = canceled.order;
+      }
+      if (final.filled.gt(0)) {
+        return this.hedgeMakerFill(plan, {
+          makerFilledCanonical: canonicalAmountFromExchange(final.filled, makerMultiplier),
+          makerAverageCanonical: final.averagePrice
+            ? canonicalPriceFromExchange(final.averagePrice, makerMultiplier)
+            : undefined,
+          makerFeeQuote: feeInQuote({
+            fee: final.fee ?? ZERO,
+            feeCurrency: final.feeCurrency,
+            base: request.buy.market.base,
+            quote: request.buy.market.quote,
+            price: makerPrice,
+          }),
+        });
+      }
+      plan.transition('MAKER_RECONCILING');
+      plan.transition('CLOSED');
+      const closedAt = this.#clock();
+      this.#repository.updateExecutionStatus(plan.executionId, 'CLOSED', {
+        realizedProfit: ZERO,
+        closedAt,
+        grossSpread: ZERO,
+        fees: ZERO,
+        latencyMs: Math.max(0, closedAt - plan.preflightAt),
+        metadata: {
+          states: [...plan.states()],
+          outcome: 'CLOSED',
+          mode: 'maker_taker',
+          result: 'timeout_no_fill',
+        },
+      });
+      return plan.outcome('CLOSED', ZERO);
+    } catch (error) {
+      this.markSubmissionUnknown(request, makerLeg, makerRequest, error);
+      this.#repository.updateExecutionStatus(plan.executionId, 'MAKER_REJECTED', {
+        safeModeReason: 'ambiguous_maker_submission',
+        closedAt: this.#clock(),
+      });
+      plan.transition('MAKER_REJECTED');
+      return plan.safeStop('ambiguous_maker_submission');
+    }
+  }
+
+  private async hedgeMakerFill(
+    plan: ParallelFokPlan,
+    fill: {
+      makerFilledCanonical: Decimal;
+      makerAverageCanonical: Decimal | undefined;
+      makerFeeQuote: Decimal;
+    },
+  ): Promise<LiveExecutionResult> {
+    const { request } = plan;
+    const takerVenue = request.sell;
+    const takerPrice = plan.sellPrice;
+    const takerRequest = {
+      symbol: takerVenue.market.exchangeSymbol,
+      side: 'sell' as const,
+      type: 'limit' as const,
+      amount: exchangeAmountFromCanonical(fill.makerFilledCanonical, plan.sellMultiplier),
+      price: takerPrice,
+      timeInForce: (takerVenue.market.supportsFok ? 'FOK' : 'IOC') as 'FOK' | 'IOC',
+      clientOrderId: `${request.batchId}-L2`,
+    };
+    this.prepareOrder(request, 2, takerRequest);
+    try {
+      const submitted = await takerVenue.adapter.createOrder!(takerRequest, takerVenue.credentials);
+      this.persistOrder(request, 2, submitted);
+      plan.transition('MAKER_RECONCILING');
+      plan.transition('LEG2_RECONCILING');
+      const reconciled = await this.reconcile(
+        request,
+        takerVenue,
+        2,
+        submitted,
+        plan.sellBalanceBaseline,
+        takerRequest.timeInForce,
+      );
+      if (!reconciled.ok) {
+        this.recordUnhedgedInventory(
+          request,
+          plan.executionId,
+          fill.makerFilledCanonical,
+          this.conservativePrice(fill.makerAverageCanonical ?? plan.buyPrice, takerPrice),
+          'maker_hedge_reconcile_failed',
+        );
+        return plan.safeStop(reconciled.reason);
+      }
+      const takerFilledCanonical = canonicalAmountFromExchange(
+        reconciled.order.filled,
+        plan.sellMultiplier,
+      );
+      if (takerFilledCanonical.lt(fill.makerFilledCanonical)) {
+        this.recordUnhedgedInventory(
+          request,
+          plan.executionId,
+          fill.makerFilledCanonical.minus(takerFilledCanonical),
+          this.conservativePrice(
+            fill.makerAverageCanonical ?? plan.buyPrice,
+            reconciled.order.averagePrice
+              ? canonicalPriceFromExchange(reconciled.order.averagePrice, plan.sellMultiplier)
+              : takerPrice,
+          ),
+          'maker_hedge_partial_fill',
+        );
+        return plan.safeStop('maker_hedge_partial_fill');
+      }
+      this.#repository.updateExecutionLeg(`${request.batchId}-L1`, {
+        status: 'filled',
+        filledAmount: exchangeAmountFromCanonical(fill.makerFilledCanonical, plan.buyMultiplier),
+        averageFillPrice: fill.makerAverageCanonical
+          ? canonicalPriceFromExchange(fill.makerAverageCanonical, plan.buyMultiplier)
+          : undefined,
+        feePaid: fill.makerFeeQuote,
+      });
+      this.#repository.updateExecutionLeg(`${request.batchId}-L2`, {
+        status: reconciled.order.filled.gte(reconciled.order.amount) ? 'filled' : 'partial',
+        filledAmount: reconciled.order.filled,
+        averageFillPrice: reconciled.order.averagePrice,
+        feePaid: reconciled.order.fee,
+        orderId: reconciled.order.venueOrderId,
+      });
+      plan.transition('CLOSED');
+      const closedAt = this.#clock();
+      const takerAverageCanonical = reconciled.order.averagePrice
+        ? canonicalPriceFromExchange(reconciled.order.averagePrice, plan.sellMultiplier)
+        : plan.sellPrice;
+      const fallback = takerAverageCanonical
+        .mul(fill.makerFilledCanonical)
+        .minus(fill.makerFeeQuote);
+      const accounting = await this.reconcileClosedTrade({
+        request,
+        buyBaseline: plan.buyBalanceBaseline,
+        sellBaseline: plan.sellBalanceBaseline,
+        buyBaseFilled: fill.makerFilledCanonical,
+        sellBaseFilled: takerFilledCanonical,
+        buyPrice: fill.makerAverageCanonical ?? plan.buyPrice,
+        sellPrice: takerAverageCanonical,
+      });
+      const realized = accounting?.economicProfit ?? fallback;
+      const grossSpread = accounting?.grossSpread ?? fallback;
+      const fees = accounting?.netFeesQuote ?? fill.makerFeeQuote;
+      const riskProfit = accounting?.cashProfit ?? realized;
+      this.#repository.updateExecutionStatus(plan.executionId, 'CLOSED', {
+        realizedProfit: realized,
+        closedAt,
+        grossSpread,
+        fees,
+        latencyMs: Math.max(0, closedAt - plan.preflightAt),
+        inventoryDelta: {
+          baseAsset: request.buy.market.base,
+          baseDelta: (
+            accounting?.baseDelta ?? fill.makerFilledCanonical.minus(takerFilledCanonical)
+          ).toFixed(),
+          quoteAsset: request.buy.market.quote,
+          quoteDelta: (accounting?.quoteDelta ?? realized).toFixed(),
+        },
+        metadata: {
+          states: [...plan.states()],
+          outcome: 'CLOSED',
+          mode: 'maker_taker',
+          makerFilledCanonical: fill.makerFilledCanonical.toFixed(),
+          takerFilledCanonical: takerFilledCanonical.toFixed(),
+          makerAveragePrice: fill.makerAverageCanonical?.toFixed() ?? null,
+          takerAveragePrice: takerAverageCanonical.toFixed(),
+          hedgeDelayMs: Math.max(0, closedAt - plan.preflightAt),
+        },
+      });
+      if (riskProfit.lt(0)) this.#repository.addRealizedLoss(riskProfit.abs(), closedAt);
+      return plan.outcome('CLOSED', realized);
+    } catch (error) {
+      this.markSubmissionUnknown(request, 2, takerRequest, error);
+      plan.transition('MAKER_RECONCILING');
+      plan.transition('LEG2_UNKNOWN');
+      this.recordUnhedgedInventory(
+        request,
+        plan.executionId,
+        fill.makerFilledCanonical,
+        this.conservativePrice(fill.makerAverageCanonical ?? plan.buyPrice, takerPrice),
+        'ambiguous_maker_hedge_submission',
+      );
+      this.#repository.updateExecutionStatus(plan.executionId, 'LEG2_UNKNOWN');
+      return plan.safeStop('ambiguous_maker_hedge_submission');
+    }
+  }
+
   private async submitParallelFokLeg(
     request: LiveExecutionRequest,
     leg: 1 | 2,
@@ -2363,7 +2712,7 @@ export class CexLiveExecutor {
     legNumber: 1 | 2,
     submitted?: OrderState,
     baseline?: VenueBalanceBaseline,
-    timeInForce?: 'IOC' | 'FOK',
+    timeInForce?: 'IOC' | 'FOK' | 'GTC',
   ): Promise<{ ok: true; order: OrderState } | { ok: false; reason: string }> {
     if (submitted && terminalOrderCanBeTrusted(submitted)) {
       this.recordOrderEvent(request, legNumber, 'reconcile_terminal_fast_path', {
@@ -2514,7 +2863,8 @@ export class CexLiveExecutor {
       type: 'limit';
       amount: Decimal;
       price: Decimal;
-      timeInForce: 'IOC' | 'FOK';
+      timeInForce: 'IOC' | 'FOK' | 'GTC';
+      postOnly?: boolean;
       clientOrderId: string;
     },
   ): void {
@@ -2532,6 +2882,8 @@ export class CexLiveExecutor {
       amount: order.amount,
       filledAmount: ZERO,
       status: 'pending',
+      timeInForce: order.timeInForce,
+      ...(order.postOnly !== undefined ? { postOnly: order.postOnly } : {}),
       now,
     });
     this.recordOrderEvent(request, leg, 'submission_request', {
@@ -2541,6 +2893,7 @@ export class CexLiveExecutor {
       amount: order.amount.toFixed(),
       price: order.price.toFixed(),
       timeInForce: order.timeInForce,
+      ...(order.postOnly !== undefined ? { postOnly: order.postOnly } : {}),
       clientOrderId: order.clientOrderId,
     });
   }
@@ -2554,7 +2907,8 @@ export class CexLiveExecutor {
       type: 'limit';
       amount: Decimal;
       price: Decimal;
-      timeInForce: 'IOC' | 'FOK';
+      timeInForce: 'IOC' | 'FOK' | 'GTC';
+      postOnly?: boolean;
       clientOrderId: string;
     },
     error: unknown,
@@ -2578,6 +2932,7 @@ export class CexLiveExecutor {
     this.recordOrderEvent(request, leg, 'submission_error', {
       error: String(error),
       attempt: 1,
+      ...(order.postOnly !== undefined ? { postOnly: order.postOnly } : {}),
     });
     this.#repository.updateExecutionLeg(`${request.batchId}-L${leg}`, {
       status: 'unknown',

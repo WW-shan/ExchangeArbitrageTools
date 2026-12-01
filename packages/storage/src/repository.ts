@@ -1,5 +1,6 @@
 import {
   Decimal,
+  ZERO,
   type CurrencyMetadata,
   type DexQuote,
   type HealthSnapshot,
@@ -52,6 +53,86 @@ interface TransferLegRow {
   error: string | null;
   metadata_json: string;
   updated_at: number;
+}
+
+export interface CandidateStatisticsInput {
+  instrument: string;
+  venueBuy: string;
+  venueSell: string;
+  windowStart: number;
+  windowEnd: number;
+  windowKind: '15m' | '1h';
+  opportunityCount: number;
+  totalDurationMs: number;
+  totalExecutableNotional: Decimal;
+  averageNetProfitBps: Decimal;
+  peakNetProfitBps: Decimal;
+  score: Decimal;
+}
+
+export interface CandidatePairRegistryInput {
+  instrument: string;
+  enabled: boolean;
+  active: boolean;
+  score?: Decimal;
+  lastSeenAt?: number;
+  updatedAt: number;
+}
+
+export interface CandidatePairRegistryRow {
+  instrument: string;
+  enabled: boolean;
+  active: boolean;
+  score: Decimal;
+  lastSeenAt?: number;
+  updatedAt: number;
+}
+
+export interface CandidateStatisticsRow {
+  instrument: string;
+  venueBuy: string;
+  venueSell: string;
+  windowStart: number;
+  windowEnd: number;
+  windowKind: string;
+  opportunityCount: number;
+  totalDurationMs: number;
+  totalExecutableNotional: Decimal;
+  averageNetProfitBps: Decimal;
+  peakNetProfitBps: Decimal;
+  score: Decimal;
+  updatedAt: number;
+}
+
+function candidatePairFromRow(row: Record<string, unknown>): CandidatePairRegistryRow {
+  return {
+    instrument: String(row.instrument),
+    enabled: Number(row.enabled) === 1,
+    active: Number(row.active) === 1,
+    score: new Decimal(String(row.score ?? '0')),
+    ...(row.last_seen_at === null || row.last_seen_at === undefined
+      ? {}
+      : { lastSeenAt: Number(row.last_seen_at) }),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function candidateStatisticsFromRow(row: Record<string, unknown>): CandidateStatisticsRow {
+  return {
+    instrument: String(row.instrument),
+    venueBuy: String(row.venue_buy),
+    venueSell: String(row.venue_sell),
+    windowStart: Number(row.window_start),
+    windowEnd: Number(row.window_end),
+    windowKind: String(row.window_kind),
+    opportunityCount: Number(row.opportunity_count),
+    totalDurationMs: Number(row.total_duration_ms),
+    totalExecutableNotional: new Decimal(String(row.total_executable_notional)),
+    averageNetProfitBps: new Decimal(String(row.average_net_profit_bps)),
+    peakNetProfitBps: new Decimal(String(row.peak_net_profit_bps)),
+    score: new Decimal(String(row.score)),
+    updatedAt: Number(row.updated_at),
+  };
 }
 
 export interface StoredOpportunity {
@@ -1122,30 +1203,126 @@ export class ArbitrageRepository {
   }
 
   recordHotOrderbook(book: OrderBookSnapshot): void {
+    this.recordHotOrderbookBatch([book]);
+  }
+
+  recordHotOrderbookBatch(books: readonly OrderBookSnapshot[]): void {
+    if (books.length === 0) return;
+    const statement = this.db.prepare(
+      `INSERT INTO hot_orderbooks(
+        venue_id, exchange_symbol, fetched_at, exchange_timestamp,
+        bids_json, asks_json, source, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(venue_id, exchange_symbol) DO UPDATE SET
+        fetched_at = excluded.fetched_at,
+        exchange_timestamp = excluded.exchange_timestamp,
+        bids_json = excluded.bids_json,
+        asks_json = excluded.asks_json,
+        source = excluded.source,
+        updated_at = excluded.updated_at`,
+    );
+    const updatedAt = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const book of books) {
+        statement.run(
+          book.venueId,
+          book.exchangeSymbol,
+          book.fetchedAt,
+          book.exchangeTimestamp ?? null,
+          json(book.bids.map((level) => [level.price.toFixed(), level.amount.toFixed()])),
+          json(book.asks.map((level) => [level.price.toFixed(), level.amount.toFixed()])),
+          book.source,
+          updatedAt,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  recordCandidateStatisticsBatch(rows: readonly CandidateStatisticsInput[]): void {
+    if (rows.length === 0) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const statement = this.db.prepare(
+        `INSERT INTO candidate_statistics(
+           instrument, venue_buy, venue_sell, window_start, window_end, window_kind,
+           opportunity_count, total_duration_ms, total_executable_notional,
+           average_net_profit_bps, peak_net_profit_bps, score, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(instrument, venue_buy, venue_sell, window_kind, window_start) DO UPDATE SET
+           window_end = excluded.window_end,
+           opportunity_count = excluded.opportunity_count,
+           total_duration_ms = excluded.total_duration_ms,
+           total_executable_notional = excluded.total_executable_notional,
+           average_net_profit_bps = excluded.average_net_profit_bps,
+           peak_net_profit_bps = excluded.peak_net_profit_bps,
+           score = excluded.score,
+           updated_at = excluded.updated_at`,
+      );
+      const now = Date.now();
+      for (const row of rows) {
+        statement.run(
+          row.instrument,
+          row.venueBuy,
+          row.venueSell,
+          row.windowStart,
+          row.windowEnd,
+          row.windowKind,
+          row.opportunityCount,
+          row.totalDurationMs,
+          row.totalExecutableNotional.toFixed(),
+          row.averageNetProfitBps.toFixed(),
+          row.peakNetProfitBps.toFixed(),
+          row.score.toFixed(),
+          now,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  upsertCandidatePair(input: CandidatePairRegistryInput): void {
     this.db
       .prepare(
-        `INSERT INTO hot_orderbooks(
-          venue_id, exchange_symbol, fetched_at, exchange_timestamp,
-          bids_json, asks_json, source, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(venue_id, exchange_symbol) DO UPDATE SET
-          fetched_at = excluded.fetched_at,
-          exchange_timestamp = excluded.exchange_timestamp,
-          bids_json = excluded.bids_json,
-          asks_json = excluded.asks_json,
-          source = excluded.source,
-          updated_at = excluded.updated_at`,
+        `INSERT INTO candidate_pair_registry(
+             instrument, enabled, active, score, last_seen_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(instrument) DO UPDATE SET
+             enabled = excluded.enabled,
+             active = excluded.active,
+             score = excluded.score,
+             last_seen_at = excluded.last_seen_at,
+             updated_at = excluded.updated_at`,
       )
       .run(
-        book.venueId,
-        book.exchangeSymbol,
-        book.fetchedAt,
-        book.exchangeTimestamp ?? null,
-        json(book.bids.map((level) => [level.price.toFixed(), level.amount.toFixed()])),
-        json(book.asks.map((level) => [level.price.toFixed(), level.amount.toFixed()])),
-        book.source,
-        Date.now(),
+        input.instrument,
+        input.enabled ? 1 : 0,
+        input.active ? 1 : 0,
+        (input.score ?? ZERO).toFixed(),
+        input.lastSeenAt ?? null,
+        input.updatedAt,
       );
+  }
+
+  activeCandidatePair(): CandidatePairRegistryRow | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM candidate_pair_registry WHERE active = 1 ORDER BY score DESC LIMIT 1`)
+      .get() as Record<string, unknown> | undefined;
+    return row ? candidatePairFromRow(row) : undefined;
+  }
+
+  listEnabledCandidatePairs(): CandidatePairRegistryRow[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM candidate_pair_registry WHERE enabled = 1 ORDER BY score DESC`)
+      .all() as Record<string, unknown>[];
+    return rows.map(candidatePairFromRow);
   }
 
   latestHotOrderbook(
@@ -2235,6 +2412,8 @@ export class ArbitrageRepository {
     fee?: Decimal;
     feeCurrency?: string;
     status: string;
+    timeInForce?: 'GTC' | 'IOC' | 'FOK';
+    postOnly?: boolean;
     now?: number;
   }): void {
     const now = input.now ?? Date.now();
@@ -2242,8 +2421,9 @@ export class ArbitrageRepository {
       .prepare(
         `INSERT INTO orders(
           venue_id, venue_order_id, client_order_id, execution_id, symbol, side, type, price, amount,
-          filled_amount, average_price, fee, fee_currency, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          filled_amount, average_price, fee, fee_currency, status, time_in_force, post_only,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(client_order_id) DO UPDATE SET
           venue_order_id = COALESCE(excluded.venue_order_id, venue_order_id),
           execution_id = COALESCE(excluded.execution_id, execution_id),
@@ -2252,6 +2432,8 @@ export class ArbitrageRepository {
           fee = excluded.fee,
           fee_currency = excluded.fee_currency,
           status = excluded.status,
+          time_in_force = COALESCE(excluded.time_in_force, time_in_force),
+          post_only = COALESCE(excluded.post_only, post_only),
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -2269,6 +2451,8 @@ export class ArbitrageRepository {
         input.fee?.toFixed() ?? null,
         input.feeCurrency?.trim().toUpperCase() || null,
         input.status,
+        input.timeInForce ?? null,
+        input.postOnly === undefined ? null : input.postOnly ? 1 : 0,
         now,
         now,
       );

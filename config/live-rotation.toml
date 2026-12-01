@@ -12,7 +12,7 @@ monitor_only_venues = []
 quote_currency = "USDT"
 # Keep the first live batch narrow. Use config/discovery.toml for read-only
 # volume-ranked opportunity discovery.
-asset_universe_mode = "explicit"
+asset_universe_mode = "auto_candidate"
 # WARD is the only live candidate. The 6-day 1m Gate/Bitget backtest showed
 # the highest repeatable executable frequency and the deepest two-sided book.
 base_assets = ["WARD"]
