@@ -105,8 +105,10 @@ async function main(): Promise<void> {
   repository.setSetting('live_enabled', String(config.execution.liveEnabled));
   repository.recordAudit('scanner', 'startup', { killSwitch: config.execution.killSwitch });
   let nextMaintenanceAt = 0;
+  let nextBloatPruneAt = 0;
   runMaintenance(repository, config.database.path);
   nextMaintenanceAt = Date.now() + 24 * 60 * 60 * 1000;
+  nextBloatPruneAt = Date.now() + 60 * 60 * 1000;
   repository.upsertVenue({ id: '0x', type: 'aggregator', name: '0x', tier: 'B' });
   repository.upsertVenue({ id: '1inch', type: 'aggregator', name: '1inch', tier: 'B' });
   for (const token of bscRegistry.getWhitelist()) persistBscToken(repository, token);
@@ -402,6 +404,22 @@ async function main(): Promise<void> {
     if (didFullScan && Date.now() >= nextMaintenanceAt) {
       runMaintenance(repository, config.database.path);
       nextMaintenanceAt = Date.now() + 24 * 60 * 60 * 1000;
+    }
+    // Hourly, independent of the daily export: the append-only telemetry tables
+    // grow at ~20k rows/h each, and deleting them on a schedule lets SQLite
+    // reuse the freed pages so the file stays flat without an offline VACUUM.
+    if (didFullScan && Date.now() >= nextBloatPruneAt) {
+      try {
+        const pruned = repository.pruneRuntimeBloat({ now: Date.now() });
+        nextBloatPruneAt = Date.now() + 60 * 60 * 1000;
+        const total =
+          pruned.opportunities + pruned.balances + pruned.inventory + pruned.health + pruned.riskEvents;
+        if (total > 0) {
+          console.log(JSON.stringify({ maintenance: 'runtime_bloat_pruned', ...pruned, total }));
+        }
+      } catch (error) {
+        console.error('runtime bloat prune failed', error);
+      }
     }
   }
   await scanner.close();

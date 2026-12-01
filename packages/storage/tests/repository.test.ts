@@ -30,6 +30,49 @@ const settings: CostSettings = {
   maxTransferTaxBps: new Decimal(0),
 };
 
+function rejectedOpportunity(at: number) {
+  const market = (venueId: string): MarketMetadata => ({
+    venueId,
+    exchangeSymbol: 'CAKE/USDT',
+    unifiedSymbol: 'CAKE/USDT',
+    base: 'CAKE',
+    quote: 'USDT',
+    active: true,
+    pricePrecision: 3,
+    amountPrecision: 3,
+    amountStep: new Decimal('0.001'),
+    priceStep: new Decimal('0.001'),
+    minAmount: new Decimal('0.01'),
+    minNotional: new Decimal('1'),
+    feeTakerBps: new Decimal('10'),
+    supportsIoc: true,
+  });
+  const book = (venueId: string, ask: string, bid: string): OrderBookSnapshot => ({
+    venueId,
+    exchangeSymbol: 'CAKE/USDT',
+    fetchedAt: at,
+    asks: [{ price: new Decimal(ask), amount: new Decimal('100') }],
+    bids: [{ price: new Decimal(bid), amount: new Decimal('100') }],
+    source: 'replay',
+  });
+  const result = evaluateS1Direction({
+    base: 'CAKE',
+    quote: 'USDT',
+    buyMarket: market('gateio'),
+    sellMarket: market('mexc'),
+    buyBook: book('gateio', '2.500', '2.490'),
+    sellBook: book('mexc', '2.560', '2.550'),
+    requestedNotional: new Decimal('30'),
+    // Impossibly high floor forces a profit rejection, which is what the
+    // overwhelming majority of recorded passes look like.
+    settings: { ...settings, minNetProfitBps: new Decimal('9999') },
+    now: at,
+    venueHealth: { gateio: 'B', mexc: 'B' },
+  });
+  expect(result.valid).toBe(false);
+  return result;
+}
+
 function opportunity(at: number) {
   const market = (venueId: string): MarketMetadata => ({
     venueId,
@@ -513,6 +556,74 @@ describe('SQLite storage', () => {
       0,
     );
     expect((db.prepare('SELECT COUNT(*) AS n FROM paper_trades').get() as { n: number }).n).toBe(0);
+    repo.close();
+  });
+
+  it('prunes runtime telemetry but never a referenced opportunity', () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    repo.upsertVenue({ id: 'gateio', type: 'cex', name: 'Gate.io', tier: 'S', now });
+    repo.upsertVenue({ id: 'mexc', type: 'cex', name: 'MEXC', tier: 'S', now });
+
+    const day = 24 * 60 * 60 * 1000;
+    const unreferenced = repo.recordOpportunity(rejectedOpportunity(now));
+    const pinned = repo.recordOpportunity(rejectedOpportunity(now));
+    const valid = repo.recordOpportunity(opportunity(now));
+    repo.createExecution({
+      strategy: 'S1',
+      batchId: 'pinned-batch',
+      status: 'PREFLIGHT_CHECK',
+      plannedNotional: new Decimal(30),
+      expectedProfit: new Decimal('0.3'),
+      openedAt: now,
+      opportunityId: pinned.id,
+    });
+    repo.recordBalance({
+      venueId: 'gateio',
+      accountId: 'default',
+      currency: 'CAKE',
+      free: new Decimal(1),
+      used: new Decimal(0),
+      total: new Decimal(1),
+      fetchedAt: now,
+    });
+    repo.recordInventorySnapshot({
+      venueId: 'gateio',
+      accountId: 'default',
+      asset: 'CAKE',
+      free: new Decimal(1),
+      used: new Decimal(0),
+      total: new Decimal(1),
+      capturedAt: now,
+    });
+    repo.recordHealth(
+      'gateio',
+      {
+        successRate: 1,
+        medianLatencyMs: 10,
+        p95LatencyMs: 20,
+        rateLimitEvents: 0,
+        staleDataEvents: 0,
+        healthState: 'A',
+        score: 100,
+      },
+      now,
+    );
+    repo.recordRiskEvent('warning', 'old_event', 'old', {}, now);
+
+    const result = repo.pruneRuntimeBloat({ now: now + 30 * day });
+    expect(result.opportunities).toBe(1);
+    expect(result.balances).toBe(1);
+    expect(result.inventory).toBe(1);
+    expect(result.health).toBe(1);
+    expect(result.riskEvents).toBe(1);
+
+    const ids = (db.prepare('SELECT id FROM opportunities ORDER BY id').all() as Array<{
+      id: number;
+    }>).map((row) => row.id);
+    expect(ids).toContain(valid.id);
+    expect(ids).toContain(pinned.id);
+    expect(ids).not.toContain(unreferenced.id);
     repo.close();
   });
 

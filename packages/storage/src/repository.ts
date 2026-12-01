@@ -2561,6 +2561,76 @@ export class ArbitrageRepository {
     }
   }
 
+  /**
+   * Bound the growth of append-only telemetry.
+   *
+   * Measured 2026-12-01: the scanner wrote ~90k opportunity rows and ~97k
+   * balance rows in 4.5 hours, growing the database by 107 MB even though it had
+   * just been vacuumed to 677 MB. Balances and inventory snapshots are pure
+   * time series that nothing reads older than a few minutes; rejected
+   * opportunities are only used for retrospective analysis.
+   *
+   * Deletes leave free pages that SQLite reuses for later inserts, so running
+   * this on a schedule keeps the file size flat without an offline VACUUM.
+   * Execution rows, orders, legs and unhedged inventory are never touched, and
+   * an opportunity referenced by an execution or paper trade is never deleted.
+   */
+  pruneRuntimeBloat(
+    options: {
+      now?: number;
+      rejectedOpportunityMs?: number;
+      balanceMs?: number;
+      inventoryMs?: number;
+      healthMs?: number;
+      riskEventMs?: number;
+    } = {},
+  ): {
+    opportunities: number;
+    balances: number;
+    inventory: number;
+    health: number;
+    riskEvents: number;
+  } {
+    const now = options.now ?? Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    const rejectedCutoff = now - (options.rejectedOpportunityMs ?? 2 * day);
+    const balanceCutoff = now - (options.balanceMs ?? 2 * day);
+    const inventoryCutoff = now - (options.inventoryMs ?? 2 * day);
+    const healthCutoff = now - (options.healthMs ?? 2 * day);
+    const riskCutoff = now - (options.riskEventMs ?? 14 * day);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const opportunities = this.deleteChanges(
+        `DELETE FROM opportunities
+         WHERE valid = 0 AND sampled_at < ?
+           AND NOT EXISTS (SELECT 1 FROM executions WHERE executions.opportunity_id = opportunities.id)
+           AND NOT EXISTS (SELECT 1 FROM paper_trades WHERE paper_trades.opportunity_id = opportunities.id)`,
+        rejectedCutoff,
+      );
+      const balances = this.deleteChanges(
+        'DELETE FROM balances WHERE fetched_at < ?',
+        balanceCutoff,
+      );
+      const inventory = this.deleteChanges(
+        'DELETE FROM inventory_snapshots WHERE captured_at < ?',
+        inventoryCutoff,
+      );
+      const health = this.deleteChanges(
+        'DELETE FROM venue_health WHERE measured_at < ?',
+        healthCutoff,
+      );
+      const riskEvents = this.deleteChanges(
+        'DELETE FROM risk_events WHERE created_at < ?',
+        riskCutoff,
+      );
+      this.db.exec('COMMIT');
+      return { opportunities, balances, inventory, health, riskEvents };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   exportExecutionsJsonl(path: string): { path: string; executions: number; bytes: number } {
     const executionRows = this.db
       .prepare('SELECT * FROM executions ORDER BY opened_at ASC, id ASC')
