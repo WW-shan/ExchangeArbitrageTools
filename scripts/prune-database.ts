@@ -45,8 +45,18 @@ try {
   const plan = [
     {
       name: 'rejected opportunities',
-      count: counts("SELECT COUNT(*) AS n FROM opportunities WHERE valid = 0 AND sampled_at < ?"),
-      sql: "DELETE FROM opportunities WHERE valid = 0 AND sampled_at < ?",
+      // Never delete a row an execution still points at: the audit trail must
+      // stay reconstructable even for signals that were later rejected.
+      count: counts(
+        `SELECT COUNT(*) AS n FROM opportunities
+         WHERE valid = 0 AND sampled_at < ?
+           AND NOT EXISTS (SELECT 1 FROM executions WHERE executions.opportunity_id = opportunities.id)
+           AND NOT EXISTS (SELECT 1 FROM paper_trades WHERE paper_trades.opportunity_id = opportunities.id)`,
+      ),
+      sql: `DELETE FROM opportunities
+         WHERE valid = 0 AND sampled_at < ?
+           AND NOT EXISTS (SELECT 1 FROM executions WHERE executions.opportunity_id = opportunities.id)
+           AND NOT EXISTS (SELECT 1 FROM paper_trades WHERE paper_trades.opportunity_id = opportunities.id)`,
     },
     {
       name: 'raw order books',
