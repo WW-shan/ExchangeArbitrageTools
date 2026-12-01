@@ -67,4 +67,16 @@ The sample is not yet a validation set. Both candidates currently have negative 
 - [ ] Strict positive out-of-sample liquidation return beating same-inventory buy-hold.
 - [ ] Private fill evidence before treating simulated maker fills as realizable profit.
 
-Shared-queue event-driven research still has negative-inventory and capital-ledger issues under review. Its positive subtotals are invalid and excluded from accepted returns.
+Shared-queue event-driven research now constrains cash and base, but its full equity and sample gates still fail. Its positive subtotals are excluded from accepted returns.
+
+## Follow-up: Funded Shared Queue Ledger
+
+Commits `c833f7c` and `1376c83` allow independent same-pair captures and prevent simulated queue fills from spending unavailable cash or base. Shared public-trade volume is allocated once, and same-timestamp allocations are deterministic. Inventory-reduced fills retain their residual position and UNKNOWN hedge evidence.
+
+Validation: 107 test files / 938 tests passed; `npm run typecheck` passed. These are accounting checks, not evidence of a profitable strategy.
+
+`data/backtests/long-independent-20261202-2h/event-driven-inventory-final.json` remains `INSUFFICIENT_DATA`, `strictReady=false`, `strictPositiveReturn=false`. Risk-averse train has three fills and net `-0.0017236131`; test has one fill and incomplete terminal valuation. KuCoin fees and some terminal marks are UNKNOWN. No borrowing is now allowed by the funded ledger.
+
+The separate WLFI-only event replay is also not profitable: its train subtotal is positive (`0.0072461519`) but its full terminal NAV PnL is `-0.0246223970`, and test is UNKNOWN. Partial-order cash flows must not replace full portfolio equity. Four-market results divide 10 USDT among four venue-symbol inventories and are not aligned to a single-coin live account.
+
+The generic two-CLI capture finished with 5,164 valid books and 70 public trades, zero book errors, zero unknown aggressors, and zero missing exchange timestamps. The native same-pair multi-asset capture is now running and writing independent per-asset databases. Mid-run inventory taker checks are not accepted results: BABYSHARK continuous PnL is `-0.1840083918` and WARD is `-0.0455364477`, both with one trade and worse than buy-hold. Final capture results must be recomputed after the complete window.
