@@ -17,7 +17,9 @@ import {
   buildRealtimeCandidateEvent,
   episodeDirectionKey,
   executableStateFingerprint,
+  loadRealtimeActivitySignals,
   selectRealtimeCandidates,
+  type RealtimeActivitySignalSnapshot,
   type RealtimeBook,
   type SharedRealtimeGroup,
 } from '../lib/realtime-candidate-discovery.js';
@@ -150,6 +152,100 @@ function realtimeBook(
   };
 }
 
+function multiGroupFixture(groupCount: number) {
+  const marketsByVenue = new Map<string, MarketMetadata[]>([
+    ['gateio', []],
+    ['bitget', []],
+  ]);
+  const currenciesByVenue = new Map<string, CurrencyMetadata[]>([
+    ['gateio', []],
+    ['bitget', []],
+  ]);
+  const tickers: TickerSnapshot[] = [];
+  const identities: Array<{ base: string; identityKey: string; address: string }> = [];
+  for (let index = 0; index < groupCount; index += 1) {
+    const base = `T${index}`;
+    const address = `0x${(index + 1).toString(16).padStart(40, '0')}`;
+    marketsByVenue.get('gateio')!.push(market('gateio', base));
+    marketsByVenue.get('bitget')!.push(market('bitget', base));
+    currenciesByVenue.get('gateio')!.push(currency('gateio', base, address));
+    currenciesByVenue.get('bitget')!.push(currency('bitget', base, address));
+    tickers.push(ticker('gateio', `${base}/USDT`, '2000'));
+    tickers.push(ticker('bitget', `${base}/USDT`, '2000'));
+    identities.push({ base, identityKey: `bsc:${address}`, address });
+  }
+  return { marketsByVenue, currenciesByVenue, tickers, identities };
+}
+
+function activitySnapshot(
+  identityKey: string,
+  options: {
+    now: number;
+    windowMs?: number;
+    pinTtlMs?: number;
+    gateTrades?: number;
+    bitgetTrades?: number;
+    lastTradeAgeMs?: number;
+    shortEpisodeCount?: number;
+    bothSidesEventCount?: number;
+    extraMarketSignals?: RealtimeActivitySignalSnapshot['marketSignals'];
+  },
+): RealtimeActivitySignalSnapshot {
+  const windowMs = options.windowMs ?? 180_000;
+  const pinTtlMs = options.pinTtlMs ?? 240_000;
+  const lastTradeReceivedAt = options.now - (options.lastTradeAgeMs ?? 5_000);
+  const gateTrades = options.gateTrades ?? 0;
+  const bitgetTrades = options.bitgetTrades ?? 0;
+  return {
+    now: options.now,
+    windowMs,
+    pinTtlMs,
+    shortEpisodeMs: 30_000,
+    marketSignals: [
+      ...(gateTrades > 0
+        ? [
+            {
+              venueId: 'gateio',
+              exchangeSymbol: 'T0/USDT',
+              tradeCount: gateTrades,
+              lookbackTradeCount: gateTrades,
+              buyAggressorCount: Math.ceil(gateTrades / 2),
+              sellAggressorCount: Math.floor(gateTrades / 2),
+              lastTradeReceivedAt,
+            },
+          ]
+        : []),
+      ...(bitgetTrades > 0
+        ? [
+            {
+              venueId: 'bitget',
+              exchangeSymbol: 'T0/USDT',
+              tradeCount: bitgetTrades,
+              lookbackTradeCount: bitgetTrades,
+              buyAggressorCount: Math.ceil(bitgetTrades / 2),
+              sellAggressorCount: Math.floor(bitgetTrades / 2),
+              lastTradeReceivedAt,
+            },
+          ]
+        : []),
+      ...(options.extraMarketSignals ?? []),
+    ],
+    episodeSignals:
+      (options.shortEpisodeCount ?? 0) > 0 || (options.bothSidesEventCount ?? 0) > 0
+        ? [
+            {
+              identityKey,
+              shortEpisodeCount: options.shortEpisodeCount ?? 0,
+              lastShortEpisodeAt: (options.shortEpisodeCount ?? 0) > 0 ? lastTradeReceivedAt : null,
+              bothSidesEventCount: options.bothSidesEventCount ?? 0,
+              lastBothSidesEventAt:
+                (options.bothSidesEventCount ?? 0) > 0 ? lastTradeReceivedAt : null,
+            },
+          ]
+        : [],
+  };
+}
+
 describe('thin shared-identity selection', () => {
   it('groups HOLD and HOLDSTATION by chain+address and prefers thin volume ascending', () => {
     const fixture = selectionFixture();
@@ -241,6 +337,288 @@ describe('bounded group rotation', () => {
     expect(first.groups.map((group) => group.key)).not.toEqual(
       second.groups.map((group) => group.key),
     );
+  });
+});
+
+describe('activity pin residency', () => {
+  it('pins a group only from real WS trades, both-venue activity, and short episodes', () => {
+    const fixture = multiGroupFixture(3);
+    const now = 1_000_000;
+    const target = fixture.identities[0]!;
+    const database = new DatabaseSync(':memory:');
+    try {
+      database.exec(`
+        CREATE TABLE public_trades (
+          venue_id TEXT NOT NULL,
+          exchange_symbol TEXT NOT NULL,
+          local_received_at INTEGER NOT NULL,
+          aggressor_side TEXT
+        );
+        CREATE TABLE public_trade_stream_events (
+          venue_id TEXT NOT NULL,
+          exchange_symbol TEXT NOT NULL,
+          event TEXT NOT NULL,
+          observed_at INTEGER NOT NULL
+        );
+        CREATE TABLE realtime_spread_episodes (
+          identity_key TEXT NOT NULL,
+          last_observed_at INTEGER NOT NULL,
+          duration_ms INTEGER NOT NULL,
+          state TEXT NOT NULL,
+          trade_evidence TEXT NOT NULL
+        );
+        CREATE TABLE realtime_candidate_events (
+          identity_key TEXT NOT NULL,
+          detected_at INTEGER NOT NULL,
+          data_source TEXT NOT NULL,
+          payload_json TEXT NOT NULL
+        );
+      `);
+      const insertTrade = database.prepare(
+        `INSERT INTO public_trades(venue_id, exchange_symbol, local_received_at, aggressor_side)
+         VALUES (?, ?, ?, ?)`,
+      );
+      const insertWatch = database.prepare(
+        `INSERT INTO public_trade_stream_events(venue_id, exchange_symbol, event, observed_at)
+         VALUES (?, ?, 'watch_started', ?)`,
+      );
+      insertWatch.run('gateio', 'T0/USDT', now - 60_000);
+      insertWatch.run('bitget', 'T0/USDT', now - 60_000);
+      insertWatch.run('kucoin', 'T0/USDT', now - 60_000);
+      for (let index = 0; index < 5; index += 1) {
+        insertTrade.run('gateio', 'T0/USDT', now - 20_000 + index * 1_000, 'buy');
+      }
+      for (let index = 0; index < 4; index += 1) {
+        insertTrade.run('bitget', 'T0/USDT', now - 15_000 + index * 1_000, 'sell');
+      }
+      for (let index = 0; index < 100; index += 1) {
+        insertTrade.run('kucoin', 'T0/USDT', now - 10_000 + index, 'buy');
+      }
+      insertTrade.run('gateio', 'T0/USDT', now - 120_000, 'buy');
+      insertTrade.run('gateio', 'T0/USDT', now + 60_000, 'buy');
+      database
+        .prepare(
+          `INSERT INTO realtime_spread_episodes(
+             identity_key, last_observed_at, duration_ms, state, trade_evidence
+           ) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)`,
+        )
+        .run(
+          target.identityKey,
+          now - 9_000,
+          5_000,
+          'CLOSED',
+          'ONE_SIDE',
+          target.identityKey,
+          now - 8_000,
+          5_000,
+          'UNKNOWN_DUE_TO_GAP',
+          'UNKNOWN',
+        );
+      database
+        .prepare(
+          `INSERT INTO realtime_candidate_events(identity_key, detected_at, data_source, payload_json)
+           VALUES (?, ?, 'websocket_l2', ?), (?, ?, 'websocket_l2', ?)`,
+        )
+        .run(
+          target.identityKey,
+          now - 7_000,
+          JSON.stringify({ tradeEvidence: 'BOTH_SIDES', netBps: '3' }),
+          fixture.identities[1]!.identityKey,
+          now - 1_000,
+          JSON.stringify({ tradeEvidence: 'NONE', netBps: '999999' }),
+        );
+
+      const snapshot = loadRealtimeActivitySignals(database, {
+        now,
+        windowMs: 180_000,
+        pinTtlMs: 240_000,
+        shortEpisodeMs: 30_000,
+      });
+      const gateSignal = snapshot.marketSignals.find(
+        (signal) => signal.venueId === 'gateio' && signal.exchangeSymbol === 'T0/USDT',
+      );
+      expect(gateSignal?.tradeCount).toBe(5);
+      expect(gateSignal?.lookbackTradeCount).toBe(5);
+      expect(
+        snapshot.marketSignals.find(
+          (signal) => signal.venueId === 'bitget' && signal.exchangeSymbol === 'T0/USDT',
+        )?.tradeCount,
+      ).toBe(4);
+      expect(
+        snapshot.episodeSignals.find((signal) => signal.identityKey === target.identityKey),
+      ).toMatchObject({ shortEpisodeCount: 1, bothSidesEventCount: 1 });
+
+      const selection = selectRealtimeCandidates({
+        venues: ['gateio', 'bitget'],
+        ...fixture,
+        topPerVenue: 2,
+        maxTotalSubscriptions: 4,
+        minVolumeUsd: new Decimal(1000),
+        maxVolumeUsd: new Decimal(20_000_000),
+        activityPinCount: 1,
+        activitySnapshot: snapshot,
+        rotationOffset: 1,
+      });
+      expect(selection.activity?.pinnedGroupCount).toBe(1);
+      expect(selection.activity?.pins[0]).toMatchObject({
+        base: 'T0',
+        tradeCount: 9,
+        bothVenuesActive: true,
+        shortEpisodeCount: 1,
+        bothSidesEventCount: 1,
+        venuesWithTrades: ['bitget', 'gateio'],
+      });
+      expect(selection.activity?.pins[0]?.reasons).toEqual(
+        expect.arrayContaining([
+          'real_ws_trades',
+          'both_venues_active',
+          'recent_short_episode',
+          'both_sides_trade_event',
+        ]),
+      );
+    } finally {
+      database.close();
+    }
+  });
+
+  it('does not pin a permanent spread that has no real WS trade activity', () => {
+    const fixture = multiGroupFixture(3);
+    const now = 1_000_000;
+    const target = fixture.identities[1]!;
+    const snapshot = activitySnapshot(target.identityKey, {
+      now,
+      bothSidesEventCount: 9,
+    });
+    const selection = selectRealtimeCandidates({
+      venues: ['gateio', 'bitget'],
+      ...fixture,
+      topPerVenue: 2,
+      maxTotalSubscriptions: 4,
+      minVolumeUsd: new Decimal(1000),
+      maxVolumeUsd: new Decimal(20_000_000),
+      activityPinCount: 2,
+      activitySnapshot: snapshot,
+    });
+    expect(selection.activity?.pinnedGroupCount).toBe(0);
+    expect(selection.activity?.pins).toEqual([]);
+  });
+
+  it('releases a pin after its activity TTL expires', () => {
+    const fixture = multiGroupFixture(3);
+    const target = fixture.identities[0]!;
+    const firstSnapshot = activitySnapshot(target.identityKey, {
+      now: 100_000,
+      windowMs: 60_000,
+      pinTtlMs: 30_000,
+      gateTrades: 2,
+      bitgetTrades: 1,
+      lastTradeAgeMs: 5_000,
+    });
+    const first = selectRealtimeCandidates({
+      venues: ['gateio', 'bitget'],
+      ...fixture,
+      topPerVenue: 2,
+      maxTotalSubscriptions: 4,
+      minVolumeUsd: new Decimal(1000),
+      maxVolumeUsd: new Decimal(20_000_000),
+      activityPinCount: 1,
+      activitySnapshot: firstSnapshot,
+    });
+    expect(first.activity?.pinnedGroupCount).toBe(1);
+    expect(first.activity?.pins[0]?.expiresAt).toBe(125_000);
+
+    const expired = selectRealtimeCandidates({
+      venues: ['gateio', 'bitget'],
+      ...fixture,
+      topPerVenue: 2,
+      maxTotalSubscriptions: 4,
+      minVolumeUsd: new Decimal(1000),
+      maxVolumeUsd: new Decimal(20_000_000),
+      activityPinCount: 1,
+      activitySnapshot: { ...firstSnapshot, now: 140_000 },
+    });
+    expect(expired.activity?.pinnedGroupCount).toBe(0);
+  });
+
+  it('keeps non-pinned groups in fair rotation around a stable pin', () => {
+    const fixture = multiGroupFixture(10);
+    const target = fixture.identities[0]!;
+    const snapshot = activitySnapshot(target.identityKey, {
+      now: 1_000_000,
+      gateTrades: 3,
+      bitgetTrades: 2,
+    });
+    const seen = new Set<string>();
+    let rotationOffset = 0;
+    for (let round = 0; round < 9; round += 1) {
+      const selection = selectRealtimeCandidates({
+        venues: ['gateio', 'bitget'],
+        ...fixture,
+        topPerVenue: 2,
+        maxTotalSubscriptions: 4,
+        minVolumeUsd: new Decimal(1000),
+        maxVolumeUsd: new Decimal(20_000_000),
+        activityPinCount: 1,
+        activitySnapshot: snapshot,
+        rotationOffset,
+      });
+      expect(selection.activity?.pinnedGroupCount).toBe(1);
+      expect(selection.activity?.rotatingSelectableGroupCount).toBe(9);
+      expect(selection.activity?.estimatedRotatingFullRotationRounds).toBe(9);
+      const rotating = selection.groups.filter((group) => group.base !== 'T0');
+      expect(rotating).toHaveLength(1);
+      seen.add(rotating[0]!.base);
+      rotationOffset = selection.rotation.nextOffset;
+    }
+    expect([...seen].sort()).toEqual(
+      Array.from({ length: 9 }, (_, index) => `T${index + 1}`).sort(),
+    );
+  });
+
+  it('keeps default selection byte-for-byte compatible when pin count is omitted', () => {
+    const fixture = multiGroupFixture(5);
+    const selection = selectRealtimeCandidates({
+      venues: ['gateio', 'bitget'],
+      ...fixture,
+      topPerVenue: 2,
+      maxTotalSubscriptions: 4,
+      minVolumeUsd: new Decimal(1000),
+      maxVolumeUsd: new Decimal(20_000_000),
+    });
+    expect(selection.activity).toBeUndefined();
+    expect(selection.rotation.selectedGroupCount).toBe(2);
+    expect(selection.rotation.estimatedFullRotationRounds).toBe(3);
+  });
+
+  it('falls back to the same rotation when the activity history is empty', () => {
+    const fixture = multiGroupFixture(5);
+    const input = {
+      venues: ['gateio', 'bitget'],
+      ...fixture,
+      topPerVenue: 2,
+      maxTotalSubscriptions: 4,
+      minVolumeUsd: new Decimal(1000),
+      maxVolumeUsd: new Decimal(20_000_000),
+      rotationOffset: 1,
+    } as const;
+    const baseline = selectRealtimeCandidates(input);
+    const withEmptyActivity = selectRealtimeCandidates({
+      ...input,
+      activityPinCount: 2,
+      activitySnapshot: {
+        now: 1_000_000,
+        windowMs: 180_000,
+        pinTtlMs: 240_000,
+        shortEpisodeMs: 30_000,
+        marketSignals: [],
+        episodeSignals: [],
+      },
+    });
+    expect(withEmptyActivity.activity?.pinnedGroupCount).toBe(0);
+    expect(withEmptyActivity.groups.map((group) => group.key)).toEqual(
+      baseline.groups.map((group) => group.key),
+    );
+    expect(withEmptyActivity.rotation).toEqual(baseline.rotation);
   });
 });
 

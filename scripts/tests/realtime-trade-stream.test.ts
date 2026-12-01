@@ -108,12 +108,15 @@ describe('realtime public trade stream', () => {
     });
     expect(Number(rows[0]!.local_received_at)).toBeGreaterThan(0);
 
+    const subscriptionsBefore = manager.report().subscriptionsStarted;
     const unchanged = await manager.sync([group('gateio', ['AAA/USDT', 'BBB/USDT'])]);
     expect(unchanged).toMatchObject({ startedMarkets: 0, stoppedMarkets: 0 });
     expect(unWatchTrades).not.toHaveBeenCalled();
+    expect(manager.report().subscriptionsStarted).toBe(subscriptionsBefore);
 
     await manager.sync([group('gateio', ['AAA/USDT'])]);
     expect(unWatchTrades).toHaveBeenCalledWith('BBB/USDT');
+    expect(manager.report().subscriptionsStarted).toBe(subscriptionsBefore);
     expect(manager.report().subscriptions.map((row) => row.exchangeSymbol)).toEqual(['AAA/USDT']);
   });
 

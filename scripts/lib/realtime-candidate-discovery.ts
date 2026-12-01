@@ -35,6 +35,11 @@ export const DEFAULT_EVENT_COOLDOWN_MS = 0;
 export const DEFAULT_EPISODE_GAP_MS = 10_000;
 export const DEFAULT_EPISODE_PERSISTENT_MS = 30_000;
 export const DEFAULT_TRADE_NEARBY_WINDOW_MS = 2_000;
+export const DEFAULT_ACTIVITY_PIN_COUNT = 0;
+export const DEFAULT_ACTIVITY_WINDOW_MS = 180_000;
+export const DEFAULT_ACTIVITY_PIN_TTL_MS = 240_000;
+export const DEFAULT_ACTIVITY_SHORT_EPISODE_MS = 30_000;
+export const DEFAULT_ACTIVITY_MAX_FUTURE_SKEW_MS = 5_000;
 export const DEFAULT_MIN_VOLUME_USD = new Decimal(1_000);
 export const DEFAULT_MAX_VOLUME_USD = new Decimal(20_000_000);
 export const DEFAULT_DEPTH = 20;
@@ -93,6 +98,75 @@ export interface RealtimeSelection {
   deferredGroupKeys: string[];
   selectionReason: 'all_groups_fit' | 'bounded_rotation';
   rotation: RealtimeSelectionRotation;
+  activity?: RealtimeSelectionActivity;
+}
+
+export interface RealtimeMarketActivitySignal {
+  venueId: string;
+  exchangeSymbol: string;
+  tradeCount: number;
+  lookbackTradeCount: number;
+  buyAggressorCount: number;
+  sellAggressorCount: number;
+  lastTradeReceivedAt: number;
+}
+
+export interface RealtimeEpisodeActivitySignal {
+  identityKey: string;
+  shortEpisodeCount: number;
+  lastShortEpisodeAt: number | null;
+  bothSidesEventCount: number;
+  lastBothSidesEventAt: number | null;
+}
+
+export interface RealtimeActivitySignalSnapshot {
+  now: number;
+  windowMs: number;
+  pinTtlMs: number;
+  shortEpisodeMs: number;
+  marketSignals: RealtimeMarketActivitySignal[];
+  episodeSignals: RealtimeEpisodeActivitySignal[];
+}
+
+export interface RealtimeActivitySignalQueryOptions {
+  now: number;
+  windowMs?: number;
+  pinTtlMs?: number;
+  shortEpisodeMs?: number;
+  maxFutureSkewMs?: number;
+}
+
+export interface RealtimeActivityPin {
+  groupKey: string;
+  identityKey: string;
+  base: string;
+  score: number;
+  reasons: string[];
+  tradeCount: number;
+  buyAggressorTradeCount: number;
+  sellAggressorTradeCount: number;
+  venuesWithTrades: string[];
+  bothVenuesActive: boolean;
+  shortEpisodeCount: number;
+  bothSidesEventCount: number;
+  lastActivityAt: number;
+  ageMs: number;
+  expiresAt: number;
+}
+
+export interface RealtimeSelectionActivity {
+  pinLimit: number;
+  pinnedGroupCount: number;
+  pinnedMarketCount: number;
+  rotatingGroupCount: number;
+  rotatingMarketCount: number;
+  rotatingSelectableGroupCount: number;
+  estimatedRotatingFullRotationRounds: number;
+  estimatedRotatingFullRotationMs: number;
+  activityWindowMs: number;
+  pinTtlMs: number;
+  shortEpisodeMs: number;
+  pins: RealtimeActivityPin[];
 }
 
 export interface RealtimeSelectionRotation {
@@ -119,6 +193,8 @@ export interface SelectRealtimeCandidatesInput {
   priorityBases?: readonly string[];
   rotationOffset?: number;
   rotationIntervalMs?: number;
+  activityPinCount?: number;
+  activitySnapshot?: RealtimeActivitySignalSnapshot;
 }
 
 interface RankedMarket {
@@ -433,6 +509,165 @@ export const REALTIME_CANDIDATE_SCHEMA = `
     ON realtime_spread_episodes(identity_key, started_at);
 `;
 
+function numberFromSql(value: unknown): number {
+  if (typeof value === 'bigint') return Number(value);
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return 0;
+}
+
+/**
+ * Load bounded activity signals from the same discovery database.
+ *
+ * Only public trades that arrived after a real watchTrades subscription was
+ * established are eligible. This prevents REST snapshots or historical rows
+ * in a mixed database from being treated as live trade activity. All times are
+ * local receive/observe times; rows from the future are ignored. Episodes with
+ * UNKNOWN or NONE trade evidence never contribute a pin bonus.
+ */
+export function loadRealtimeActivitySignals(
+  database: DatabaseSync,
+  options: RealtimeActivitySignalQueryOptions,
+): RealtimeActivitySignalSnapshot {
+  const now = positiveTimestamp(options.now, 'activity now');
+  const windowMs = assertPositiveInteger(
+    options.windowMs ?? DEFAULT_ACTIVITY_WINDOW_MS,
+    'activityWindowMs',
+  );
+  const pinTtlMs = assertPositiveInteger(
+    options.pinTtlMs ?? DEFAULT_ACTIVITY_PIN_TTL_MS,
+    'activityPinTtlMs',
+  );
+  const shortEpisodeMs = assertPositiveInteger(
+    options.shortEpisodeMs ?? DEFAULT_ACTIVITY_SHORT_EPISODE_MS,
+    'activityShortEpisodeMs',
+  );
+  const maxFutureSkewMs = assertNonNegativeInteger(
+    options.maxFutureSkewMs ?? DEFAULT_ACTIVITY_MAX_FUTURE_SKEW_MS,
+    'activityMaxFutureSkewMs',
+  );
+  const upperBound = now + maxFutureSkewMs;
+  const windowStart = now - windowMs;
+  const lookbackStart = now - Math.max(windowMs, pinTtlMs);
+
+  let marketSignals: RealtimeMarketActivitySignal[] = [];
+  try {
+    const rows = database
+      .prepare(
+        `SELECT t.venue_id, t.exchange_symbol,
+                COUNT(*) AS lookback_trade_count,
+                SUM(CASE WHEN t.local_received_at >= ? THEN 1 ELSE 0 END) AS trade_count,
+                SUM(CASE WHEN t.local_received_at >= ? AND t.aggressor_side = 'buy' THEN 1 ELSE 0 END) AS buy_count,
+                SUM(CASE WHEN t.local_received_at >= ? AND t.aggressor_side = 'sell' THEN 1 ELSE 0 END) AS sell_count,
+                MAX(t.local_received_at) AS last_received_at
+         FROM public_trades t
+         WHERE t.local_received_at >= ? AND t.local_received_at <= ?
+           AND t.local_received_at >= COALESCE((
+             SELECT MIN(e.observed_at)
+             FROM public_trade_stream_events e
+             WHERE e.venue_id = t.venue_id
+               AND e.exchange_symbol = t.exchange_symbol
+               AND e.event = 'watch_started'
+           ), 9223372036854775807)
+         GROUP BY t.venue_id, t.exchange_symbol`,
+      )
+      .all(windowStart, windowStart, windowStart, lookbackStart, upperBound) as Array<
+      Record<string, unknown>
+    >;
+    marketSignals = rows
+      .map((row) => ({
+        venueId: String(row.venue_id ?? ''),
+        exchangeSymbol: String(row.exchange_symbol ?? ''),
+        tradeCount: numberFromSql(row.trade_count),
+        lookbackTradeCount: numberFromSql(row.lookback_trade_count),
+        buyAggressorCount: numberFromSql(row.buy_count),
+        sellAggressorCount: numberFromSql(row.sell_count),
+        lastTradeReceivedAt: numberFromSql(row.last_received_at),
+      }))
+      .filter(
+        (row) =>
+          row.venueId !== '' &&
+          row.exchangeSymbol !== '' &&
+          row.lookbackTradeCount > 0 &&
+          row.lastTradeReceivedAt > 0,
+      );
+  } catch {
+    marketSignals = [];
+  }
+
+  const episodes = new Map<string, { count: number; last: number | null }>();
+  try {
+    const rows = database
+      .prepare(
+        `SELECT identity_key, COUNT(*) AS episode_count, MAX(last_observed_at) AS last_observed_at
+         FROM realtime_spread_episodes
+         WHERE last_observed_at >= ? AND last_observed_at <= ?
+           AND duration_ms >= 0 AND duration_ms <= ?
+           AND state <> 'UNKNOWN_DUE_TO_GAP'
+           AND trade_evidence IN ('BOTH_SIDES', 'ONE_SIDE')
+         GROUP BY identity_key`,
+      )
+      .all(windowStart, upperBound, shortEpisodeMs) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const identityKey = String(row.identity_key ?? '');
+      if (identityKey === '') continue;
+      episodes.set(identityKey, {
+        count: numberFromSql(row.episode_count),
+        last: numberFromSql(row.last_observed_at) || null,
+      });
+    }
+  } catch {
+    episodes.clear();
+  }
+
+  const bothSidesEvents = new Map<string, { count: number; last: number | null }>();
+  try {
+    const rows = database
+      .prepare(
+        `SELECT identity_key,
+                COUNT(*) AS event_count,
+                MAX(detected_at) AS last_detected_at
+         FROM realtime_candidate_events
+         WHERE detected_at >= ? AND detected_at <= ?
+           AND data_source = 'websocket_l2'
+           AND json_extract(payload_json, '$.tradeEvidence') = 'BOTH_SIDES'
+         GROUP BY identity_key`,
+      )
+      .all(windowStart, upperBound) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const identityKey = String(row.identity_key ?? '');
+      if (identityKey === '') continue;
+      bothSidesEvents.set(identityKey, {
+        count: numberFromSql(row.event_count),
+        last: numberFromSql(row.last_detected_at) || null,
+      });
+    }
+  } catch {
+    bothSidesEvents.clear();
+  }
+
+  const episodeSignals: RealtimeEpisodeActivitySignal[] = [];
+  for (const identityKey of new Set([...episodes.keys(), ...bothSidesEvents.keys()])) {
+    const episode = episodes.get(identityKey);
+    const event = bothSidesEvents.get(identityKey);
+    episodeSignals.push({
+      identityKey,
+      shortEpisodeCount: episode?.count ?? 0,
+      lastShortEpisodeAt: episode?.last ?? null,
+      bothSidesEventCount: event?.count ?? 0,
+      lastBothSidesEventAt: event?.last ?? null,
+    });
+  }
+
+  return {
+    now,
+    windowMs,
+    pinTtlMs,
+    shortEpisodeMs,
+    marketSignals,
+    episodeSignals,
+  };
+}
+
 function assertPositiveInteger(value: number, label: string): number {
   if (!Number.isInteger(value) || value <= 0)
     throw new Error(`${label} must be a positive integer`);
@@ -657,28 +892,28 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
         left.base.localeCompare(right.base) ||
         left.identityKey.localeCompare(right.identityKey),
     );
-  const rotationOffset = sharedGroups.length === 0 ? 0 : rotationOffsetInput % sharedGroups.length;
   const rotationOrder = [...sharedGroups].sort(
     (left, right) =>
       groupRotationHash(left.key) - groupRotationHash(right.key) ||
       left.identityKey.localeCompare(right.identityKey),
   );
-  const orderedGroups = [
-    ...rotationOrder.slice(rotationOffset),
-    ...rotationOrder.slice(0, rotationOffset),
-  ];
+  const activityPinCount = assertNonNegativeInteger(
+    input.activityPinCount ?? DEFAULT_ACTIVITY_PIN_COUNT,
+    'activityPinCount',
+  );
+  const activityEnabled = activityPinCount > 0 && input.activitySnapshot !== undefined;
   const selectedDrafts: GroupDraft[] = [];
   const selectedKeys = new Set<string>();
   const venueSubscriptionCounts = new Map<string, number>();
   let subscriptionCount = 0;
-  for (const group of orderedGroups) {
+  const trySelectGroup = (group: GroupDraft): boolean => {
     const members = [...group.members.values()];
-    if (members.length < 2) continue;
-    if (subscriptionCount + members.length > maxTotalSubscriptions) continue;
+    if (members.length < 2) return false;
+    if (subscriptionCount + members.length > maxTotalSubscriptions) return false;
     if (
       members.some((member) => (venueSubscriptionCounts.get(member.venueId) ?? 0) + 1 > topPerVenue)
     ) {
-      continue;
+      return false;
     }
     selectedDrafts.push(group);
     selectedKeys.add(group.key);
@@ -689,7 +924,152 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
       );
     }
     subscriptionCount += members.length;
-    if (subscriptionCount >= maxTotalSubscriptions) break;
+    return true;
+  };
+
+  let rotationOffset: number;
+  let rotationSelectableGroupCount: number;
+  let selectedRotationGroupCount: number;
+  let activity: RealtimeSelectionActivity | undefined;
+
+  if (!activityEnabled) {
+    rotationOffset = sharedGroups.length === 0 ? 0 : rotationOffsetInput % sharedGroups.length;
+    const orderedGroups = [
+      ...rotationOrder.slice(rotationOffset),
+      ...rotationOrder.slice(0, rotationOffset),
+    ];
+    for (const group of orderedGroups) {
+      if (!trySelectGroup(group)) continue;
+      if (subscriptionCount >= maxTotalSubscriptions) break;
+    }
+    rotationSelectableGroupCount = sharedGroups.length;
+    selectedRotationGroupCount = selectedDrafts.length;
+  } else {
+    const snapshot = input.activitySnapshot!;
+    const marketSignals = new Map<string, RealtimeMarketActivitySignal>();
+    for (const signal of snapshot.marketSignals) {
+      marketSignals.set(marketKey(signal.venueId, signal.exchangeSymbol), signal);
+    }
+    const episodeSignals = new Map<string, RealtimeEpisodeActivitySignal>();
+    for (const signal of snapshot.episodeSignals) {
+      episodeSignals.set(signal.identityKey, signal);
+    }
+    const pinCandidates: Array<{ group: GroupDraft; pin: RealtimeActivityPin }> = [];
+    for (const group of sharedGroups) {
+      let tradeCount = 0;
+      let lookbackTradeCount = 0;
+      let buyAggressorTradeCount = 0;
+      let sellAggressorTradeCount = 0;
+      let lastTradeReceivedAt = 0;
+      const venuesWithTrades = new Set<string>();
+      for (const member of group.members.values()) {
+        const signal = marketSignals.get(marketKey(member.venueId, member.market.exchangeSymbol));
+        if (!signal) continue;
+        tradeCount += signal.tradeCount;
+        lookbackTradeCount += signal.lookbackTradeCount;
+        buyAggressorTradeCount += signal.buyAggressorCount;
+        sellAggressorTradeCount += signal.sellAggressorCount;
+        lastTradeReceivedAt = Math.max(lastTradeReceivedAt, signal.lastTradeReceivedAt);
+        if (
+          signal.lastTradeReceivedAt > 0 &&
+          signal.lastTradeReceivedAt >= snapshot.now - snapshot.pinTtlMs
+        ) {
+          venuesWithTrades.add(signal.venueId);
+        }
+      }
+      if (lookbackTradeCount === 0 || lastTradeReceivedAt === 0) continue;
+      const ageMs = Math.max(0, snapshot.now - lastTradeReceivedAt);
+      if (ageMs > snapshot.pinTtlMs) continue;
+      const episode = episodeSignals.get(group.identityKey);
+      const bothVenuesActive = venuesWithTrades.size >= 2;
+      const shortEpisodeCount = episode?.shortEpisodeCount ?? 0;
+      const bothSidesEventCount = episode?.bothSidesEventCount ?? 0;
+      const score =
+        lookbackTradeCount * 10 +
+        (bothVenuesActive ? 50 : 0) +
+        Math.min(shortEpisodeCount, 5) * 20 +
+        Math.min(bothSidesEventCount, 10) * 5 +
+        Math.max(0, 1 - ageMs / Math.max(1, snapshot.pinTtlMs)) * 10;
+      const reasons = ['real_ws_trades'];
+      if (bothVenuesActive) reasons.push('both_venues_active');
+      if (shortEpisodeCount > 0) reasons.push('recent_short_episode');
+      if (bothSidesEventCount > 0) reasons.push('both_sides_trade_event');
+      if (tradeCount === 0) reasons.push('trade_recency_grace');
+      pinCandidates.push({
+        group,
+        pin: {
+          groupKey: group.key,
+          identityKey: group.identityKey,
+          base: group.base,
+          score: Number(score.toFixed(6)),
+          reasons,
+          tradeCount,
+          buyAggressorTradeCount,
+          sellAggressorTradeCount,
+          venuesWithTrades: [...venuesWithTrades].sort(),
+          bothVenuesActive,
+          shortEpisodeCount,
+          bothSidesEventCount,
+          lastActivityAt: lastTradeReceivedAt,
+          ageMs,
+          expiresAt: lastTradeReceivedAt + snapshot.pinTtlMs,
+        },
+      });
+    }
+    pinCandidates.sort(
+      (left, right) =>
+        right.pin.score - left.pin.score ||
+        right.pin.lastActivityAt - left.pin.lastActivityAt ||
+        left.group.key.localeCompare(right.group.key),
+    );
+
+    const selectedPins: RealtimeActivityPin[] = [];
+    const pinnedKeys = new Set<string>();
+    for (const candidate of pinCandidates) {
+      if (selectedPins.length >= activityPinCount) break;
+      if (!trySelectGroup(candidate.group)) continue;
+      selectedPins.push(candidate.pin);
+      pinnedKeys.add(candidate.group.key);
+    }
+
+    const rotatingGroups = rotationOrder.filter((group) => !pinnedKeys.has(group.key));
+    rotationOffset = rotatingGroups.length === 0 ? 0 : rotationOffsetInput % rotatingGroups.length;
+    const orderedGroups = [
+      ...rotatingGroups.slice(rotationOffset),
+      ...rotatingGroups.slice(0, rotationOffset),
+    ];
+    const beforeRotation = selectedDrafts.length;
+    for (const group of orderedGroups) {
+      if (selectedKeys.has(group.key)) continue;
+      if (!trySelectGroup(group)) continue;
+      if (subscriptionCount >= maxTotalSubscriptions) break;
+    }
+    selectedRotationGroupCount = selectedDrafts.length - beforeRotation;
+    rotationSelectableGroupCount = rotatingGroups.length;
+    const pinnedMarketCount = selectedDrafts
+      .filter((group) => pinnedKeys.has(group.key))
+      .reduce((sum, group) => sum + group.members.size, 0);
+    const rotatingMarketCount = selectedDrafts
+      .filter((group) => !pinnedKeys.has(group.key))
+      .reduce((sum, group) => sum + group.members.size, 0);
+    const estimatedRotatingFullRotationRounds =
+      selectedRotationGroupCount === 0
+        ? 0
+        : Math.ceil(rotatingGroups.length / selectedRotationGroupCount);
+    activity = {
+      pinLimit: activityPinCount,
+      pinnedGroupCount: selectedPins.length,
+      pinnedMarketCount,
+      rotatingGroupCount: selectedRotationGroupCount,
+      rotatingMarketCount,
+      rotatingSelectableGroupCount: rotatingGroups.length,
+      estimatedRotatingFullRotationRounds,
+      estimatedRotatingFullRotationMs: estimatedRotatingFullRotationRounds * rotationIntervalMs,
+      activityWindowMs: snapshot.windowMs,
+      pinTtlMs: snapshot.pinTtlMs,
+      shortEpisodeMs: snapshot.shortEpisodeMs,
+      pins: selectedPins,
+    };
   }
 
   const selectedMarkets = selectedDrafts
@@ -738,7 +1118,9 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
   }
   const deferredDrafts = sharedGroups.filter((group) => !selectedKeys.has(group.key));
   const estimatedFullRotationRounds =
-    selectedDrafts.length === 0 ? 0 : Math.ceil(sharedGroups.length / selectedDrafts.length);
+    selectedRotationGroupCount === 0
+      ? 0
+      : Math.ceil(rotationSelectableGroupCount / selectedRotationGroupCount);
   const allGroupsFit = selectedDrafts.length === sharedGroups.length;
   return {
     selectedMarkets,
@@ -750,14 +1132,15 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
     deferredGroupCount: deferredDrafts.length,
     deferredGroupKeys: deferredDrafts.slice(0, 50).map((group) => group.key),
     selectionReason: allGroupsFit ? 'all_groups_fit' : 'bounded_rotation',
+    ...(activity ? { activity } : {}),
     rotation: {
       offset: rotationOffset,
       nextOffset:
-        sharedGroups.length === 0 || allGroupsFit
+        rotationSelectableGroupCount === 0 || allGroupsFit
           ? 0
-          : (rotationOffset + selectedDrafts.length) % sharedGroups.length,
-      selectableGroupCount: sharedGroups.length,
-      selectedGroupCount: selectedDrafts.length,
+          : (rotationOffset + selectedRotationGroupCount) % rotationSelectableGroupCount,
+      selectableGroupCount: rotationSelectableGroupCount,
+      selectedGroupCount: selectedRotationGroupCount,
       deferredGroupCount: deferredDrafts.length,
       estimatedFullRotationRounds,
       estimatedFullRotationMs: estimatedFullRotationRounds * rotationIntervalMs,
@@ -1578,6 +1961,12 @@ interface ActiveSubscription {
 export interface RealtimeDiscoveryRunOptions {
   venues: readonly RealtimeHostVenue[];
   store: RealtimeCandidateStore;
+  activityDatabase?: DatabaseSync;
+  activityPinCount?: number;
+  activityWindowMs?: number;
+  activityPinTtlMs?: number;
+  activityShortEpisodeMs?: number;
+  activityMaxFutureSkewMs?: number;
   topPerVenue?: number;
   maxTotalSubscriptions?: number;
   minVolumeUsd?: Decimal;
@@ -1615,6 +2004,18 @@ export interface RealtimeSelectionRoundSummary {
   nextRotationOffset: number;
   estimatedFullRotationMs: number;
   selectionReason: RealtimeSelection['selectionReason'];
+  activity?: RealtimeSelectionActivity;
+}
+
+export interface RealtimeActivityPinRunSummary {
+  enabled: true;
+  pinLimit: number;
+  roundsWithPins: number;
+  uniquePinnedGroups: number;
+  pinSelections: number;
+  retainedTransitions: number;
+  releasedTransitions: number;
+  lastPins: RealtimeActivityPin[];
 }
 
 export interface RealtimeDiscoveryRunSummary {
@@ -1638,6 +2039,7 @@ export interface RealtimeDiscoveryRunSummary {
   episodeStats: RealtimeEpisodeStats;
   eventEvidenceStats: RealtimeEventEvidenceStats;
   tradeStream: TradeStreamReport | null;
+  activityPins?: RealtimeActivityPinRunSummary;
 }
 
 class RealtimeDiscoveryRunner {
@@ -1653,6 +2055,8 @@ class RealtimeDiscoveryRunner {
   readonly #tradeEvidenceReported = new Set<string>();
   readonly #selectionRounds: RealtimeSelectionRoundSummary[] = [];
   readonly #startedAt: number;
+  readonly #previousPinnedGroupKeys = new Set<string>();
+  readonly #knownPinnedGroupKeys = new Set<string>();
   #selection: RealtimeSelection = {
     selectedMarkets: [],
     groups: [],
@@ -1685,6 +2089,11 @@ class RealtimeDiscoveryRunner {
   #duplicatesSuppressed = 0;
   #stopping = false;
   #tradeStreamReport: TradeStreamReport | null = null;
+  #roundsWithPins = 0;
+  #pinSelections = 0;
+  #retainedPinTransitions = 0;
+  #releasedPinTransitions = 0;
+  #lastPins: RealtimeActivityPin[] = [];
 
   constructor(options: RealtimeDiscoveryRunOptions) {
     this.#options = options;
@@ -1721,6 +2130,28 @@ class RealtimeDiscoveryRunner {
       options.tradeNearbyWindowMs ?? DEFAULT_TRADE_NEARBY_WINDOW_MS,
       'tradeNearbyWindowMs',
     );
+    const activityPinCount = assertNonNegativeInteger(
+      options.activityPinCount ?? DEFAULT_ACTIVITY_PIN_COUNT,
+      'activityPinCount',
+    );
+    if (activityPinCount > 0) {
+      assertPositiveInteger(
+        options.activityWindowMs ?? DEFAULT_ACTIVITY_WINDOW_MS,
+        'activityWindowMs',
+      );
+      assertPositiveInteger(
+        options.activityPinTtlMs ?? DEFAULT_ACTIVITY_PIN_TTL_MS,
+        'activityPinTtlMs',
+      );
+      assertPositiveInteger(
+        options.activityShortEpisodeMs ?? DEFAULT_ACTIVITY_SHORT_EPISODE_MS,
+        'activityShortEpisodeMs',
+      );
+      assertNonNegativeInteger(
+        options.activityMaxFutureSkewMs ?? DEFAULT_ACTIVITY_MAX_FUTURE_SKEW_MS,
+        'activityMaxFutureSkewMs',
+      );
+    }
     this.#deduper = new CandidateEventDeduper(
       options.eventCooldownMs ?? DEFAULT_EVENT_COOLDOWN_MS,
       this.#store.latestEventTimes(),
@@ -1745,6 +2176,7 @@ class RealtimeDiscoveryRunner {
     if (external?.aborted) this.#controller.abort();
     else external?.addEventListener('abort', onExternalAbort, { once: true });
     const stopPromise = this.#waitForStop();
+    let activitySummary: RealtimeActivityPinRunSummary | undefined;
     try {
       this.#recordStatus('*', 'run_started', {
         venues: this.#options.venues.map((venue) => venue.venueId),
@@ -1759,6 +2191,15 @@ class RealtimeDiscoveryRunner {
         episodePersistentMs: this.#options.episodePersistentMs ?? DEFAULT_EPISODE_PERSISTENT_MS,
         tradeNearbyWindowMs: this.#options.tradeNearbyWindowMs ?? DEFAULT_TRADE_NEARBY_WINDOW_MS,
         tradeStreamEnabled: Boolean(this.#options.tradeStream),
+        ...((this.#options.activityPinCount ?? DEFAULT_ACTIVITY_PIN_COUNT) > 0
+          ? {
+              activityPinCount: this.#options.activityPinCount,
+              activityWindowMs: this.#options.activityWindowMs ?? DEFAULT_ACTIVITY_WINDOW_MS,
+              activityPinTtlMs: this.#options.activityPinTtlMs ?? DEFAULT_ACTIVITY_PIN_TTL_MS,
+              activityShortEpisodeMs:
+                this.#options.activityShortEpisodeMs ?? DEFAULT_ACTIVITY_SHORT_EPISODE_MS,
+            }
+          : {}),
       });
       await this.#refreshSelection();
       this.#scheduleReselect();
@@ -1771,12 +2212,25 @@ class RealtimeDiscoveryRunner {
       external?.removeEventListener('abort', onExternalAbort);
       this.#tradeStreamReport = this.#options.tradeStream?.report() ?? null;
       await this.#stopAll();
+      if ((this.#options.activityPinCount ?? DEFAULT_ACTIVITY_PIN_COUNT) > 0) {
+        activitySummary = {
+          enabled: true,
+          pinLimit: this.#options.activityPinCount ?? DEFAULT_ACTIVITY_PIN_COUNT,
+          roundsWithPins: this.#roundsWithPins,
+          uniquePinnedGroups: this.#knownPinnedGroupKeys.size,
+          pinSelections: this.#pinSelections,
+          retainedTransitions: this.#retainedPinTransitions,
+          releasedTransitions: this.#releasedPinTransitions,
+          lastPins: [...this.#lastPins],
+        };
+      }
       this.#recordStatus('*', 'run_stopped', {
         selections: this.#selections,
         eventsWritten: this.#eventsWritten,
         episodeStats: this.#store.episodeStats(),
         eventEvidenceStats: this.#store.eventEvidenceStats(),
         tradeStream: this.#tradeStreamReport,
+        ...(activitySummary ? { activityPins: activitySummary } : {}),
       });
     }
     return {
@@ -1785,7 +2239,7 @@ class RealtimeDiscoveryRunner {
       selections: this.#selections,
       verifiedGroupCount: this.#selection.verifiedGroupCount,
       subscribableGroupCount: this.#selection.subscribableGroupCount,
-      selectedGroupCount: this.#selection.rotation.selectedGroupCount,
+      selectedGroupCount: this.#selection.groups.length,
       deferredGroupCount: this.#selection.deferredGroupCount,
       estimatedFullRotationMs: this.#selection.rotation.estimatedFullRotationMs,
       subscriptionsStarted: this.#subscriptionsStarted,
@@ -1800,6 +2254,7 @@ class RealtimeDiscoveryRunner {
       episodeStats: this.#store.episodeStats(),
       eventEvidenceStats: this.#store.eventEvidenceStats(),
       tradeStream: this.#tradeStreamReport,
+      ...(activitySummary ? { activityPins: activitySummary } : {}),
     };
   }
 
@@ -1862,6 +2317,22 @@ class RealtimeDiscoveryRunner {
     }
     if (this.#controller.signal.aborted || this.#stopping) return;
 
+    const activityPinCount = this.#options.activityPinCount ?? DEFAULT_ACTIVITY_PIN_COUNT;
+    let activitySnapshot: RealtimeActivitySignalSnapshot | undefined;
+    if (activityPinCount > 0 && this.#options.activityDatabase) {
+      try {
+        activitySnapshot = loadRealtimeActivitySignals(this.#options.activityDatabase, {
+          now: this.#clock(),
+          windowMs: this.#options.activityWindowMs ?? DEFAULT_ACTIVITY_WINDOW_MS,
+          pinTtlMs: this.#options.activityPinTtlMs ?? DEFAULT_ACTIVITY_PIN_TTL_MS,
+          shortEpisodeMs: this.#options.activityShortEpisodeMs ?? DEFAULT_ACTIVITY_SHORT_EPISODE_MS,
+          maxFutureSkewMs:
+            this.#options.activityMaxFutureSkewMs ?? DEFAULT_ACTIVITY_MAX_FUTURE_SKEW_MS,
+        });
+      } catch (error) {
+        this.#recordStatus('*', 'activity_pin_query_failed', { error: errorMessage(error) });
+      }
+    }
     const selection = selectRealtimeCandidates({
       venues: supported.map((host) => host.venueId),
       marketsByVenue: new Map(supported.map((host) => [host.venueId, host.markets])),
@@ -1875,11 +2346,35 @@ class RealtimeDiscoveryRunner {
       rotationOffset: this.#rotationOffset,
       rotationIntervalMs: this.#options.reselectIntervalMs ?? DEFAULT_RESELECT_INTERVAL_MS,
       ...(this.#options.feeOverrides ? { feeOverrides: this.#options.feeOverrides } : {}),
+      ...(activitySnapshot ? { activityPinCount, activitySnapshot } : {}),
     });
     if (this.#controller.signal.aborted || this.#stopping) return;
     this.#selection = selection;
     this.#rotationOffset = selection.rotation.nextOffset;
     this.#selections += 1;
+    let pinChanges: { added: string[]; retained: string[]; released: string[] } | undefined;
+    if (selection.activity) {
+      const currentKeys = new Set(selection.activity.pins.map((pin) => pin.groupKey));
+      const added: string[] = [];
+      const retained: string[] = [];
+      const released: string[] = [];
+      for (const key of currentKeys) {
+        if (this.#previousPinnedGroupKeys.has(key)) retained.push(key);
+        else added.push(key);
+      }
+      for (const key of this.#previousPinnedGroupKeys) {
+        if (!currentKeys.has(key)) released.push(key);
+      }
+      this.#roundsWithPins += currentKeys.size > 0 ? 1 : 0;
+      this.#pinSelections += currentKeys.size;
+      this.#retainedPinTransitions += retained.length;
+      this.#releasedPinTransitions += released.length;
+      for (const key of currentKeys) this.#knownPinnedGroupKeys.add(key);
+      this.#previousPinnedGroupKeys.clear();
+      for (const key of currentKeys) this.#previousPinnedGroupKeys.add(key);
+      this.#lastPins = [...selection.activity.pins];
+      pinChanges = { added, retained, released };
+    }
     this.#selectionRounds.push({
       round: this.#selections,
       selectedGroupCount: selection.groups.length,
@@ -1891,6 +2386,7 @@ class RealtimeDiscoveryRunner {
       nextRotationOffset: selection.rotation.nextOffset,
       estimatedFullRotationMs: selection.rotation.estimatedFullRotationMs,
       selectionReason: selection.selectionReason,
+      ...(selection.activity ? { activity: selection.activity } : {}),
     });
     const activeDirectionKeys = new Set<string>();
     for (const group of selection.groups) {
@@ -1954,6 +2450,7 @@ class RealtimeDiscoveryRunner {
       deferredGroupKeys: selection.deferredGroupKeys,
       selectionReason: selection.selectionReason,
       rotation: selection.rotation,
+      ...(selection.activity ? { activity: selection.activity, pinChanges } : {}),
     });
 
     const hostsByVenue = new Map(supported.map((host) => [host.venueId, host]));
@@ -1987,6 +2484,7 @@ class RealtimeDiscoveryRunner {
       estimatedFullRotationMs: selection.rotation.estimatedFullRotationMs,
       tradeStream: tradeSync,
       tradeStreamReport: this.#compactTradeStreamReport(),
+      ...(selection.activity ? { activity: selection.activity, pinChanges } : {}),
     });
     this.#scheduleEvaluation();
   }

@@ -2,6 +2,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { Decimal } from '@arb/core';
 import { createCexAdapter, createPublicRuntime } from '@arb/venues-cex';
 import {
+  DEFAULT_ACTIVITY_PIN_COUNT,
+  DEFAULT_ACTIVITY_PIN_TTL_MS,
+  DEFAULT_ACTIVITY_SHORT_EPISODE_MS,
+  DEFAULT_ACTIVITY_WINDOW_MS,
   DEFAULT_DEPTH,
   DEFAULT_EPISODE_GAP_MS,
   DEFAULT_EPISODE_PERSISTENT_MS,
@@ -134,6 +138,10 @@ async function main(): Promise<void> {
   --trade-first-batch-timeout-ms 20000  First public trade batch timeout; timeout = UNKNOWN
   --min-net-bps 0                 Minimum simulated 5 USDT net bps
   --taker-fee-bps ''              Per-venue taker fee bps, e.g. gateio=2.97,bitget=2
+  --activity-pin-count 0          Bounded activity-pin residency slots (0 keeps v3 rotation)
+  --activity-window-ms 180000     Window for real WS trade activity counts
+  --activity-pin-ttl-ms 240000    Residency TTL after the last real WS trade
+  --activity-short-episode-ms 30000  Short-episode bonus threshold
   --depth 20                      WebSocket book depth
   --rps 2                         Public REST requests/second
   --duration-ms 0                 Run time; 0 means until SIGINT
@@ -176,6 +184,14 @@ async function main(): Promise<void> {
   const tradeReconnectMinMs = integerArg('--trade-reconnect-min-ms', 1_000, 10);
   const tradeReconnectMaxMs = integerArg('--trade-reconnect-max-ms', 30_000, tradeReconnectMinMs);
   const takerFeeOverrides = feeOverrideArg(arg('--taker-fee-bps', ''));
+  const activityPinCount = integerArg('--activity-pin-count', DEFAULT_ACTIVITY_PIN_COUNT, 0);
+  const activityWindowMs = integerArg('--activity-window-ms', DEFAULT_ACTIVITY_WINDOW_MS, 1);
+  const activityPinTtlMs = integerArg('--activity-pin-ttl-ms', DEFAULT_ACTIVITY_PIN_TTL_MS, 1);
+  const activityShortEpisodeMs = integerArg(
+    '--activity-short-episode-ms',
+    DEFAULT_ACTIVITY_SHORT_EPISODE_MS,
+    1,
+  );
   const depth = integerArg('--depth', DEFAULT_DEPTH, 1);
   const rps = integerArg('--rps', 2, 1);
   const durationMs = integerArg('--duration-ms', 0, 0);
@@ -308,11 +324,24 @@ async function main(): Promise<void> {
       dbPath,
       jsonlPath,
       proxyUrl,
+      ...(activityPinCount > 0
+        ? {
+            activityPinCount,
+            activityWindowMs,
+            activityPinTtlMs,
+            activityShortEpisodeMs,
+          }
+        : {}),
     });
 
     const summary = await runRealtimeCandidateDiscovery({
       venues: hosts,
       store,
+      activityDatabase: database,
+      activityPinCount,
+      activityWindowMs,
+      activityPinTtlMs,
+      activityShortEpisodeMs,
       topPerVenue,
       maxTotalSubscriptions: maxTotal,
       minVolumeUsd,
