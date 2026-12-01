@@ -3,6 +3,8 @@ import { Decimal } from '@arb/core';
 import { createCexAdapter, createPublicRuntime } from '@arb/venues-cex';
 import {
   DEFAULT_DEPTH,
+  DEFAULT_EPISODE_GAP_MS,
+  DEFAULT_EPISODE_PERSISTENT_MS,
   DEFAULT_EVALUATION_THROTTLE_MS,
   DEFAULT_EVENT_COOLDOWN_MS,
   DEFAULT_MAX_BOOK_AGE_MS,
@@ -14,6 +16,7 @@ import {
   DEFAULT_REALTIME_JSONL_PATH,
   DEFAULT_RESELECT_INTERVAL_MS,
   DEFAULT_TOP_PER_VENUE,
+  DEFAULT_TRADE_NEARBY_WINDOW_MS,
   REALTIME_WS_VENUE_IDS,
   RealtimeCandidateStore,
   ensureRealtimeCandidateDirectories,
@@ -21,6 +24,8 @@ import {
   type RealtimeDiscoveryAdapter,
   type RealtimeHostVenue,
 } from './lib/realtime-candidate-discovery.js';
+import { PublicTradeStore } from './lib/public-trade-capture.js';
+import { RealtimeTradeStreamManager } from './lib/realtime-trade-stream.js';
 
 function arg(name: string, fallback: string): string {
   const index = process.argv.indexOf(name);
@@ -122,7 +127,11 @@ async function main(): Promise<void> {
   --eval-ms 1000                  Event-driven evaluation throttle
   --max-pair-skew-ms 1500         Max receivedAt skew for a book pair
   --max-book-age-ms 5000          Max local book age at evaluation
-  --cooldown-ms 3000              Per identity+direction event cooldown
+  --cooldown-ms 0                 Storage de-duplication window only
+  --episode-gap-ms 10000          Data-gap bound before episode continuity is UNKNOWN
+  --episode-persistent-ms 30000   Duration threshold for transient vs persistent reporting
+  --trade-nearby-window-ms 2000   +/- window for persisted nearby trade context
+  --trade-first-batch-timeout-ms 20000  First public trade batch timeout; timeout = UNKNOWN
   --min-net-bps 0                 Minimum simulated 5 USDT net bps
   --taker-fee-bps ''              Per-venue taker fee bps, e.g. gateio=2.97,bitget=2
   --depth 20                      WebSocket book depth
@@ -152,6 +161,20 @@ async function main(): Promise<void> {
   const maxBookAgeMs = integerArg('--max-book-age-ms', DEFAULT_MAX_BOOK_AGE_MS, 0);
   const cooldownMs = integerArg('--cooldown-ms', DEFAULT_EVENT_COOLDOWN_MS, 0);
   const minNetBps = decimalArg('--min-net-bps', '0');
+  const episodeGapMs = integerArg('--episode-gap-ms', DEFAULT_EPISODE_GAP_MS, 0);
+  const episodePersistentMs = integerArg(
+    '--episode-persistent-ms',
+    DEFAULT_EPISODE_PERSISTENT_MS,
+    1,
+  );
+  const tradeNearbyWindowMs = integerArg(
+    '--trade-nearby-window-ms',
+    DEFAULT_TRADE_NEARBY_WINDOW_MS,
+    1,
+  );
+  const tradeFirstBatchTimeoutMs = integerArg('--trade-first-batch-timeout-ms', 20_000, 1);
+  const tradeReconnectMinMs = integerArg('--trade-reconnect-min-ms', 1_000, 10);
+  const tradeReconnectMaxMs = integerArg('--trade-reconnect-max-ms', 30_000, tradeReconnectMinMs);
   const takerFeeOverrides = feeOverrideArg(arg('--taker-fee-bps', ''));
   const depth = integerArg('--depth', DEFAULT_DEPTH, 1);
   const rps = integerArg('--rps', 2, 1);
@@ -170,6 +193,19 @@ async function main(): Promise<void> {
   database.exec('PRAGMA synchronous = NORMAL;');
   database.exec('PRAGMA busy_timeout = 5000;');
   const store = new RealtimeCandidateStore({ database, jsonlPath });
+  const publicTradeStore = new PublicTradeStore({
+    database,
+    sessionId: store.sessionId,
+  });
+  const tradeStream = new RealtimeTradeStreamManager({
+    database,
+    store: publicTradeStore,
+    proxyUrl,
+    firstBatchTimeoutMs: tradeFirstBatchTimeoutMs,
+    reconnectMinMs: tradeReconnectMinMs,
+    reconnectMaxMs: tradeReconnectMaxMs,
+    log,
+  });
   let restSuccesses = 0;
   let restFailures = 0;
   const adapters = new Map<string, ReturnType<typeof createCexAdapter>>();
@@ -258,6 +294,12 @@ async function main(): Promise<void> {
       maxPairSkewMs,
       maxBookAgeMs,
       cooldownMs,
+      episodeGapMs,
+      episodePersistentMs,
+      tradeNearbyWindowMs,
+      tradeFirstBatchTimeoutMs,
+      tradeReconnectMinMs,
+      tradeReconnectMaxMs,
       minNetBps,
       takerFeeBps: Object.fromEntries(
         Object.entries(takerFeeOverrides).map(([venueId, fee]) => [venueId, fee.toFixed()]),
@@ -283,6 +325,10 @@ async function main(): Promise<void> {
       maxPairSkewMs,
       maxBookAgeMs,
       eventCooldownMs: cooldownMs,
+      episodeGapMs,
+      episodePersistentMs,
+      tradeNearbyWindowMs,
+      tradeStream,
       depth,
       durationMs,
       signal: stopping.signal,
@@ -293,6 +339,8 @@ async function main(): Promise<void> {
       event: 'realtime_discovery_stopped',
       ...summary,
       database: store.stats(),
+      publicTrades: publicTradeStore.stats(),
+      tradeDatabase: tradeStream.databaseSummary(),
       restSuccesses,
       restFailures,
     });

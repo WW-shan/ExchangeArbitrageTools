@@ -13,7 +13,9 @@ import {
   CandidateEventDeduper,
   RealtimeCandidateStore,
   REALTIME_PRIORITY_BASES,
+  SpreadEpisodeTracker,
   buildRealtimeCandidateEvent,
+  episodeDirectionKey,
   executableStateFingerprint,
   selectRealtimeCandidates,
   type RealtimeBook,
@@ -343,6 +345,185 @@ describe('fixed 5 USDT L2 event', () => {
   });
 });
 
+function episodeFixture() {
+  const fixture = holdEventFixture();
+  const eventResult = buildRealtimeCandidateEvent({
+    ...fixture,
+    buyBook: realtimeBook('gateio', 'HOLDSTATION/USDT', 11_000, 10_900),
+    sellBook: realtimeBook('bitget', 'HOLD/USDT', 10_900, 10_800),
+    detectedAt: 12_000,
+    maxPairSkewMs: 500,
+    maxBookAgeMs: 2_000,
+  });
+  if (!eventResult.ok) throw new Error(eventResult.reason);
+  const directionKey = episodeDirectionKey(
+    fixture.group.identityKey,
+    fixture.buyMarket.venueId,
+    fixture.buyMarket.exchangeSymbol,
+    fixture.sellMarket.venueId,
+    fixture.sellMarket.exchangeSymbol,
+  );
+  return { ...fixture, event: eventResult.event, directionKey };
+}
+
+describe('spread episode lifecycle', () => {
+  it('keeps short gaps open, closes long gaps as UNKNOWN_DUE_TO_GAP, and rotates out explicitly', () => {
+    const fixture = episodeFixture();
+    const tracker = new SpreadEpisodeTracker({
+      sessionId: 'episode-session',
+      gapMs: 10_000,
+      persistentMs: 30_000,
+    });
+    tracker.observeQualifying({
+      ...fixture,
+      directionKey: fixture.directionKey,
+      identityKey: fixture.group.identityKey,
+      base: fixture.group.base,
+      buyVenueId: fixture.buyMarket.venueId,
+      buySymbol: fixture.buyMarket.exchangeSymbol,
+      sellVenueId: fixture.sellMarket.venueId,
+      sellSymbol: fixture.sellMarket.exchangeSymbol,
+      event: fixture.event,
+      observedAt: 12_000,
+      reverseNetBps: null,
+      reverseExecutableSeen: false,
+      tradeEvidence: 'UNKNOWN',
+    });
+    expect(tracker.markGap(fixture.directionKey, 17_000)).toBeNull();
+    expect(tracker.getEpisode(fixture.directionKey)?.state).toBe('OPEN');
+    const gapClosed = tracker.markGap(fixture.directionKey, 22_001);
+    expect(gapClosed).toMatchObject({
+      state: 'UNKNOWN_DUE_TO_GAP',
+      closeReason: 'DATA_GAP',
+    });
+
+    tracker.observeQualifying({
+      ...fixture,
+      directionKey: fixture.directionKey,
+      identityKey: fixture.group.identityKey,
+      base: fixture.group.base,
+      buyVenueId: fixture.buyMarket.venueId,
+      buySymbol: fixture.buyMarket.exchangeSymbol,
+      sellVenueId: fixture.sellMarket.venueId,
+      sellSymbol: fixture.sellMarket.exchangeSymbol,
+      event: fixture.event,
+      observedAt: 30_000,
+      reverseNetBps: null,
+      reverseExecutableSeen: false,
+      tradeEvidence: 'ONE_SIDE',
+    });
+    const rotated = tracker.rotateOutExcept(new Set());
+    expect(rotated[0]).toMatchObject({ state: 'ROTATED_OUT', closeReason: 'ROTATION' });
+  });
+
+  it('keeps reverse evidence UNKNOWN until a genuinely executable reverse is supplied', () => {
+    const fixture = episodeFixture();
+    const tracker = new SpreadEpisodeTracker({
+      sessionId: 'reverse-session',
+      gapMs: 10_000,
+      persistentMs: 30_000,
+    });
+    const first = tracker.observeQualifying({
+      ...fixture,
+      directionKey: fixture.directionKey,
+      identityKey: fixture.group.identityKey,
+      base: fixture.group.base,
+      buyVenueId: fixture.buyMarket.venueId,
+      buySymbol: fixture.buyMarket.exchangeSymbol,
+      sellVenueId: fixture.sellMarket.venueId,
+      sellSymbol: fixture.sellMarket.exchangeSymbol,
+      event: fixture.event,
+      observedAt: 12_000,
+      reverseNetBps: null,
+      reverseExecutableSeen: false,
+      tradeEvidence: 'BOTH_SIDES',
+    });
+    expect(first.episode.reverseNetBps).toBeNull();
+    expect(first.episode.reverseExecutableSeen).toBe(false);
+    const second = tracker.observeQualifying({
+      ...fixture,
+      directionKey: fixture.directionKey,
+      identityKey: fixture.group.identityKey,
+      base: fixture.group.base,
+      buyVenueId: fixture.buyMarket.venueId,
+      buySymbol: fixture.buyMarket.exchangeSymbol,
+      sellVenueId: fixture.sellMarket.venueId,
+      sellSymbol: fixture.sellMarket.exchangeSymbol,
+      event: fixture.event,
+      observedAt: 13_000,
+      reverseNetBps: new Decimal('12'),
+      reverseExecutableSeen: true,
+      tradeEvidence: 'BOTH_SIDES',
+    });
+    expect(second.episode.reverseNetBps).toBe('12');
+    expect(second.episode.reverseExecutableSeen).toBe(true);
+    expect(second.episode.reverseObservedAt).toBe(13_000);
+  });
+
+  it('counts model PnL once per distinct economics fingerprint', () => {
+    const fixture = episodeFixture();
+    const tracker = new SpreadEpisodeTracker({
+      sessionId: 'pnl-session',
+      gapMs: 10_000,
+      persistentMs: 30_000,
+    });
+    const input = {
+      ...fixture,
+      directionKey: fixture.directionKey,
+      identityKey: fixture.group.identityKey,
+      base: fixture.group.base,
+      buyVenueId: fixture.buyMarket.venueId,
+      buySymbol: fixture.buyMarket.exchangeSymbol,
+      sellVenueId: fixture.sellMarket.venueId,
+      sellSymbol: fixture.sellMarket.exchangeSymbol,
+      observedAt: 12_000,
+      reverseNetBps: null,
+      reverseExecutableSeen: false,
+      tradeEvidence: 'BOTH_SIDES' as const,
+    };
+    const first = tracker.observeQualifying({ ...input, event: fixture.event });
+    const duplicate = tracker.observeQualifying({
+      ...input,
+      event: fixture.event,
+      observedAt: 13_000,
+    });
+    expect(first.accountingPnlUsd).toBe(fixture.event.pnlUsd);
+    expect(duplicate.accountingPnlUsd).toBe('0');
+    expect(duplicate.episode.uniqueEconomicsFingerprintCount).toBe(1);
+    expect(duplicate.episode.countedPnlUsd).toBe(fixture.event.pnlUsd);
+
+    const changedResult = buildRealtimeCandidateEvent({
+      group: fixture.group,
+      buyMarket: fixture.buyMarket,
+      sellMarket: fixture.sellMarket,
+      buyBook: realtimeBook('gateio', 'HOLDSTATION/USDT', 13_000, 12_900, '1.101', '1.001'),
+      sellBook: realtimeBook('bitget', 'HOLD/USDT', 13_000, 12_900),
+      currenciesByVenue: fixture.currenciesByVenue,
+      detectedAt: 13_500,
+      maxPairSkewMs: 500,
+      maxBookAgeMs: 2_000,
+    });
+    if (!changedResult.ok) throw new Error(changedResult.reason);
+    const changed = tracker.observeQualifying({
+      ...input,
+      event: changedResult.event,
+      observedAt: 13_500,
+    });
+    expect(changed.newEconomics).toBe(true);
+    expect(changed.accountingPnlUsd).not.toBe('0');
+    expect(changed.episode.uniqueEconomicsFingerprintCount).toBe(2);
+
+    const repeated = tracker.observeQualifying({
+      ...input,
+      event: fixture.event,
+      observedAt: 14_000,
+    });
+    expect(repeated.newEconomics).toBe(false);
+    expect(repeated.accountingPnlUsd).toBe('0');
+    expect(repeated.episode.uniqueEconomicsFingerprintCount).toBe(2);
+  });
+});
+
 describe('event deduplication', () => {
   it('suppresses repeated identity+direction updates until the cooldown expires', () => {
     const deduper = new CandidateEventDeduper(3_000);
@@ -406,6 +587,46 @@ describe('realtime persistence', () => {
         status: 'ws_unsupported',
       });
       expect(store.stats().unsupportedVenues).toBe(1);
+
+      store.recordEpisode({
+        episodeId: 'episode-1',
+        sessionId: 'session-1',
+        identityKey: `bsc:${HOLD_ADDRESS}`,
+        directionKey: 'direction-1',
+        base: 'HOLD',
+        buyVenueId: 'bitget',
+        buySymbol: 'HOLD/USDT',
+        sellVenueId: 'gateio',
+        sellSymbol: 'HOLDSTATION/USDT',
+        state: 'OPEN',
+        closeReason: null,
+        startedAt: 1_000,
+        lastObservedAt: 2_000,
+        endedAt: null,
+        durationMs: 1_000,
+        observations: 2,
+        maxNetBps: '12',
+        currentNetBps: '10',
+        uniqueEconomicsFingerprintCount: 1,
+        economicsFingerprints: ['buy|sell|12|5'],
+        countedPnlUsd: '0.005',
+        tradeEvidence: 'BOTH_SIDES',
+        reverseNetBps: '3',
+        reverseExecutableSeen: true,
+        reverseObservedAt: 2_000,
+        transient: true,
+      });
+      expect(store.episodeStats()).toMatchObject({
+        total: 1,
+        byState: { OPEN: 1, CLOSED: 0, UNKNOWN_DUE_TO_GAP: 0, ROTATED_OUT: 0 },
+        reverseExecutableEpisodes: 1,
+        withBothSidesTradeEvidence: 1,
+      });
+      const episodeJsonl = readFileSync(jsonlPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line)) as Array<Record<string, unknown>>;
+      expect(episodeJsonl.some((row) => row.recordType === 'spread_episode')).toBe(true);
     } finally {
       database.close();
     }

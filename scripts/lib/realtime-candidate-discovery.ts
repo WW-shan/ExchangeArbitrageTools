@@ -14,6 +14,13 @@ import {
   type TransferVerdict,
 } from '@arb/core';
 import { simulateWalkTrade, type TickBook } from './tick-backtest.js';
+import type {
+  MarketTradeEvidence,
+  RealtimeTradeStreamManager,
+  TradeEvidenceClass,
+  TradeStreamGroup,
+  TradeStreamReport,
+} from './realtime-trade-stream.js';
 
 export const REALTIME_WS_VENUE_IDS = ['gateio', 'bitget', 'kucoin'] as const;
 export const REALTIME_PRIORITY_BASES: readonly string[] = [];
@@ -24,7 +31,10 @@ export const DEFAULT_ROTATION_START = 0;
 export const DEFAULT_EVALUATION_THROTTLE_MS = 1_000;
 export const DEFAULT_MAX_PAIR_SKEW_MS = 1_500;
 export const DEFAULT_MAX_BOOK_AGE_MS = 5_000;
-export const DEFAULT_EVENT_COOLDOWN_MS = 3_000;
+export const DEFAULT_EVENT_COOLDOWN_MS = 0;
+export const DEFAULT_EPISODE_GAP_MS = 10_000;
+export const DEFAULT_EPISODE_PERSISTENT_MS = 30_000;
+export const DEFAULT_TRADE_NEARBY_WINDOW_MS = 2_000;
 export const DEFAULT_MIN_VOLUME_USD = new Decimal(1_000);
 export const DEFAULT_MAX_VOLUME_USD = new Decimal(20_000_000);
 export const DEFAULT_DEPTH = 20;
@@ -177,6 +187,76 @@ export interface RealtimeCandidateEvent {
   sellAsks: BookLevelTuple[];
   dataSource: 'websocket_l2';
   researchOnly: true;
+  episodeId?: string;
+  episodeState?: SpreadEpisodeState;
+  episodeDurationMs?: number;
+  episodeTransient?: boolean;
+  episodeObservations?: number;
+  uniqueEconomicsFingerprintCount?: number;
+  economicsFingerprint?: string;
+  accountingPnlUsd?: string;
+  reverseNetBps?: string | null;
+  reverseExecutableSeen?: boolean;
+  tradeEvidence?: TradeEvidenceClass;
+  buySameSecondTradeCount?: number;
+  buyNearbyTradeCount?: number;
+  sellSameSecondTradeCount?: number;
+  sellNearbyTradeCount?: number;
+  researchPriorityClass?: string;
+}
+
+export type SpreadEpisodeState = 'OPEN' | 'CLOSED' | 'UNKNOWN_DUE_TO_GAP' | 'ROTATED_OUT';
+export type SpreadEpisodeCloseReason =
+  'BELOW_MIN_NET' | 'REVERSE_EXECUTABLE' | 'DATA_GAP' | 'ROTATION';
+
+export interface SpreadEpisodeRecord {
+  episodeId: string;
+  sessionId: string;
+  identityKey: string;
+  directionKey: string;
+  base: string;
+  buyVenueId: string;
+  buySymbol: string;
+  sellVenueId: string;
+  sellSymbol: string;
+  state: SpreadEpisodeState;
+  closeReason: SpreadEpisodeCloseReason | null;
+  startedAt: number;
+  lastObservedAt: number;
+  endedAt: number | null;
+  durationMs: number;
+  observations: number;
+  maxNetBps: string;
+  currentNetBps: string;
+  uniqueEconomicsFingerprintCount: number;
+  economicsFingerprints: string[];
+  countedPnlUsd: string;
+  tradeEvidence: TradeEvidenceClass;
+  reverseNetBps: string | null;
+  reverseExecutableSeen: boolean;
+  reverseObservedAt: number | null;
+  transient: boolean;
+}
+
+export interface SpreadEpisodeObservationInput {
+  directionKey: string;
+  identityKey: string;
+  base: string;
+  buyVenueId: string;
+  buySymbol: string;
+  sellVenueId: string;
+  sellSymbol: string;
+  event: RealtimeCandidateEvent;
+  observedAt: number;
+  reverseNetBps: Decimal | null;
+  reverseExecutableSeen: boolean;
+  tradeEvidence: TradeEvidenceClass;
+}
+
+export interface SpreadEpisodeObservationResult {
+  episode: SpreadEpisodeRecord;
+  accountingPnlUsd: string;
+  newEconomics: boolean;
 }
 
 export interface BuildRealtimeCandidateEventInput {
@@ -244,6 +324,25 @@ export interface RealtimeCandidateStoreStats {
   statusesWritten: number;
   unsupportedVenues: number;
   lastEventAt: number | null;
+  episodesWritten: number;
+}
+
+export interface RealtimeEpisodeStats {
+  total: number;
+  byState: Record<SpreadEpisodeState, number>;
+  transient: number;
+  persistent: number;
+  reverseExecutableEpisodes: number;
+  withBothSidesTradeEvidence: number;
+  withOneSideTradeEvidence: number;
+  withNoTradeEvidence: number;
+  withUnknownTradeEvidence: number;
+}
+
+export interface RealtimeEventEvidenceStats {
+  total: number;
+  byEvidence: Record<TradeEvidenceClass, number>;
+  byPriorityClass: Record<string, number>;
 }
 
 export const REALTIME_CANDIDATE_SCHEMA = `
@@ -297,6 +396,41 @@ export const REALTIME_CANDIDATE_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS realtime_discovery_status_session_idx
     ON realtime_discovery_status(session_id, observed_at);
+  CREATE TABLE IF NOT EXISTS realtime_spread_episodes (
+    episode_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    identity_key TEXT NOT NULL,
+    direction_key TEXT NOT NULL,
+    base TEXT NOT NULL,
+    buy_venue_id TEXT NOT NULL,
+    buy_symbol TEXT NOT NULL,
+    sell_venue_id TEXT NOT NULL,
+    sell_symbol TEXT NOT NULL,
+    state TEXT NOT NULL,
+    close_reason TEXT,
+    started_at INTEGER NOT NULL,
+    last_observed_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    duration_ms INTEGER NOT NULL,
+    observations INTEGER NOT NULL,
+    max_net_bps TEXT NOT NULL,
+    current_net_bps TEXT NOT NULL,
+    unique_economics_fingerprint_count INTEGER NOT NULL,
+    economics_fingerprints_json TEXT NOT NULL,
+    counted_pnl_usd TEXT NOT NULL,
+    trade_evidence TEXT NOT NULL,
+    reverse_net_bps TEXT,
+    reverse_executable_seen INTEGER NOT NULL,
+    reverse_observed_at INTEGER,
+    transient INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS realtime_spread_episodes_session_idx
+    ON realtime_spread_episodes(session_id, state, last_observed_at);
+  CREATE INDEX IF NOT EXISTS realtime_spread_episodes_identity_idx
+    ON realtime_spread_episodes(identity_key, started_at);
 `;
 
 function assertPositiveInteger(value: number, label: string): number {
@@ -888,6 +1022,217 @@ export function executableStateFingerprint(state: {
   ].join('|');
 }
 
+export function episodeDirectionKey(
+  identityKey: string,
+  buyVenueId: string,
+  buySymbol: string,
+  sellVenueId: string,
+  sellSymbol: string,
+): string {
+  return `${identityKey}|${buyVenueId}:${buySymbol}->${sellVenueId}:${sellSymbol}`;
+}
+
+interface EpisodeWorkState extends SpreadEpisodeRecord {
+  fingerprints: Set<string>;
+}
+
+export class SpreadEpisodeTracker {
+  readonly #sessionId: string;
+  readonly #persistentMs: number;
+  readonly #gapMs: number;
+  readonly #onChange: ((episode: SpreadEpisodeRecord) => void) | undefined;
+  readonly #open = new Map<string, EpisodeWorkState>();
+
+  constructor(options: {
+    sessionId: string;
+    persistentMs?: number;
+    gapMs?: number;
+    onChange?: (episode: SpreadEpisodeRecord) => void;
+  }) {
+    this.#sessionId = options.sessionId;
+    this.#persistentMs = assertPositiveInteger(
+      options.persistentMs ?? DEFAULT_EPISODE_PERSISTENT_MS,
+      'episodePersistentMs',
+    );
+    this.#gapMs = assertNonNegativeInteger(options.gapMs ?? DEFAULT_EPISODE_GAP_MS, 'episodeGapMs');
+    this.#onChange = options.onChange;
+  }
+
+  observeQualifying(input: SpreadEpisodeObservationInput): SpreadEpisodeObservationResult {
+    const observedAt = positiveTimestamp(input.observedAt, 'episode observedAt');
+    const fingerprint = executableStateFingerprint(input.event);
+    let episode = this.#open.get(input.directionKey);
+    const isNew = episode === undefined;
+    if (!episode) {
+      episode = {
+        episodeId: randomUUID(),
+        sessionId: this.#sessionId,
+        identityKey: input.identityKey,
+        directionKey: input.directionKey,
+        base: input.base,
+        buyVenueId: input.buyVenueId,
+        buySymbol: input.buySymbol,
+        sellVenueId: input.sellVenueId,
+        sellSymbol: input.sellSymbol,
+        state: 'OPEN',
+        closeReason: null,
+        startedAt: observedAt,
+        lastObservedAt: observedAt,
+        endedAt: null,
+        durationMs: 0,
+        observations: 0,
+        maxNetBps: input.event.netBps,
+        currentNetBps: input.event.netBps,
+        uniqueEconomicsFingerprintCount: 0,
+        economicsFingerprints: [],
+        countedPnlUsd: '0',
+        tradeEvidence: input.tradeEvidence,
+        reverseNetBps: input.reverseNetBps?.toFixed() ?? null,
+        reverseExecutableSeen: input.reverseExecutableSeen,
+        reverseObservedAt: input.reverseExecutableSeen ? observedAt : null,
+        transient: true,
+        fingerprints: new Set<string>(),
+      };
+      this.#open.set(input.directionKey, episode);
+    }
+    const newEconomics = !episode.fingerprints.has(fingerprint);
+    if (newEconomics) {
+      episode.fingerprints.add(fingerprint);
+      episode.countedPnlUsd = new Decimal(episode.countedPnlUsd).plus(input.event.pnlUsd).toFixed();
+    }
+    const net = new Decimal(input.event.netBps);
+    episode.lastObservedAt = observedAt;
+    episode.durationMs = Math.max(0, observedAt - episode.startedAt);
+    episode.observations += 1;
+    episode.currentNetBps = input.event.netBps;
+    if (net.gt(episode.maxNetBps)) episode.maxNetBps = input.event.netBps;
+    episode.uniqueEconomicsFingerprintCount = episode.fingerprints.size;
+    episode.economicsFingerprints = [...episode.fingerprints].sort();
+    episode.tradeEvidence = input.tradeEvidence;
+    if (input.reverseNetBps !== null) episode.reverseNetBps = input.reverseNetBps.toFixed();
+    if (input.reverseExecutableSeen) {
+      episode.reverseExecutableSeen = true;
+      episode.reverseObservedAt = observedAt;
+    }
+    episode.transient = episode.durationMs < this.#persistentMs;
+    const record = this.#record(episode);
+    this.#onChange?.(record);
+    return {
+      episode: record,
+      accountingPnlUsd: newEconomics ? input.event.pnlUsd : '0',
+      newEconomics,
+    };
+  }
+
+  observeNonQualifying(
+    directionKey: string,
+    observedAt: number,
+    currentNetBps?: string,
+    reason: SpreadEpisodeCloseReason = 'BELOW_MIN_NET',
+  ): SpreadEpisodeRecord | null {
+    const episode = this.#open.get(directionKey);
+    if (!episode) return null;
+    return this.#close(
+      episode,
+      'CLOSED',
+      reason,
+      observedAt,
+      currentNetBps ?? episode.currentNetBps,
+    );
+  }
+
+  /** A short data gap leaves the episode open; only a gap beyond the bound closes it. */
+  markGap(directionKey: string, observedAt: number): SpreadEpisodeRecord | null {
+    const episode = this.#open.get(directionKey);
+    if (!episode) return null;
+    if (observedAt - episode.lastObservedAt < this.#gapMs) return null;
+    return this.#close(
+      episode,
+      'UNKNOWN_DUE_TO_GAP',
+      'DATA_GAP',
+      episode.lastObservedAt,
+      episode.currentNetBps,
+    );
+  }
+
+  rotateOutExcept(activeDirectionKeys: ReadonlySet<string>): SpreadEpisodeRecord[] {
+    const closed: SpreadEpisodeRecord[] = [];
+    for (const [directionKey, episode] of [...this.#open.entries()]) {
+      if (activeDirectionKeys.has(directionKey)) continue;
+      closed.push(
+        this.#close(
+          episode,
+          'ROTATED_OUT',
+          'ROTATION',
+          episode.lastObservedAt,
+          episode.currentNetBps,
+        ),
+      );
+    }
+    return closed;
+  }
+
+  getEpisode(directionKey: string): SpreadEpisodeRecord | null {
+    const episode = this.#open.get(directionKey);
+    return episode ? this.#record(episode) : null;
+  }
+
+  openEpisodes(): SpreadEpisodeRecord[] {
+    return [...this.#open.values()].map((episode) => this.#record(episode));
+  }
+
+  #close(
+    episode: EpisodeWorkState,
+    state: SpreadEpisodeState,
+    reason: SpreadEpisodeCloseReason,
+    endedAt: number,
+    currentNetBps: string,
+  ): SpreadEpisodeRecord {
+    episode.state = state;
+    episode.closeReason = reason;
+    episode.endedAt = endedAt;
+    episode.lastObservedAt = Math.max(episode.lastObservedAt, endedAt);
+    episode.durationMs = Math.max(0, endedAt - episode.startedAt);
+    episode.currentNetBps = currentNetBps;
+    episode.transient = episode.durationMs < this.#persistentMs;
+    const record = this.#record(episode);
+    this.#open.delete(episode.directionKey);
+    this.#onChange?.(record);
+    return record;
+  }
+
+  #record(episode: EpisodeWorkState): SpreadEpisodeRecord {
+    return {
+      episodeId: episode.episodeId,
+      sessionId: episode.sessionId,
+      identityKey: episode.identityKey,
+      directionKey: episode.directionKey,
+      base: episode.base,
+      buyVenueId: episode.buyVenueId,
+      buySymbol: episode.buySymbol,
+      sellVenueId: episode.sellVenueId,
+      sellSymbol: episode.sellSymbol,
+      state: episode.state,
+      closeReason: episode.closeReason,
+      startedAt: episode.startedAt,
+      lastObservedAt: episode.lastObservedAt,
+      endedAt: episode.endedAt,
+      durationMs: episode.durationMs,
+      observations: episode.observations,
+      maxNetBps: episode.maxNetBps,
+      currentNetBps: episode.currentNetBps,
+      uniqueEconomicsFingerprintCount: episode.uniqueEconomicsFingerprintCount,
+      economicsFingerprints: [...episode.economicsFingerprints],
+      countedPnlUsd: episode.countedPnlUsd,
+      tradeEvidence: episode.tradeEvidence,
+      reverseNetBps: episode.reverseNetBps,
+      reverseExecutableSeen: episode.reverseExecutableSeen,
+      reverseObservedAt: episode.reverseObservedAt,
+      transient: episode.transient,
+    };
+  }
+}
+
 export class CandidateEventDeduper {
   readonly #cooldownMs: number;
   readonly #lastEmittedAt: Map<string, number>;
@@ -921,9 +1266,11 @@ export class RealtimeCandidateStore {
   readonly #clock: () => number;
   readonly #insertEvent: ReturnType<DatabaseSync['prepare']>;
   readonly #insertStatus: ReturnType<DatabaseSync['prepare']>;
+  readonly #upsertEpisode: ReturnType<DatabaseSync['prepare']>;
   readonly #reportedUnsupported = new Set<string>();
   #eventsWritten = 0;
   #statusesWritten = 0;
+  #episodesWritten = 0;
   #lastEventAt: number | null = null;
 
   constructor(options: RealtimeCandidateStoreOptions) {
@@ -947,6 +1294,36 @@ export class RealtimeCandidateStore {
       INSERT INTO realtime_discovery_status(
         session_id, venue_id, status, observed_at, message, details_json, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.#upsertEpisode = this.#database.prepare(`
+      INSERT INTO realtime_spread_episodes(
+        episode_id, session_id, identity_key, direction_key, base,
+        buy_venue_id, buy_symbol, sell_venue_id, sell_symbol,
+        state, close_reason, started_at, last_observed_at, ended_at, duration_ms,
+        observations, max_net_bps, current_net_bps,
+        unique_economics_fingerprint_count, economics_fingerprints_json, counted_pnl_usd, trade_evidence,
+        reverse_net_bps, reverse_executable_seen, reverse_observed_at, transient,
+        payload_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(episode_id) DO UPDATE SET
+        state = excluded.state,
+        close_reason = excluded.close_reason,
+        last_observed_at = excluded.last_observed_at,
+        ended_at = excluded.ended_at,
+        duration_ms = excluded.duration_ms,
+        observations = excluded.observations,
+        max_net_bps = excluded.max_net_bps,
+        current_net_bps = excluded.current_net_bps,
+        unique_economics_fingerprint_count = excluded.unique_economics_fingerprint_count,
+        economics_fingerprints_json = excluded.economics_fingerprints_json,
+        counted_pnl_usd = excluded.counted_pnl_usd,
+        trade_evidence = excluded.trade_evidence,
+        reverse_net_bps = excluded.reverse_net_bps,
+        reverse_executable_seen = excluded.reverse_executable_seen,
+        reverse_observed_at = excluded.reverse_observed_at,
+        transient = excluded.transient,
+        payload_json = excluded.payload_json,
+        updated_at = excluded.updated_at
     `);
   }
 
@@ -1027,6 +1404,122 @@ export class RealtimeCandidateStore {
     });
   }
 
+  recordEpisode(episode: SpreadEpisodeRecord): void {
+    const now = this.#clock();
+    this.#upsertEpisode.run(
+      episode.episodeId,
+      episode.sessionId,
+      episode.identityKey,
+      episode.directionKey,
+      episode.base,
+      episode.buyVenueId,
+      episode.buySymbol,
+      episode.sellVenueId,
+      episode.sellSymbol,
+      episode.state,
+      episode.closeReason,
+      episode.startedAt,
+      episode.lastObservedAt,
+      episode.endedAt,
+      episode.durationMs,
+      episode.observations,
+      episode.maxNetBps,
+      episode.currentNetBps,
+      episode.uniqueEconomicsFingerprintCount,
+      JSON.stringify(episode.economicsFingerprints),
+      episode.countedPnlUsd,
+      episode.tradeEvidence,
+      episode.reverseNetBps,
+      episode.reverseExecutableSeen ? 1 : 0,
+      episode.reverseObservedAt,
+      episode.transient ? 1 : 0,
+      JSON.stringify(episode),
+      now,
+      now,
+    );
+    this.#appendJsonl({ recordType: 'spread_episode', ...episode });
+    this.#episodesWritten += 1;
+  }
+
+  episodeStats(): RealtimeEpisodeStats {
+    const rows = this.#database
+      .prepare(
+        `SELECT state, COUNT(*) AS count
+         FROM realtime_spread_episodes
+         WHERE session_id = ?
+         GROUP BY state`,
+      )
+      .all(this.sessionId) as Array<{ state: SpreadEpisodeState; count: number | bigint }>;
+    const byState: Record<SpreadEpisodeState, number> = {
+      OPEN: 0,
+      CLOSED: 0,
+      UNKNOWN_DUE_TO_GAP: 0,
+      ROTATED_OUT: 0,
+    };
+    for (const row of rows) byState[row.state] = Number(row.count);
+    const totals = this.#database
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN transient = 1 THEN 1 ELSE 0 END), 0) AS transient,
+           COALESCE(SUM(CASE WHEN transient = 0 THEN 1 ELSE 0 END), 0) AS persistent,
+           COALESCE(SUM(CASE WHEN reverse_executable_seen = 1 THEN 1 ELSE 0 END), 0) AS reverse_executable,
+           COALESCE(SUM(CASE WHEN trade_evidence = 'BOTH_SIDES' THEN 1 ELSE 0 END), 0) AS both_sides,
+           COALESCE(SUM(CASE WHEN trade_evidence = 'ONE_SIDE' THEN 1 ELSE 0 END), 0) AS one_side,
+           COALESCE(SUM(CASE WHEN trade_evidence = 'NONE' THEN 1 ELSE 0 END), 0) AS no_trade,
+           COALESCE(SUM(CASE WHEN trade_evidence = 'UNKNOWN' THEN 1 ELSE 0 END), 0) AS unknown_trade
+         FROM realtime_spread_episodes
+         WHERE session_id = ?`,
+      )
+      .get(this.sessionId) as Record<string, number | bigint>;
+    return {
+      total: Number(totals.total ?? 0),
+      byState,
+      transient: Number(totals.transient ?? 0),
+      persistent: Number(totals.persistent ?? 0),
+      reverseExecutableEpisodes: Number(totals.reverse_executable ?? 0),
+      withBothSidesTradeEvidence: Number(totals.both_sides ?? 0),
+      withOneSideTradeEvidence: Number(totals.one_side ?? 0),
+      withNoTradeEvidence: Number(totals.no_trade ?? 0),
+      withUnknownTradeEvidence: Number(totals.unknown_trade ?? 0),
+    };
+  }
+
+  eventEvidenceStats(): RealtimeEventEvidenceStats {
+    const rows = this.#database
+      .prepare(
+        `SELECT COALESCE(json_extract(payload_json, '$.tradeEvidence'), 'UNKNOWN') AS evidence,
+                COUNT(*) AS count
+         FROM realtime_candidate_events
+         WHERE session_id = ?
+         GROUP BY evidence`,
+      )
+      .all(this.sessionId) as Array<{ evidence: TradeEvidenceClass; count: number | bigint }>;
+    const byEvidence: Record<TradeEvidenceClass, number> = {
+      BOTH_SIDES: 0,
+      ONE_SIDE: 0,
+      NONE: 0,
+      UNKNOWN: 0,
+    };
+    for (const row of rows) byEvidence[row.evidence] = Number(row.count);
+    const priorityRows = this.#database
+      .prepare(
+        `SELECT COALESCE(json_extract(payload_json, '$.researchPriorityClass'), 'UNKNOWN') AS priority,
+                COUNT(*) AS count
+         FROM realtime_candidate_events
+         WHERE session_id = ?
+         GROUP BY priority`,
+      )
+      .all(this.sessionId) as Array<{ priority: string; count: number | bigint }>;
+    return {
+      total: rows.reduce((sum, row) => sum + Number(row.count), 0),
+      byEvidence,
+      byPriorityClass: Object.fromEntries(
+        priorityRows.map((row) => [row.priority, Number(row.count)]),
+      ),
+    };
+  }
+
   latestEventTimes(): Map<string, number> {
     const rows = this.#database
       .prepare(
@@ -1045,6 +1538,7 @@ export class RealtimeCandidateStore {
       statusesWritten: this.#statusesWritten,
       unsupportedVenues: this.#reportedUnsupported.size,
       lastEventAt: this.#lastEventAt,
+      episodesWritten: this.#episodesWritten,
     };
   }
 
@@ -1103,7 +1597,24 @@ export interface RealtimeDiscoveryRunOptions {
   clock?: () => number;
   reconnectMinMs?: number;
   reconnectMaxMs?: number;
+  episodeGapMs?: number;
+  episodePersistentMs?: number;
+  tradeNearbyWindowMs?: number;
+  tradeStream?: RealtimeTradeStreamManager;
   log?: (event: Record<string, unknown>) => void;
+}
+
+export interface RealtimeSelectionRoundSummary {
+  round: number;
+  selectedGroupCount: number;
+  selectedMarketCount: number;
+  deferredGroupCount: number;
+  verifiedGroupCount: number;
+  subscribableGroupCount: number;
+  rotationOffset: number;
+  nextRotationOffset: number;
+  estimatedFullRotationMs: number;
+  selectionReason: RealtimeSelection['selectionReason'];
 }
 
 export interface RealtimeDiscoveryRunSummary {
@@ -1123,6 +1634,10 @@ export interface RealtimeDiscoveryRunSummary {
   eventsWritten: number;
   duplicatesSuppressed: number;
   rejectionReasons: Record<string, number>;
+  selectionRounds: RealtimeSelectionRoundSummary[];
+  episodeStats: RealtimeEpisodeStats;
+  eventEvidenceStats: RealtimeEventEvidenceStats;
+  tradeStream: TradeStreamReport | null;
 }
 
 class RealtimeDiscoveryRunner {
@@ -1133,8 +1648,10 @@ class RealtimeDiscoveryRunner {
   readonly #active = new Map<string, ActiveSubscription>();
   readonly #books = new Map<string, RealtimeBook>();
   readonly #deduper: CandidateEventDeduper;
+  readonly #episodeTracker: SpreadEpisodeTracker;
   readonly #rejectionReasons: Record<string, number> = {};
   readonly #tradeEvidenceReported = new Set<string>();
+  readonly #selectionRounds: RealtimeSelectionRoundSummary[] = [];
   readonly #startedAt: number;
   #selection: RealtimeSelection = {
     selectedMarkets: [],
@@ -1167,6 +1684,7 @@ class RealtimeDiscoveryRunner {
   #eventsWritten = 0;
   #duplicatesSuppressed = 0;
   #stopping = false;
+  #tradeStreamReport: TradeStreamReport | null = null;
 
   constructor(options: RealtimeDiscoveryRunOptions) {
     this.#options = options;
@@ -1194,10 +1712,31 @@ class RealtimeDiscoveryRunner {
     assertNonNegativeInteger(options.maxBookAgeMs ?? DEFAULT_MAX_BOOK_AGE_MS, 'maxBookAgeMs');
     assertPositiveInteger(options.depth ?? DEFAULT_DEPTH, 'depth');
     assertNonNegativeInteger(options.durationMs ?? 0, 'durationMs');
+    assertPositiveInteger(
+      options.episodePersistentMs ?? DEFAULT_EPISODE_PERSISTENT_MS,
+      'episodePersistentMs',
+    );
+    assertNonNegativeInteger(options.episodeGapMs ?? DEFAULT_EPISODE_GAP_MS, 'episodeGapMs');
+    assertPositiveInteger(
+      options.tradeNearbyWindowMs ?? DEFAULT_TRADE_NEARBY_WINDOW_MS,
+      'tradeNearbyWindowMs',
+    );
     this.#deduper = new CandidateEventDeduper(
       options.eventCooldownMs ?? DEFAULT_EVENT_COOLDOWN_MS,
       this.#store.latestEventTimes(),
     );
+    this.#episodeTracker = new SpreadEpisodeTracker({
+      sessionId: this.#store.sessionId,
+      persistentMs: options.episodePersistentMs ?? DEFAULT_EPISODE_PERSISTENT_MS,
+      gapMs: options.episodeGapMs ?? DEFAULT_EPISODE_GAP_MS,
+      onChange: (episode) => {
+        try {
+          this.#store.recordEpisode(episode);
+        } catch (error) {
+          this.#log({ event: 'episode_persist_failed', error: errorMessage(error) });
+        }
+      },
+    });
   }
 
   async run(): Promise<RealtimeDiscoveryRunSummary> {
@@ -1216,6 +1755,10 @@ class RealtimeDiscoveryRunner {
         evaluationThrottleMs: this.#options.evaluationThrottleMs ?? DEFAULT_EVALUATION_THROTTLE_MS,
         priorityBases: this.#options.priorityBases ?? REALTIME_PRIORITY_BASES,
         rotationStart: this.#rotationOffset,
+        episodeGapMs: this.#options.episodeGapMs ?? DEFAULT_EPISODE_GAP_MS,
+        episodePersistentMs: this.#options.episodePersistentMs ?? DEFAULT_EPISODE_PERSISTENT_MS,
+        tradeNearbyWindowMs: this.#options.tradeNearbyWindowMs ?? DEFAULT_TRADE_NEARBY_WINDOW_MS,
+        tradeStreamEnabled: Boolean(this.#options.tradeStream),
       });
       await this.#refreshSelection();
       this.#scheduleReselect();
@@ -1226,10 +1769,14 @@ class RealtimeDiscoveryRunner {
       if (this.#reselectTimer) clearTimeout(this.#reselectTimer);
       if (this.#evaluationTimer) clearTimeout(this.#evaluationTimer);
       external?.removeEventListener('abort', onExternalAbort);
+      this.#tradeStreamReport = this.#options.tradeStream?.report() ?? null;
       await this.#stopAll();
       this.#recordStatus('*', 'run_stopped', {
         selections: this.#selections,
         eventsWritten: this.#eventsWritten,
+        episodeStats: this.#store.episodeStats(),
+        eventEvidenceStats: this.#store.eventEvidenceStats(),
+        tradeStream: this.#tradeStreamReport,
       });
     }
     return {
@@ -1249,6 +1796,10 @@ class RealtimeDiscoveryRunner {
       eventsWritten: this.#eventsWritten,
       duplicatesSuppressed: this.#duplicatesSuppressed,
       rejectionReasons: { ...this.#rejectionReasons },
+      selectionRounds: [...this.#selectionRounds],
+      episodeStats: this.#store.episodeStats(),
+      eventEvidenceStats: this.#store.eventEvidenceStats(),
+      tradeStream: this.#tradeStreamReport,
     };
   }
 
@@ -1290,18 +1841,6 @@ class RealtimeDiscoveryRunner {
         this.#store.recordWsUnsupported(host.venueId, 'adapter does not expose watchOrderBook');
         continue;
       }
-      if (
-        !this.#tradeEvidenceReported.has(host.venueId) &&
-        typeof (host.adapter as { watchTrades?: unknown }).watchTrades !== 'function'
-      ) {
-        this.#tradeEvidenceReported.add(host.venueId);
-        this.#store.recordStatus({
-          venueId: host.venueId,
-          status: 'trade_stream_unsupported',
-          message: 'public watchTrades is not implemented; MISSING_TRADE_EVIDENCE',
-          details: { tradeEvidence: 'MISSING_TRADE_EVIDENCE' },
-        });
-      }
       supported.push(host);
     }
 
@@ -1341,6 +1880,58 @@ class RealtimeDiscoveryRunner {
     this.#selection = selection;
     this.#rotationOffset = selection.rotation.nextOffset;
     this.#selections += 1;
+    this.#selectionRounds.push({
+      round: this.#selections,
+      selectedGroupCount: selection.groups.length,
+      selectedMarketCount: selection.selectedMarkets.length,
+      deferredGroupCount: selection.deferredGroupCount,
+      verifiedGroupCount: selection.verifiedGroupCount,
+      subscribableGroupCount: selection.subscribableGroupCount,
+      rotationOffset: selection.rotation.offset,
+      nextRotationOffset: selection.rotation.nextOffset,
+      estimatedFullRotationMs: selection.rotation.estimatedFullRotationMs,
+      selectionReason: selection.selectionReason,
+    });
+    const activeDirectionKeys = new Set<string>();
+    for (const group of selection.groups) {
+      for (let leftIndex = 0; leftIndex < group.markets.length; leftIndex += 1) {
+        for (let rightIndex = leftIndex + 1; rightIndex < group.markets.length; rightIndex += 1) {
+          const left = group.markets[leftIndex]!;
+          const right = group.markets[rightIndex]!;
+          activeDirectionKeys.add(
+            episodeDirectionKey(
+              group.identityKey,
+              left.venueId,
+              left.exchangeSymbol,
+              right.venueId,
+              right.exchangeSymbol,
+            ),
+          );
+          activeDirectionKeys.add(
+            episodeDirectionKey(
+              group.identityKey,
+              right.venueId,
+              right.exchangeSymbol,
+              left.venueId,
+              left.exchangeSymbol,
+            ),
+          );
+        }
+      }
+    }
+    const rotatedOut = this.#episodeTracker.rotateOutExcept(activeDirectionKeys);
+    if (rotatedOut.length > 0) {
+      this.#log({ event: 'episodes_rotated_out', count: rotatedOut.length });
+    }
+    let tradeSync: Awaited<ReturnType<RealtimeTradeStreamManager['sync']>> | null = null;
+    if (this.#options.tradeStream) {
+      try {
+        tradeSync = await this.#options.tradeStream.sync(selection.groups);
+        this.#recordStatus('*', 'trade_stream_synced', { ...tradeSync });
+      } catch (error) {
+        this.#recordStatus('*', 'trade_stream_sync_failed', { error: errorMessage(error) });
+      }
+    }
     if (this.#controller.signal.aborted) return;
     this.#recordStatus('*', 'subscriptions_selected', {
       selectedMarkets: selection.selectedMarkets.map((market) => ({
@@ -1394,7 +1985,10 @@ class RealtimeDiscoveryRunner {
       rotationOffset: selection.rotation.offset,
       nextRotationOffset: selection.rotation.nextOffset,
       estimatedFullRotationMs: selection.rotation.estimatedFullRotationMs,
+      tradeStream: tradeSync,
+      tradeStreamReport: this.#compactTradeStreamReport(),
     });
+    this.#scheduleEvaluation();
   }
 
   #startSubscription(key: string, host: RealtimeHostVenue, market: SelectedRealtimeMarket): void {
@@ -1499,65 +2093,186 @@ class RealtimeDiscoveryRunner {
     const currenciesByVenue = new Map(
       this.#options.venues.map((host) => [host.venueId, host.currencies]),
     );
+    const minNetBps = this.#options.minNetBps ?? ZERO;
+    const observationFloor = new Decimal('-1000000000');
+    const nearbyWindowMs = this.#options.tradeNearbyWindowMs ?? DEFAULT_TRADE_NEARBY_WINDOW_MS;
     for (const group of this.#selection.groups) {
       for (let leftIndex = 0; leftIndex < group.markets.length; leftIndex += 1) {
         for (let rightIndex = leftIndex + 1; rightIndex < group.markets.length; rightIndex += 1) {
           const left = group.markets[leftIndex]!;
           const right = group.markets[rightIndex]!;
-          for (const [buyMarket, sellMarket] of [
-            [left, right],
-            [right, left],
-          ] as const) {
-            const pairKey = `${buyMarket.venueId}|${buyMarket.exchangeSymbol}|${sellMarket.venueId}|${sellMarket.exchangeSymbol}`;
-            if (evaluatedPairs.has(pairKey)) continue;
-            evaluatedPairs.add(pairKey);
-            const buyBook = this.#books.get(marketKey(buyMarket.venueId, buyMarket.exchangeSymbol));
-            const sellBook = this.#books.get(
-              marketKey(sellMarket.venueId, sellMarket.exchangeSymbol),
-            );
-            this.#evaluations += 1;
-            if (!buyBook || !sellBook) {
-              this.#incrementRejection('book_unavailable');
-              continue;
+          const orderedMarketKeys = [
+            marketKey(left.venueId, left.exchangeSymbol),
+            marketKey(right.venueId, right.exchangeSymbol),
+          ].sort();
+          const pairKey = `${group.identityKey}|${orderedMarketKeys.join('|')}`;
+          if (evaluatedPairs.has(pairKey)) continue;
+          evaluatedPairs.add(pairKey);
+          const directions = [
+            {
+              buy: left,
+              sell: right,
+              directionKey: episodeDirectionKey(
+                group.identityKey,
+                left.venueId,
+                left.exchangeSymbol,
+                right.venueId,
+                right.exchangeSymbol,
+              ),
+            },
+            {
+              buy: right,
+              sell: left,
+              directionKey: episodeDirectionKey(
+                group.identityKey,
+                right.venueId,
+                right.exchangeSymbol,
+                left.venueId,
+                left.exchangeSymbol,
+              ),
+            },
+          ] as const;
+          const buyBookLeft = this.#books.get(marketKey(left.venueId, left.exchangeSymbol));
+          const sellBookRight = this.#books.get(marketKey(right.venueId, right.exchangeSymbol));
+          if (!buyBookLeft || !sellBookRight) {
+            this.#evaluations += 2;
+            this.#incrementRejection('book_unavailable');
+            for (const direction of directions) {
+              this.#episodeTracker.markGap(direction.directionKey, detectedAt);
             }
-            const result = buildRealtimeCandidateEvent({
+            continue;
+          }
+          const results = directions.map((direction) => {
+            this.#evaluations += 1;
+            return buildRealtimeCandidateEvent({
               group,
-              buyMarket,
-              sellMarket,
-              buyBook,
-              sellBook,
+              buyMarket: direction.buy,
+              sellMarket: direction.sell,
+              buyBook: this.#books.get(
+                marketKey(direction.buy.venueId, direction.buy.exchangeSymbol),
+              )!,
+              sellBook: this.#books.get(
+                marketKey(direction.sell.venueId, direction.sell.exchangeSymbol),
+              )!,
               currenciesByVenue,
               detectedAt,
               maxPairSkewMs: this.#options.maxPairSkewMs ?? DEFAULT_MAX_PAIR_SKEW_MS,
               maxBookAgeMs: this.#options.maxBookAgeMs ?? DEFAULT_MAX_BOOK_AGE_MS,
-              minNetBps: this.#options.minNetBps ?? ZERO,
+              minNetBps: observationFloor,
             });
+          });
+          const buyMarketEvidence: MarketTradeEvidence | null =
+            this.#options.tradeStream?.marketEvidence(
+              left.venueId,
+              left.exchangeSymbol,
+              detectedAt,
+              nearbyWindowMs,
+            ) ?? null;
+          const sellMarketEvidence: MarketTradeEvidence | null =
+            this.#options.tradeStream?.marketEvidence(
+              right.venueId,
+              right.exchangeSymbol,
+              detectedAt,
+              nearbyWindowMs,
+            ) ?? null;
+          const leftEvidence = buyMarketEvidence;
+          const rightEvidence = sellMarketEvidence;
+          for (let index = 0; index < directions.length; index += 1) {
+            const direction = directions[index]!;
+            const result = results[index]!;
+            const reverseResult = results[1 - index]!;
+            const reverseNetBps = reverseResult.ok ? new Decimal(reverseResult.event.netBps) : null;
+            const reverseExecutableSeen = reverseNetBps !== null && reverseNetBps.gte(minNetBps);
             if (!result.ok) {
               this.#incrementRejection(result.reason);
+              this.#episodeTracker.markGap(direction.directionKey, detectedAt);
               continue;
             }
-            const key = candidateEventKey(
-              result.event.identityKey,
-              result.event.buyVenueId,
-              result.event.sellVenueId,
+            const netBps = new Decimal(result.event.netBps);
+            if (netBps.lt(minNetBps)) {
+              this.#incrementRejection('below_min_net_bps');
+              this.#episodeTracker.observeNonQualifying(
+                direction.directionKey,
+                detectedAt,
+                result.event.netBps,
+                reverseExecutableSeen ? 'REVERSE_EXECUTABLE' : 'BELOW_MIN_NET',
+              );
+              continue;
+            }
+            const directionBuyEvidence =
+              direction.buy.venueId === left.venueId &&
+              direction.buy.exchangeSymbol === left.exchangeSymbol
+                ? leftEvidence
+                : rightEvidence;
+            const directionSellEvidence =
+              direction.sell.venueId === right.venueId &&
+              direction.sell.exchangeSymbol === right.exchangeSymbol
+                ? rightEvidence
+                : leftEvidence;
+            const tradeEvidence = this.#pairTradeEvidence(
+              directionBuyEvidence,
+              directionSellEvidence,
+            );
+            const episodeUpdate = this.#episodeTracker.observeQualifying({
+              directionKey: direction.directionKey,
+              identityKey: group.identityKey,
+              base: group.base,
+              buyVenueId: direction.buy.venueId,
+              buySymbol: direction.buy.exchangeSymbol,
+              sellVenueId: direction.sell.venueId,
+              sellSymbol: direction.sell.exchangeSymbol,
+              event: result.event,
+              observedAt: detectedAt,
+              reverseNetBps,
+              reverseExecutableSeen,
+              tradeEvidence,
+            });
+            const researchPriorityClass = this.#researchPriorityClass(
+              tradeEvidence,
+              episodeUpdate.episode,
             );
             const fingerprint = executableStateFingerprint(result.event);
-            if (!this.#deduper.shouldEmit(key, result.event.detectedAt, fingerprint)) {
+            const enrichedEvent: RealtimeCandidateEvent = {
+              ...result.event,
+              episodeId: episodeUpdate.episode.episodeId,
+              economicsFingerprint: fingerprint,
+              episodeState: episodeUpdate.episode.state,
+              episodeDurationMs: episodeUpdate.episode.durationMs,
+              episodeTransient: episodeUpdate.episode.transient,
+              episodeObservations: episodeUpdate.episode.observations,
+              uniqueEconomicsFingerprintCount:
+                episodeUpdate.episode.uniqueEconomicsFingerprintCount,
+              accountingPnlUsd: episodeUpdate.accountingPnlUsd,
+              reverseNetBps: episodeUpdate.episode.reverseNetBps,
+              reverseExecutableSeen: episodeUpdate.episode.reverseExecutableSeen,
+              tradeEvidence,
+              buySameSecondTradeCount: directionBuyEvidence?.sameSecondTradeCount ?? 0,
+              buyNearbyTradeCount: directionBuyEvidence?.nearbyTradeCount ?? 0,
+              sellSameSecondTradeCount: directionSellEvidence?.sameSecondTradeCount ?? 0,
+              sellNearbyTradeCount: directionSellEvidence?.nearbyTradeCount ?? 0,
+              researchPriorityClass,
+            };
+            const eventKey = `${direction.directionKey}|${episodeUpdate.episode.episodeId}`;
+            if (!this.#deduper.shouldEmit(eventKey, detectedAt, fingerprint)) {
               this.#duplicatesSuppressed += 1;
               continue;
             }
             try {
-              this.#store.recordEvent(result.event, key);
-              this.#deduper.markEmitted(key, result.event.detectedAt, fingerprint);
+              this.#store.recordEvent(enrichedEvent, eventKey);
+              this.#deduper.markEmitted(eventKey, detectedAt, fingerprint);
               this.#eventsWritten += 1;
               this.#log({
                 event: 'candidate_event',
-                eventId: result.event.eventId,
-                base: result.event.base,
-                buyVenueId: result.event.buyVenueId,
-                sellVenueId: result.event.sellVenueId,
-                netBps: result.event.netBps,
-                pairSkewMs: result.event.pairSkewMs,
+                eventId: enrichedEvent.eventId,
+                episodeId: enrichedEvent.episodeId,
+                base: enrichedEvent.base,
+                buyVenueId: enrichedEvent.buyVenueId,
+                sellVenueId: enrichedEvent.sellVenueId,
+                netBps: enrichedEvent.netBps,
+                pairSkewMs: enrichedEvent.pairSkewMs,
+                tradeEvidence: enrichedEvent.tradeEvidence,
+                researchPriorityClass: enrichedEvent.researchPriorityClass,
+                accountingPnlUsd: enrichedEvent.accountingPnlUsd,
               });
             } catch (error) {
               this.#recordStatus('*', 'event_persist_failed', { error: errorMessage(error) });
@@ -1566,6 +2281,50 @@ class RealtimeDiscoveryRunner {
         }
       }
     }
+    this.#scheduleEvaluation();
+  }
+
+  #compactTradeStreamReport(): Record<string, unknown> | null {
+    const report = this.#options.tradeStream?.report();
+    if (!report) return null;
+    return {
+      subscriptionsStarted: report.subscriptionsStarted,
+      activeSubscriptions: report.activeSubscriptions,
+      supportedSubscriptions: report.supportedSubscriptions,
+      unsupportedSubscriptions: report.unsupportedSubscriptions,
+      streamErrors: report.streamErrors,
+      firstBatchTimeouts: report.firstBatchTimeouts,
+      tradesSeen: report.tradesSeen,
+      tradesInserted: report.tradesInserted,
+      duplicates: report.duplicates,
+      rejected: report.rejected,
+      groupsWithAnyTradeEvidence: report.groupsWithAnyTradeEvidence,
+      groupsWithBothSidesTradeEvidence: report.groupsWithBothSidesTradeEvidence,
+      l2OnlyGroups: report.l2OnlyGroups,
+      unknownStreamGroups: report.unknownStreamGroups,
+    };
+  }
+
+  #pairTradeEvidence(
+    left: MarketTradeEvidence | null,
+    right: MarketTradeEvidence | null,
+  ): TradeEvidenceClass {
+    if (!left || !right) return 'UNKNOWN';
+    if (left.tradesPersisted > 0 && right.tradesPersisted > 0) return 'BOTH_SIDES';
+    if (left.tradesPersisted > 0 || right.tradesPersisted > 0) return 'ONE_SIDE';
+    if (left.streamKnown && right.streamKnown) return 'NONE';
+    return 'UNKNOWN';
+  }
+
+  #researchPriorityClass(evidence: TradeEvidenceClass, episode: SpreadEpisodeRecord): string {
+    if (evidence === 'BOTH_SIDES') {
+      return episode.transient
+        ? 'TRADE_CONFIRMED_SHORT_EPISODE'
+        : 'TRADE_CONFIRMED_PERSISTENT_EPISODE';
+    }
+    if (evidence === 'ONE_SIDE') return 'ONE_SIDE_TRADE_EVIDENCE';
+    if (evidence === 'NONE') return 'L2_ONLY_NO_TRADE_EVIDENCE';
+    return 'UNKNOWN_TRADE_EVIDENCE';
   }
 
   #incrementRejection(reason: string): void {
@@ -1594,6 +2353,13 @@ class RealtimeDiscoveryRunner {
       Promise.allSettled(subscriptions.map((subscription) => subscription.done)),
       sleep(1_500),
     ]);
+    if (this.#options.tradeStream) {
+      try {
+        await this.#options.tradeStream.close();
+      } catch (error) {
+        this.#log({ event: 'trade_stream_close_failed', error: errorMessage(error) });
+      }
+    }
   }
 
   #recordStatus(venueId: string, status: string, details: Record<string, unknown>): void {
