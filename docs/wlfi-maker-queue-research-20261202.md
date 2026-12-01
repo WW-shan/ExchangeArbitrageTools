@@ -47,7 +47,9 @@ The export deliberately writes `source = 'websocket'` only for rows that came fr
 WebSocket L2 payload, and separately writes `replay_tick_provenance` with the source event id,
 session id, episode id, leg, venue, symbol, receive times and identity. The manifest records
 `dataMode = OBSERVED_EVENT_SUBSET` and `continuousRecording = false`. The queue loader reads that
-metadata and the backtest never upgrades an event-subset run beyond `INSUFFICIENT_DATA`; a genuine UNKNOWN stays UNKNOWN. It cannot report a strict positive result even if an individual model happens to show a positive subtotal.
+metadata and the backtest never upgrades an event-subset run beyond `INSUFFICIENT_DATA`; a genuine
+`UNKNOWN` stays `UNKNOWN`. It cannot report a strict positive result even if an individual model
+happens to show a positive subtotal.
 
 The event rows are **not** a continuous full-market recording. Books exist only at candidate-event
 timestamps. Missing intervals remain missing; no level is copied backward from a later event and
