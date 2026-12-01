@@ -115,8 +115,24 @@ if ($final.state -ne 'RUNNING') {
     Write-Host 'A position is still open. Flatten it before restarting:'
     Write-Host '  npm run hedge:residual -- --batch <batchId> --confirm <batchId>'
   } elseif ($reason -match 'executor_startup_blocked') {
-    Write-Host 'The executor refused to start. Its stderr names the latch:'
-    Write-Host '  data/logs/executor-*.err.log'
+    # Read the executor's own stderr so the operator gets the real latch name
+    # instead of "go look in the logs".
+    $stderrPath = [string]$final.executor.stderr
+    $detail = ''
+    if ($stderrPath -and (Test-Path -LiteralPath $stderrPath)) {
+      $detail = (Get-Content -LiteralPath $stderrPath -Tail 20 -ErrorAction SilentlyContinue) -join "`n"
+    }
+    if ($detail -match 'persisted_kill_switch_on') {
+      Write-Host 'The persisted kill switch is still latched. Release it first:'
+      Write-Host '  npm run rotation:release -- --confirm RELEASE-KILL-SWITCH'
+      Write-Host '  npm run rotation:start'
+    } elseif ($detail -match 'persisted_balance_mismatch') {
+      Write-Host 'A persisted balance mismatch is latched. Reconcile before restarting:'
+      Write-Host '  npm run execution:reconcile'
+    } else {
+      Write-Host 'The executor refused to start. Last stderr lines:'
+      if ($detail) { Write-Host $detail } else { Write-Host '  (no stderr output captured)' }
+    }
   }
   exit 1
 }
