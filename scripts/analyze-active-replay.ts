@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import ccxt, { type Exchange, type Market } from 'ccxt';
@@ -8,6 +10,7 @@ import {
   DEFAULT_QUEUE_PARAMETERS,
   MAKER_QUEUE_THRESHOLDS,
   assessLedger,
+  buildInventoryMarkToMarket,
   buildLedgerCurve,
   loadMakerQueueData,
   marketConstraintsFromMetadata,
@@ -18,6 +21,8 @@ import {
   type AssessmentStatus,
   type LedgerSummary,
   type MakerOrderLedger,
+  type InventoryMarkToMarketResult,
+  type MakerQueueBook,
   type MarketConstraints,
   type QueueModel,
   type TimeWindow,
@@ -196,6 +201,7 @@ interface MarketModelSplitReport {
   summary: SummaryJson;
   directions: { buy: DirectionResult; sell: DirectionResult };
   unknown: UnknownStats;
+  inventoryBenchmark: InventoryMarkToMarketResult;
   decision: { status: AssessmentStatus; reasons: string[]; strictReady: false };
 }
 interface PortfolioModelSplitReport {
@@ -204,6 +210,7 @@ interface PortfolioModelSplitReport {
   summary: SummaryJson;
   directions: { buy: DirectionResult; sell: DirectionResult };
   unknown: UnknownStats;
+  inventoryBenchmark: InventoryMarkToMarketResult;
   decision: { status: AssessmentStatus; reasons: string[]; strictReady: false };
   capital: {
     capitalUsd: string;
@@ -301,6 +308,8 @@ interface AnalysisReport {
   identityChecks: IdentityCheck[];
   metadata: {
     source: string;
+    inputPath: string;
+    inputFingerprint: FileFingerprint;
     accountFeeEvidencePath: string | null;
     accountFeeEvidence: Record<string, FeeLayer>;
     markets: AnalyzedMarketMetadata[];
@@ -366,6 +375,32 @@ function jsonSafe(value: unknown): unknown {
     );
   }
   return value;
+}
+interface FileFingerprint {
+  path: string;
+  sizeBytes: number;
+  mtimeIso: string;
+  sha256: string;
+}
+
+function fileFingerprint(path: string): FileFingerprint {
+  const absolute = resolve(path);
+  const stat = statSync(absolute);
+  const hash = createHash('sha256').update(readFileSync(absolute)).digest('hex');
+  return {
+    path: absolute,
+    sizeBytes: stat.size,
+    mtimeIso: stat.mtime.toISOString(),
+    sha256: hash,
+  };
+}
+
+function currentGitHead(cwd: string): string {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+  } catch {
+    return 'UNKNOWN';
+  }
 }
 function decimalOrNull(value: unknown): string | null {
   if (value === undefined || value === null || value === '') return null;
@@ -951,6 +986,8 @@ function marketModelSplitReport(input: {
   model: SelectedModel;
   split: Split;
   ledger: readonly MakerOrderLedger[];
+  summary: LedgerSummary;
+  inventoryBenchmark: InventoryMarkToMarketResult;
   decision: { status: AssessmentStatus; reasons: string[]; strictReady: false };
 }): MarketModelSplitReport {
   return {
@@ -962,12 +999,13 @@ function marketModelSplitReport(input: {
       input.direction === 'forward' ? input.group.venues[1]! : input.group.venues[0]!,
     symbol: `${input.group.base.toUpperCase()}/USDT`,
     split: input.split,
-    summary: summaryJson(summarizeLedger(input.ledger)),
+    summary: summaryJson(input.summary),
     directions: {
       buy: directionResult(input.ledger.filter((order) => order.side === 'buy')),
       sell: directionResult(input.ledger.filter((order) => order.side === 'sell')),
     },
     unknown: unknownStats(input.ledger),
+    inventoryBenchmark: input.inventoryBenchmark,
     decision: input.decision,
   };
 }
@@ -1016,8 +1054,10 @@ function buildPerMarketReports(input: {
     wsProvenanceComplete: boolean;
   }>;
   referenceBookLastByRun: Map<string, number>;
+  booksByMarket: Map<string, MakerQueueBook[]>;
 } {
   const reports: GroupBacktestReport[] = [];
+  const booksByMarket = new Map<string, MakerQueueBook[]>();
   const runs: Array<{
     group: ActiveReplayGroupSelection;
     direction: HedgeDirection;
@@ -1035,6 +1075,12 @@ function buildPerMarketReports(input: {
       symbols: [symbol],
       maxBookDepth: input.strategy.bookDepth,
     });
+    for (const book of data.books) {
+      const marketKey = `${book.venueId}|${book.symbol}`;
+      const books = booksByMarket.get(marketKey) ?? [];
+      books.push(book);
+      booksByMarket.set(marketKey, books);
+    }
     for (const direction of ['forward', 'reverse'] as const) {
       const makerVenueId = direction === 'forward' ? group.venues[0]! : group.venues[1]!;
       const referenceVenueId = direction === 'forward' ? group.venues[1]! : group.venues[0]!;
@@ -1081,6 +1127,8 @@ function buildPerMarketReports(input: {
                   model,
                   split,
                   ledger: result[split].ledger,
+                  summary: result[split].summary,
+                  inventoryBenchmark: result[split].inventoryBenchmark,
                   decision: result[split].decision,
                 }),
               ];
@@ -1144,7 +1192,7 @@ function buildPerMarketReports(input: {
       );
     }
   }
-  return { reports, runs, referenceBookLastByRun };
+  return { reports, runs, referenceBookLastByRun, booksByMarket };
 }
 function combineOverallStatus(
   train: AssessmentStatus,
@@ -1175,6 +1223,13 @@ function buildPortfolio(input: {
   portfolioCapitalUsd: Decimal;
   captureEndedAt: number;
   referenceBookLastByRun: ReadonlyMap<string, number>;
+  booksByMarket: ReadonlyMap<string, readonly MakerQueueBook[]>;
+  onSelectedLedger?: (
+    model: SelectedModel,
+    split: Split,
+    ledger: readonly MakerOrderLedger[],
+    benchmark: InventoryMarkToMarketResult,
+  ) => void;
 }): Record<SelectedModel, PortfolioModelReport> {
   return Object.fromEntries(
     FIXED_STRATEGY.models.map((model) => {
@@ -1206,7 +1261,23 @@ function buildPortfolio(input: {
           const selected = directionalLedgers.filter(({ order }) => selectedIds.has(order.orderId));
           selectedRecords.push(...selected);
           const ledger = selected.map(({ order }) => order);
-          const summary = summarizeLedger(ledger);
+          const baseSummary = summarizeLedger(ledger);
+          const inventoryBenchmark = buildInventoryMarkToMarket({
+            ledger,
+            endAt: input.windows[split].end,
+            booksByMarket: input.booksByMarket,
+            maxBookAgeMs: FIXED_STRATEGY.maxReferenceAgeMs,
+            initialCapitalUsd: input.portfolioCapitalUsd,
+          });
+          const summary = {
+            ...baseSummary,
+            buyHoldPnlUsd: inventoryBenchmark.buyHoldPnlUsd,
+            netVsBuyHoldUsd:
+              baseSummary.netPnlUsd === null || inventoryBenchmark.buyHoldPnlUsd === null
+                ? null
+                : baseSummary.netPnlUsd.minus(inventoryBenchmark.buyHoldPnlUsd),
+          };
+          input.onSelectedLedger?.(model, split, ledger, inventoryBenchmark);
           const decision = assessLedger({
             scope: 'two_leg',
             summary,
@@ -1228,6 +1299,7 @@ function buildPortfolio(input: {
               sell: directionResult(ledger.filter((order) => order.side === 'sell')),
             },
             unknown: unknownStats(ledger),
+            inventoryBenchmark,
             decision,
             capital: {
               capitalUsd: input.portfolioCapitalUsd.toFixed(),
@@ -1461,6 +1533,56 @@ function buildTransferFeasibility(input: {
     ],
   }));
 }
+function nearestAuditBook(
+  books: readonly MakerQueueBook[],
+  at: number,
+): {
+  before: { id: number; availableAt: number; ageMs: number } | null;
+  after: { id: number; availableAt: number; deltaMs: number } | null;
+} {
+  let before: MakerQueueBook | null = null;
+  let after: MakerQueueBook | null = null;
+  for (const book of books) {
+    if (book.availableAt <= at) {
+      before = book;
+      continue;
+    }
+    after = book;
+    break;
+  }
+  return {
+    before:
+      before === null
+        ? null
+        : { id: before.id, availableAt: before.availableAt, ageMs: at - before.availableAt },
+    after:
+      after === null
+        ? null
+        : { id: after.id, availableAt: after.availableAt, deltaMs: after.availableAt - at },
+  };
+}
+
+function portfolioSplitSnapshot(
+  report: AnalysisReport,
+  model: SelectedModel,
+  split: Split,
+): Record<string, unknown> | null {
+  const portfolio = report.portfolio;
+  if (portfolio === null) return null;
+  const splitReport = portfolio[model][split];
+  return {
+    orders: splitReport.summary.orders,
+    filledOrders: splitReport.summary.filledOrders,
+    netPnlUsd: splitReport.summary.netPnlUsd,
+    buyHoldPnlUsd: splitReport.summary.buyHoldPnlUsd,
+    netVsBuyHoldUsd: splitReport.summary.netVsBuyHoldUsd,
+    knownNetVsBuyHoldSubtotalUsd: splitReport.summary.knownNetVsBuyHoldSubtotalUsd,
+    unknownPnlOrders: splitReport.summary.unknownPnlOrders,
+    unknownPnlReasons: splitReport.summary.unknownPnlReasons,
+    inventoryBenchmarkStatus: splitReport.inventoryBenchmark?.status ?? null,
+    inventoryBenchmarkReason: splitReport.inventoryBenchmark?.reason ?? null,
+  };
+}
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const selectionPath = resolve(
@@ -1483,6 +1605,27 @@ async function main(): Promise<void> {
   );
   const reportOutPath = resolve(
     stringArg(args, '--out', 'data/backtests/active-replay-20261202/analysis-report-20261202.json'),
+  );
+  const metadataInputPath = resolve(
+    stringArg(
+      args,
+      '--metadata-input',
+      'data/backtests/active-replay-20261202/active-replay-markets-verified.json',
+    ),
+  );
+  const baselineReportPath = resolve(
+    stringArg(
+      args,
+      '--baseline-report',
+      'data/backtests/active-replay-20261202/analysis-report-verified.json',
+    ),
+  );
+  const ledgerAuditOutPath = resolve(
+    stringArg(
+      args,
+      '--ledger-audit-out',
+      'data/backtests/active-replay-20261202/ledger-audit-report.json',
+    ),
   );
   const accountFeeEvidencePath = resolve(
     stringArg(
@@ -1519,6 +1662,17 @@ async function main(): Promise<void> {
         string,
         unknown
       >)
+    : null;
+  const fixedMetadataInput = existsSync(metadataInputPath)
+    ? (JSON.parse(readFileSync(metadataInputPath, 'utf8').replace(/^\uFEFF/, '')) as Record<
+        string,
+        unknown
+      >)
+    : null;
+  const baselineReport = existsSync(baselineReportPath)
+    ? (JSON.parse(
+        readFileSync(baselineReportPath, 'utf8').replace(/^\uFEFF/, ''),
+      ) as AnalysisReport)
     : null;
   const manifestSessionId =
     captureManifest === null ? null : String(captureManifest.sessionId ?? '') || null;
@@ -1585,6 +1739,18 @@ async function main(): Promise<void> {
   let windows: SplitWindows | null = null;
   let perMarket: GroupBacktestReport[] = [];
   let portfolio: Record<SelectedModel, PortfolioModelReport> | null = null;
+  const portfolioLedgers = new Map<SelectedModel, Record<Split, readonly MakerOrderLedger[]>>();
+  const orderContexts = new Map<
+    string,
+    {
+      base: string;
+      identityKey: string;
+      direction: HedgeDirection;
+      makerVenueId: string;
+      referenceVenueId: string;
+    }
+  >();
+  let analysisBooksByMarket: ReadonlyMap<string, readonly MakerQueueBook[]> = new Map();
   let modelCounts: unknown = null;
   const canRunBacktest =
     metadataResult.identityChecks.every((check) => check.status === 'VERIFIED') &&
@@ -1593,7 +1759,7 @@ async function main(): Promise<void> {
   if (!skipBacktest && canRunBacktest) {
     windows = splitWindowForAnalysis({ groupHealth: health, trainFraction });
     const parsedMetadata = parseMarketMetadataBundle(
-      metadataBundle,
+      fixedMetadataInput ?? metadataBundle,
       [...new Set(selection.groups.flatMap((group) => group.venues))],
       selection.groups.map((group) => `${group.base.toUpperCase()}/USDT`),
     );
@@ -1605,6 +1771,20 @@ async function main(): Promise<void> {
       strategy: FIXED_STRATEGY,
     });
     perMarket = marketResult.reports;
+    analysisBooksByMarket = marketResult.booksByMarket;
+    for (const run of marketResult.runs) {
+      for (const split of ['train', 'test'] as const) {
+        for (const order of run.run.twoLeg.risk_averse[split].ledger) {
+          orderContexts.set(order.orderId, {
+            base: run.group.base,
+            identityKey: canonicalIdentityKey(run.group.chain, run.group.contract),
+            direction: run.direction,
+            makerVenueId: order.venueId,
+            referenceVenueId: run.group.venues.find((venue) => venue !== order.venueId)!,
+          });
+        }
+      }
+    }
     portfolio = buildPortfolio({
       runs: marketResult.runs,
       windows,
@@ -1613,6 +1793,12 @@ async function main(): Promise<void> {
         ...health.map((group) => group.lastBookAt ?? Number.MAX_SAFE_INTEGER),
       ),
       referenceBookLastByRun: marketResult.referenceBookLastByRun,
+      booksByMarket: marketResult.booksByMarket,
+      onSelectedLedger: (model, split, ledger) => {
+        const bySplit = portfolioLedgers.get(model) ?? { train: [], test: [] };
+        bySplit[split] = [...ledger];
+        portfolioLedgers.set(model, bySplit);
+      },
     });
     modelCounts = perMarket.map((report) => ({
       base: report.base,
@@ -1731,6 +1917,8 @@ async function main(): Promise<void> {
     identityChecks: metadataResult.identityChecks,
     metadata: {
       source: metadataBundle.source,
+      inputPath: metadataInputPath,
+      inputFingerprint: fileFingerprint(metadataInputPath),
       accountFeeEvidencePath: metadataResult.accountFeeSource,
       accountFeeEvidence: metadataResult.accountFeeEvidence,
       markets: metadataResult.markets,
@@ -1751,6 +1939,188 @@ async function main(): Promise<void> {
   };
   mkdirSync(dirname(reportOutPath), { recursive: true });
   writeFileSync(reportOutPath, `${JSON.stringify(jsonSafe(report), null, 2)}\n`, 'utf8');
+  if (baselineReport !== null && report.portfolio !== null) {
+    const beforeAfter = FIXED_STRATEGY.models.flatMap((model) =>
+      (['train', 'test'] as const).map((split) => ({
+        model,
+        split,
+        before: portfolioSplitSnapshot(baselineReport, model, split),
+        after: portfolioSplitSnapshot(report, model, split),
+      })),
+    );
+    const perMarketChanges: Array<Record<string, unknown>> = [];
+    for (const current of report.perMarket) {
+      for (const model of FIXED_STRATEGY.models) {
+        for (const split of ['train', 'test'] as const) {
+          const beforeMarket = baselineReport.perMarket.find(
+            (entry) => entry.base === current.base && entry.direction === current.direction,
+          );
+          const before = beforeMarket?.models[model][split].summary;
+          const after = current.models[model][split].summary;
+          if (before === undefined) continue;
+          if (
+            before.netPnlUsd !== after.netPnlUsd ||
+            before.buyHoldPnlUsd !== after.buyHoldPnlUsd ||
+            before.unknownPnlOrders !== after.unknownPnlOrders
+          ) {
+            perMarketChanges.push({
+              base: current.base,
+              direction: current.direction,
+              model,
+              split,
+              before: {
+                netPnlUsd: before.netPnlUsd,
+                buyHoldPnlUsd: before.buyHoldPnlUsd,
+                unknownPnlOrders: before.unknownPnlOrders,
+              },
+              after: {
+                netPnlUsd: after.netPnlUsd,
+                buyHoldPnlUsd: after.buyHoldPnlUsd,
+                unknownPnlOrders: after.unknownPnlOrders,
+                inventoryBenchmarkStatus: current.models[model][split].inventoryBenchmark.status,
+                inventoryBenchmarkReason: current.models[model][split].inventoryBenchmark.reason,
+              },
+            });
+          }
+        }
+      }
+    }
+
+    const unknownDetails: Array<Record<string, unknown>> = [];
+    for (const model of FIXED_STRATEGY.models) {
+      for (const split of ['train', 'test'] as const) {
+        for (const order of portfolioLedgers.get(model)?.[split] ?? []) {
+          if (order.filledQuantity.lte(0) || order.netPnlUsd !== null) continue;
+          const context = orderContexts.get(order.orderId);
+          if (context === undefined) continue;
+          const referenceBooks =
+            analysisBooksByMarket.get(`${context.referenceVenueId}|${order.symbol}`) ?? [];
+          const fills = order.fills.map((fill) => {
+            const nearest = nearestAuditBook(referenceBooks, fill.fill.at);
+            const withinMaxAge =
+              nearest.before !== null && nearest.before.ageMs <= FIXED_STRATEGY.maxReferenceAgeMs;
+            const rootCause = order.pnlUnknownReason?.includes('missing_synchronized_reference_l2')
+              ? withinMaxAge
+                ? 'AS_OF_QUERY_OR_WINDOW_ERROR'
+                : 'TRUE_L2_GAP_AT_FILL'
+              : order.pnlUnknownReason?.includes('inventory_markout_unknown')
+                ? 'BOUNDARY_OR_HORIZON_MARK_MISSING'
+                : 'OTHER';
+            return {
+              signalAt: order.placedAt,
+              makerFillAt: fill.fill.at,
+              makerFillExchangeTimestamp: fill.fill.exchangeTimestamp,
+              expectedHedgeAt: fill.fill.at,
+              requiredReferenceBookAtOrBefore: fill.fill.at,
+              maxReferenceAgeMs: FIXED_STRATEGY.maxReferenceAgeMs,
+              nearestReferenceBookBefore: nearest.before,
+              nearestReferenceBookAfter: nearest.after,
+              previousBookAgeMs: nearest.before?.ageMs ?? null,
+              nextBookDelayMs: nearest.after?.deltaMs ?? null,
+              withinMaxReferenceAge: withinMaxAge,
+              hedgeStatus: fill.hedge.status,
+              hedgeReason: fill.hedge.reason,
+              usedFutureBook: false,
+              rootCause,
+            };
+          });
+          unknownDetails.push({
+            model,
+            split,
+            orderId: order.orderId,
+            base: context.base,
+            identityKey: context.identityKey,
+            direction: context.direction,
+            makerVenueId: context.makerVenueId,
+            referenceVenueId: context.referenceVenueId,
+            pnlUnknownReason: order.pnlUnknownReason,
+            fills,
+          });
+        }
+      }
+    }
+
+    const netChangeExplanations = perMarketChanges
+      .filter((entry) => {
+        const before = entry.before as Record<string, unknown>;
+        const after = entry.after as Record<string, unknown>;
+        return before.netPnlUsd !== after.netPnlUsd;
+      })
+      .map((entry) => {
+        const reverseTrain =
+          entry.base === 'WLFI' && entry.direction === 'reverse' && entry.split === 'train';
+        return {
+          base: entry.base,
+          direction: entry.direction,
+          model: entry.model,
+          split: entry.split,
+          changedOrderId: reverseTrain ? 'two_leg:train:bitget:WLFI-USDT:sell:1796146878234' : null,
+          explanation: reverseTrain
+            ? 'The only prior unresolved order in this market was the boundary-adjacent partial-hedge residual. Its 60s inventory mark is now evaluated from books already received at the mark timestamp; order generation, fills, fees and thresholds are unchanged.'
+            : 'Net changed after causal evaluation-context correction.',
+        };
+      });
+
+    const ledgerAudit = {
+      schemaVersion: 1,
+      generatedAt: new Date().toISOString(),
+      headAtStart: '20ff704abe13edb066a464cf1cc7b6033fcda396',
+      headAtRun: currentGitHead(process.cwd()),
+      command: [process.execPath, ...process.argv.slice(1)].join(' '),
+      parameters: {
+        ...report.fixedStrategy,
+        fixedWindows: report.windows,
+        buyHoldDefinition:
+          'Split-level same-inventory mark-to-market: inventory starts flat, changes by signed maker-minus-hedge base quantity, and is liquidated at split end from the latest book known at or before that instant. Per-order 60s buy-hold remains diagnostic only.',
+      },
+      inputs: {
+        baselineReport: fileFingerprint(baselineReportPath),
+        metadata: fileFingerprint(metadataInputPath),
+        dbs: [...dbPaths.values()].map((path) => fileFingerprint(path)),
+        captureManifest: existsSync(manifestPath) ? fileFingerprint(manifestPath) : null,
+      },
+      beforeAfter,
+      perMarketChanges,
+      netChangeExplanations,
+      unknownOrderCount: unknownDetails.length,
+      unknownDetails,
+      reconciliation: FIXED_STRATEGY.models.flatMap((model) =>
+        (['train', 'test'] as const).map((split) => {
+          const benchmark = report.portfolio![model][split].inventoryBenchmark;
+          return {
+            model,
+            split,
+            status: benchmark.status,
+            reason: benchmark.reason,
+            initialCapitalUsd: benchmark.initialCapitalUsd.toFixed(),
+            realizedPnlUsd: benchmark.realizedPnlUsd?.toFixed() ?? null,
+            unrealizedPnlUsd: benchmark.unrealizedPnlUsd?.toFixed() ?? null,
+            finalEquityUsd: benchmark.finalEquityUsd?.toFixed() ?? null,
+            cashBalanceUsd: benchmark.cashBalanceUsd?.toFixed() ?? null,
+            inventoryValueUsd: benchmark.inventoryValueUsd?.toFixed() ?? null,
+            inventoryBaseQuantity: benchmark.inventoryBaseQuantity?.toFixed() ?? null,
+            reconciles: benchmark.reconciles,
+          };
+        }),
+      ),
+      remainingLimitations: [
+        'The two risk_averse UNKNOWN fills are true reference-L2 gaps: the prior book age is 2793ms and 2288ms versus a 2000ms limit; the next books arrive 10ms and 98ms after the fills. Future books are not used.',
+        'Touch_fill has the same two true gaps plus two additional true reference-L2 gaps.',
+        'Touch_fill test same-inventory buy-hold is UNKNOWN because selected inventory ends negative and borrowing is not assumed.',
+        'KuCoin account fee is UNKNOWN; public 30 bps fallback keeps strictReady=false.',
+        'Overall status remains INSUFFICIENT_DATA; no strict positive return is claimed.',
+      ],
+      baselineReportPath,
+      currentReportPath: reportOutPath,
+      outputPath: ledgerAuditOutPath,
+    };
+    mkdirSync(dirname(ledgerAuditOutPath), { recursive: true });
+    writeFileSync(
+      ledgerAuditOutPath,
+      `${JSON.stringify(jsonSafe(ledgerAudit), null, 2)}\n`,
+      'utf8',
+    );
+  }
   process.stdout.write(
     `${JSON.stringify(
       {

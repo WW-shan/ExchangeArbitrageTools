@@ -17,6 +17,7 @@ import {
   venueFeesFromMetadata,
   type AssessmentStatus,
   type MakerQueueData,
+  type InventoryMarkToMarketResult,
   type MakerQueueLoadStats,
   type MarketConstraints,
   type ModelRunResult,
@@ -135,6 +136,7 @@ function serializeDecision(
       unknownPnlReasons: result.summary.unknownPnlReasons,
       distinctMarkets: result.summary.distinctMarkets,
     },
+    inventoryBenchmark: jsonSafe(result.inventoryBenchmark),
     curve: result.curve.map((point) => ({
       at: point.at,
       atIso: new Date(point.at).toISOString(),
@@ -614,6 +616,101 @@ function combineStatuses(statuses: readonly AssessmentStatus[]): AssessmentStatu
   return 'INSUFFICIENT_DATA';
 }
 
+function sumOptionalDecimals(values: readonly (Decimal | null)[]): Decimal | null {
+  const known = values.filter((value): value is Decimal => value !== null);
+  return known.length === values.length
+    ? known.reduce((sum, value) => sum.plus(value), new Decimal(0))
+    : null;
+}
+
+function mergeInventoryBenchmarks(
+  results: readonly ModelRunResult[],
+  split: 'train' | 'test',
+): InventoryMarkToMarketResult {
+  const benchmarks = results.map((result) => result[split].inventoryBenchmark);
+  const unknown = benchmarks.find((benchmark) => benchmark.status !== 'OK');
+  const initialCapitalUsd = benchmarks
+    .map((benchmark) => benchmark.initialCapitalUsd)
+    .reduce((sum, value) => sum.plus(value), new Decimal(0));
+  const perOrderKnown = sumOptionalDecimals(
+    benchmarks.map((benchmark) => benchmark.perOrderBuyHoldKnownSubtotalUsd),
+  );
+  const perOrderUnknownOrders = benchmarks.reduce(
+    (sum, benchmark) => sum + benchmark.perOrderBuyHoldUnknownOrders,
+    0,
+  );
+  if (unknown !== undefined) {
+    return {
+      status: 'UNKNOWN',
+      reason: unknown.reason ?? 'inventory_benchmark_unknown',
+      initialCapitalUsd,
+      cashBalanceUsd: null,
+      cashDeltaUsd: benchmarks
+        .map((benchmark) => benchmark.cashDeltaUsd)
+        .reduce((sum, value) => sum.plus(value), new Decimal(0)),
+      realizedPnlUsd: null,
+      unrealizedPnlUsd: null,
+      buyHoldPnlUsd: null,
+      terminalNetPnlUsd: null,
+      finalEquityUsd: null,
+      inventoryCostBasisUsd: null,
+      inventoryValueUsd: null,
+      inventoryBaseQuantity: null,
+      reconciles: false,
+      requiresBorrow: benchmarks.some((benchmark) => benchmark.requiresBorrow),
+      perOrderBuyHoldKnownSubtotalUsd: perOrderKnown,
+      perOrderBuyHoldUnknownOrders: perOrderUnknownOrders,
+      positions: benchmarks.flatMap((benchmark) => benchmark.positions),
+    };
+  }
+  const cashBalanceUsd = benchmarks
+    .map((benchmark) => benchmark.cashBalanceUsd!)
+    .reduce((sum, value) => sum.plus(value), new Decimal(0));
+  const cashDeltaUsd = benchmarks
+    .map((benchmark) => benchmark.cashDeltaUsd)
+    .reduce((sum, value) => sum.plus(value), new Decimal(0));
+  const realizedPnlUsd = benchmarks
+    .map((benchmark) => benchmark.realizedPnlUsd!)
+    .reduce((sum, value) => sum.plus(value), new Decimal(0));
+  const unrealizedPnlUsd = benchmarks
+    .map((benchmark) => benchmark.unrealizedPnlUsd!)
+    .reduce((sum, value) => sum.plus(value), new Decimal(0));
+  const buyHoldPnlUsd = benchmarks
+    .map((benchmark) => benchmark.buyHoldPnlUsd!)
+    .reduce((sum, value) => sum.plus(value), new Decimal(0));
+  const terminalNetPnlUsd = realizedPnlUsd.plus(unrealizedPnlUsd);
+  const finalEquityUsd = initialCapitalUsd.plus(terminalNetPnlUsd);
+  const inventoryCostBasisUsd = benchmarks
+    .map((benchmark) => benchmark.inventoryCostBasisUsd!)
+    .reduce((sum, value) => sum.plus(value), new Decimal(0));
+  const inventoryValueUsd = benchmarks
+    .map((benchmark) => benchmark.inventoryValueUsd!)
+    .reduce((sum, value) => sum.plus(value), new Decimal(0));
+  const inventoryBaseQuantity = benchmarks
+    .map((benchmark) => benchmark.inventoryBaseQuantity!)
+    .reduce((sum, value) => sum.plus(value), new Decimal(0));
+  return {
+    status: 'OK',
+    reason: null,
+    initialCapitalUsd,
+    cashBalanceUsd,
+    cashDeltaUsd,
+    realizedPnlUsd,
+    unrealizedPnlUsd,
+    buyHoldPnlUsd,
+    terminalNetPnlUsd,
+    finalEquityUsd,
+    inventoryCostBasisUsd,
+    inventoryValueUsd,
+    inventoryBaseQuantity,
+    reconciles: benchmarks.every((benchmark) => benchmark.reconciles),
+    requiresBorrow: benchmarks.some((benchmark) => benchmark.requiresBorrow),
+    perOrderBuyHoldKnownSubtotalUsd: perOrderKnown,
+    perOrderBuyHoldUnknownOrders: perOrderUnknownOrders,
+    positions: benchmarks.flatMap((benchmark) => benchmark.positions),
+  };
+}
+
 function mergeModelResults(input: {
   scope: 'calibration' | 'two_leg';
   results: readonly ModelRunResult[];
@@ -622,7 +719,16 @@ function mergeModelResults(input: {
 }): ModelRunResult {
   const mergeSplit = (split: 'train' | 'test') => {
     const ledger = input.results.flatMap((result) => result[split].ledger);
-    const summary = summarizeLedger(ledger);
+    const baseSummary = summarizeLedger(ledger);
+    const inventoryBenchmark = mergeInventoryBenchmarks(input.results, split);
+    const summary = {
+      ...baseSummary,
+      buyHoldPnlUsd: inventoryBenchmark.buyHoldPnlUsd,
+      netVsBuyHoldUsd:
+        baseSummary.netPnlUsd === null || inventoryBenchmark.buyHoldPnlUsd === null
+          ? null
+          : baseSummary.netPnlUsd.minus(inventoryBenchmark.buyHoldPnlUsd),
+    };
     const window = input.windows[split];
     return {
       summary,
@@ -634,6 +740,7 @@ function mergeModelResults(input: {
       }),
       ledger,
       curve: buildLedgerCurve(ledger),
+      inventoryBenchmark,
     };
   };
   const train = mergeSplit('train');

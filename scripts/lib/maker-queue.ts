@@ -1234,6 +1234,25 @@ export function splitTimeWindows(
   };
 }
 
+/** Selects books that may be queried by causal as-of evaluation for a split. */
+export function evaluationBookContext(
+  books: readonly MakerQueueBook[],
+  window: TimeWindow,
+  maxBookAgeMs: number,
+  lookaheadMs = MARKOUT_HORIZON_MS['60s'],
+): MakerQueueBook[] {
+  if (!Number.isInteger(maxBookAgeMs) || maxBookAgeMs < 0) {
+    throw new Error('maxBookAgeMs must be a non-negative integer');
+  }
+  if (!Number.isInteger(lookaheadMs) || lookaheadMs < 0) {
+    throw new Error('lookaheadMs must be a non-negative integer');
+  }
+  return books.filter(
+    (book) =>
+      book.availableAt >= window.start - maxBookAgeMs &&
+      book.availableAt <= window.end + lookaheadMs,
+  );
+}
 export function orderIdFor(parts: {
   scope: 'calibration' | 'two_leg';
   split: 'train' | 'test';
@@ -1468,6 +1487,261 @@ export function evaluateQueueOrder(input: {
     fills: fillEvaluations,
   };
 }
+export interface InventoryMarkToMarketPosition {
+  venueId: string;
+  symbol: string;
+  baseQuantity: Decimal;
+  minimumBaseQuantity: Decimal;
+  averageEntryPriceUsd: Decimal | null;
+  costBasisUsd: Decimal;
+  markPriceUsd: Decimal | null;
+  inventoryValueUsd: Decimal | null;
+  unrealizedPnlUsd: Decimal | null;
+  status: 'OK' | 'UNKNOWN';
+  reason: string | null;
+}
+
+export interface InventoryMarkToMarketResult {
+  status: 'OK' | 'UNKNOWN';
+  reason: string | null;
+  initialCapitalUsd: Decimal;
+  cashBalanceUsd: Decimal | null;
+  cashDeltaUsd: Decimal;
+  realizedPnlUsd: Decimal | null;
+  unrealizedPnlUsd: Decimal | null;
+  buyHoldPnlUsd: Decimal | null;
+  terminalNetPnlUsd: Decimal | null;
+  finalEquityUsd: Decimal | null;
+  inventoryCostBasisUsd: Decimal | null;
+  inventoryValueUsd: Decimal | null;
+  inventoryBaseQuantity: Decimal | null;
+  reconciles: boolean;
+  requiresBorrow: boolean;
+  perOrderBuyHoldKnownSubtotalUsd: Decimal | null;
+  perOrderBuyHoldUnknownOrders: number;
+  positions: InventoryMarkToMarketPosition[];
+}
+
+interface MutableInventoryPosition {
+  venueId: string;
+  symbol: string;
+  quantity: Decimal;
+  minimumQuantity: Decimal;
+  costBasisUsd: Decimal;
+}
+
+function applyInventoryDelta(
+  position: MutableInventoryPosition,
+  delta: Decimal,
+  price: Decimal,
+): void {
+  if (delta.isZero()) return;
+  const oldQuantity = position.quantity;
+  const newQuantity = oldQuantity.plus(delta);
+  if (oldQuantity.isZero() || oldQuantity.mul(delta).gt(0)) {
+    position.costBasisUsd = position.costBasisUsd.plus(delta.mul(price));
+  } else {
+    const closingQuantity = Decimal.min(oldQuantity.abs(), delta.abs());
+    const sign = oldQuantity.isPositive() ? new Decimal(1) : new Decimal(-1);
+    const averageCost = position.costBasisUsd.div(oldQuantity);
+    position.costBasisUsd = position.costBasisUsd.minus(averageCost.mul(closingQuantity).mul(sign));
+    const remainingDelta = delta.plus(sign.mul(closingQuantity));
+    if (remainingDelta.isZero()) {
+      position.costBasisUsd = ZERO;
+    } else {
+      position.costBasisUsd = position.costBasisUsd.plus(remainingDelta.mul(price));
+    }
+  }
+  position.quantity = newQuantity;
+  if (newQuantity.lt(position.minimumQuantity)) position.minimumQuantity = newQuantity;
+}
+
+function sumDecimalsOrNull(values: readonly (Decimal | null)[]): Decimal | null {
+  const known = values.filter((value): value is Decimal => value !== null);
+  return known.length === 0 ? null : known.reduce((sum, value) => sum.plus(value), ZERO);
+}
+
+/**
+ * Research-only split-level mark-to-market. Inventory starts flat, changes by
+ * the signed maker-minus-hedge quantity of every fill, and is liquidated at the
+ * split end using the latest book known at that instant. Per-order 60s
+ * markouts remain diagnostic and do not gate this benchmark.
+ */
+export function buildInventoryMarkToMarket(input: {
+  ledger: readonly MakerOrderLedger[];
+  endAt: number;
+  booksByMarket: ReadonlyMap<string, readonly MakerQueueBook[]>;
+  maxBookAgeMs: number;
+  initialCapitalUsd: Decimal;
+}): InventoryMarkToMarketResult {
+  if (!input.initialCapitalUsd.isFinite() || input.initialCapitalUsd.lte(0)) {
+    throw new Error('initialCapitalUsd must be positive');
+  }
+  if (!Number.isInteger(input.maxBookAgeMs) || input.maxBookAgeMs < 0) {
+    throw new Error('maxBookAgeMs must be a non-negative integer');
+  }
+  const positions = new Map<string, MutableInventoryPosition>();
+  let cashDeltaUsd = ZERO;
+  for (const order of input.ledger) {
+    const key = `${order.venueId}|${order.symbol}`;
+    const position = positions.get(key) ?? {
+      venueId: order.venueId,
+      symbol: order.symbol,
+      quantity: ZERO,
+      minimumQuantity: ZERO,
+      costBasisUsd: ZERO,
+    };
+    positions.set(key, position);
+    for (const fill of order.fills) {
+      const quantity = fill.fill.quantity;
+      const price = fill.fill.price;
+      const hedgeQuantity = fill.hedge.hedgedQuantity;
+      const hedgePrice = fill.hedge.averagePrice ?? ZERO;
+      const hedgeCost = fill.hedge.feeUsd.plus(fill.hedge.extraSlippageUsd);
+      const netBaseDelta =
+        order.side === 'buy' ? quantity.minus(hedgeQuantity) : hedgeQuantity.minus(quantity);
+      cashDeltaUsd =
+        order.side === 'buy'
+          ? cashDeltaUsd
+              .minus(quantity.mul(price))
+              .minus(fill.makerFeeUsd)
+              .plus(hedgeQuantity.mul(hedgePrice))
+              .minus(hedgeCost)
+          : cashDeltaUsd
+              .plus(quantity.mul(price))
+              .minus(fill.makerFeeUsd)
+              .minus(hedgeQuantity.mul(hedgePrice))
+              .minus(hedgeCost);
+      applyInventoryDelta(position, netBaseDelta, price);
+    }
+  }
+
+  const markedPositions: InventoryMarkToMarketPosition[] = [];
+  let totalInventoryValueUsd = ZERO;
+  let totalCostBasisUsd = ZERO;
+  let requiresBorrow = false;
+  let unknownReason: string | null = null;
+  for (const position of positions.values()) {
+    const books = input.booksByMarket.get(`${position.venueId}|${position.symbol}`) ?? [];
+    const endBook = latestBookAtOrBefore(books, input.endAt, input.maxBookAgeMs);
+    let markPriceUsd: Decimal | null = null;
+    let inventoryValueUsd: Decimal | null = null;
+    let unrealizedPnlUsd: Decimal | null = null;
+    let status: 'OK' | 'UNKNOWN' = 'OK';
+    let reason: string | null = null;
+    if (position.quantity.isZero()) {
+      unrealizedPnlUsd = ZERO;
+    } else {
+      const level =
+        endBook === null
+          ? undefined
+          : position.quantity.isPositive()
+            ? bestBid(endBook)
+            : bestAsk(endBook);
+      if (endBook === null || level === undefined) {
+        status = 'UNKNOWN';
+        reason = 'missing_end_asof_book_for_inventory';
+        unknownReason = reason;
+      } else {
+        markPriceUsd = level.price;
+        inventoryValueUsd = position.quantity.mul(markPriceUsd);
+        unrealizedPnlUsd = inventoryValueUsd.minus(position.costBasisUsd);
+        totalInventoryValueUsd = totalInventoryValueUsd.plus(inventoryValueUsd);
+      }
+    }
+    if (inventoryValueUsd === null) {
+      inventoryValueUsd = ZERO;
+    }
+    if (unrealizedPnlUsd === null) unrealizedPnlUsd = null;
+    totalCostBasisUsd = totalCostBasisUsd.plus(position.costBasisUsd);
+    if (position.minimumQuantity.lt(0)) {
+      requiresBorrow = true;
+      status = 'UNKNOWN';
+      reason = 'negative_inventory_requires_borrow';
+      unknownReason = reason;
+      unrealizedPnlUsd = null;
+      inventoryValueUsd = null;
+    }
+    markedPositions.push({
+      venueId: position.venueId,
+      symbol: position.symbol,
+      baseQuantity: position.quantity,
+      minimumBaseQuantity: position.minimumQuantity,
+      averageEntryPriceUsd: position.quantity.isZero()
+        ? null
+        : position.costBasisUsd.div(position.quantity),
+      costBasisUsd: position.costBasisUsd,
+      markPriceUsd,
+      inventoryValueUsd,
+      unrealizedPnlUsd,
+      status,
+      reason,
+    });
+  }
+  const perOrderFilled = input.ledger.filter((order) => order.filledQuantity.gt(0));
+  const perOrderBuyHoldKnownSubtotalUsd = sumDecimalsOrNull(
+    perOrderFilled.map((order) => order.buyHoldPnlUsd),
+  );
+  const perOrderBuyHoldUnknownOrders = perOrderFilled.filter(
+    (order) => order.buyHoldPnlUsd === null,
+  ).length;
+  const cashBalanceUsd = input.initialCapitalUsd.plus(cashDeltaUsd);
+  if (cashBalanceUsd.lt(0)) {
+    requiresBorrow = true;
+    unknownReason = 'negative_cash_requires_borrow';
+  }
+  const status: 'OK' | 'UNKNOWN' = unknownReason === null ? 'OK' : 'UNKNOWN';
+  if (status === 'UNKNOWN') {
+    return {
+      status,
+      reason: unknownReason,
+      initialCapitalUsd: input.initialCapitalUsd,
+      cashBalanceUsd: null,
+      cashDeltaUsd,
+      realizedPnlUsd: null,
+      unrealizedPnlUsd: null,
+      buyHoldPnlUsd: null,
+      terminalNetPnlUsd: null,
+      finalEquityUsd: null,
+      inventoryCostBasisUsd: null,
+      inventoryValueUsd: null,
+      inventoryBaseQuantity: null,
+      reconciles: false,
+      requiresBorrow,
+      perOrderBuyHoldKnownSubtotalUsd,
+      perOrderBuyHoldUnknownOrders,
+      positions: markedPositions,
+    };
+  }
+  const realizedPnlUsd = cashDeltaUsd.plus(totalCostBasisUsd);
+  const unrealizedPnlUsd = totalInventoryValueUsd.minus(totalCostBasisUsd);
+  const buyHoldPnlUsd = unrealizedPnlUsd;
+  const terminalNetPnlUsd = realizedPnlUsd.plus(unrealizedPnlUsd);
+  const finalEquityUsd = input.initialCapitalUsd.plus(terminalNetPnlUsd);
+  return {
+    status,
+    reason: null,
+    initialCapitalUsd: input.initialCapitalUsd,
+    cashBalanceUsd,
+    cashDeltaUsd,
+    realizedPnlUsd,
+    unrealizedPnlUsd,
+    buyHoldPnlUsd,
+    terminalNetPnlUsd,
+    finalEquityUsd,
+    inventoryCostBasisUsd: totalCostBasisUsd,
+    inventoryValueUsd: totalInventoryValueUsd,
+    inventoryBaseQuantity: [...positions.values()].reduce(
+      (sum, position) => sum.plus(position.quantity),
+      ZERO,
+    ),
+    reconciles: finalEquityUsd.eq(cashBalanceUsd.plus(totalInventoryValueUsd)),
+    requiresBorrow,
+    perOrderBuyHoldKnownSubtotalUsd,
+    perOrderBuyHoldUnknownOrders,
+    positions: markedPositions,
+  };
+}
 export interface LedgerSummary {
   orders: number;
   filledOrders: number;
@@ -1679,6 +1953,7 @@ export interface ModelSplitResult {
   decision: AssessmentDecision;
   ledger: MakerOrderLedger[];
   curve: CurvePoint[];
+  inventoryBenchmark: InventoryMarkToMarketResult;
 }
 
 export interface ModelRunResult {
@@ -1708,6 +1983,7 @@ export interface MakerQueueRunOptions {
   extraSlippageBps: Decimal;
   queueParameters: QueueSimulationParameters;
   seed: number;
+  initialCapitalUsd?: Decimal;
   windows?: { cutoffAt: number; train: TimeWindow; test: TimeWindow };
 }
 
@@ -1918,6 +2194,8 @@ function runScopeModel(input: {
   makerBooks: readonly MakerQueueBook[];
   makerTrades: readonly MakerQueueTrade[];
   referenceBooks: readonly MakerQueueBook[];
+  evaluationMakerBooks: readonly MakerQueueBook[];
+  evaluationReferenceBooks: readonly MakerQueueBook[];
   referenceVenueId: string;
   makerConstraints: ReadonlyMap<string, MarketConstraints>;
   referenceConstraints: ReadonlyMap<string, MarketConstraints>;
@@ -1929,10 +2207,17 @@ function runScopeModel(input: {
   queueParameters: QueueSimulationParameters;
   seed: number;
   wsProvenanceComplete: boolean;
+  initialCapitalUsd: Decimal;
 }): ModelSplitResult {
   const booksBySymbol = groupBooks(input.makerBooks);
   const tradesBySymbol = groupTrades(input.makerTrades);
-  const referenceBySymbol = groupBooks(input.referenceBooks);
+  const evaluationBooksByMarket = new Map<string, MakerQueueBook[]>();
+  for (const book of input.evaluationMakerBooks) {
+    const key = `${book.venueId}|${book.symbol}`;
+    const books = evaluationBooksByMarket.get(key) ?? [];
+    books.push(book);
+    evaluationBooksByMarket.set(key, books);
+  }
   const eventCache = new Map<string, QueueMarketEvent[]>();
   const random = mulberry32(input.seed);
   const ledger: MakerOrderLedger[] = [];
@@ -1968,8 +2253,8 @@ function runScopeModel(input: {
         split: input.split,
         model: input.model,
         simulation,
-        makerBooks: booksBySymbol.get(symbol) ?? [],
-        referenceBooks: referenceBySymbol.get(symbol) ?? [],
+        makerBooks: input.evaluationMakerBooks.filter((book) => book.symbol === symbol),
+        referenceBooks: input.evaluationReferenceBooks.filter((book) => book.symbol === symbol),
         referenceVenueId: input.scope === 'two_leg' ? input.referenceVenueId : null,
         referenceConstraints,
         makerFees,
@@ -1979,7 +2264,23 @@ function runScopeModel(input: {
       }),
     );
   }
-  const summary = summarizeLedger(ledger);
+  const baseSummary = summarizeLedger(ledger);
+  const inventoryBenchmark = buildInventoryMarkToMarket({
+    ledger,
+    endAt: input.window.end,
+    booksByMarket: evaluationBooksByMarket,
+    maxBookAgeMs: input.maxReferenceAgeMs,
+    initialCapitalUsd: input.initialCapitalUsd,
+  });
+  const buyHoldPnlUsd = inventoryBenchmark.buyHoldPnlUsd;
+  const summary: LedgerSummary = {
+    ...baseSummary,
+    buyHoldPnlUsd,
+    netVsBuyHoldUsd:
+      baseSummary.netPnlUsd === null || buyHoldPnlUsd === null
+        ? null
+        : baseSummary.netPnlUsd.minus(buyHoldPnlUsd),
+  };
   return {
     summary,
     decision: assessLedger({
@@ -1990,6 +2291,7 @@ function runScopeModel(input: {
     }),
     ledger,
     curve: buildLedgerCurve(ledger),
+    inventoryBenchmark,
   };
 }
 
@@ -2003,9 +2305,16 @@ export function runMakerQueueBacktest(options: MakerQueueRunOptions): MakerQueue
     throw new Error(`no WebSocket books for maker venue ${makerVenueId}`);
   const windows = options.windows ?? splitTimeWindows(makerBooks, options.trainFraction);
   const splits = ['train', 'test'] as const;
+  const evaluationLookaheadMs = 60_000 + options.maxReferenceAgeMs;
   const bySplit = new Map<
     'train' | 'test',
-    { books: MakerQueueBook[]; trades: MakerQueueTrade[]; reference: MakerQueueBook[] }
+    {
+      books: MakerQueueBook[];
+      trades: MakerQueueTrade[];
+      reference: MakerQueueBook[];
+      evaluationMakerBooks: MakerQueueBook[];
+      evaluationReferenceBooks: MakerQueueBook[];
+    }
   >();
   for (const split of splits) {
     const window = windows[split];
@@ -2018,6 +2327,18 @@ export function runMakerQueueBacktest(options: MakerQueueRunOptions): MakerQueue
       ),
       reference: referenceBooks.filter(
         (book) => book.availableAt >= window.start && book.availableAt <= window.end,
+      ),
+      evaluationMakerBooks: evaluationBookContext(
+        makerBooks,
+        window,
+        options.maxReferenceAgeMs,
+        evaluationLookaheadMs,
+      ),
+      evaluationReferenceBooks: evaluationBookContext(
+        referenceBooks,
+        window,
+        options.maxReferenceAgeMs,
+        evaluationLookaheadMs,
       ),
     });
   }
@@ -2100,6 +2421,8 @@ export function runMakerQueueBacktest(options: MakerQueueRunOptions): MakerQueue
                 makerBooks: splitData.books,
                 makerTrades: splitData.trades,
                 referenceBooks: splitData.reference,
+                evaluationMakerBooks: splitData.evaluationMakerBooks,
+                evaluationReferenceBooks: splitData.evaluationReferenceBooks,
                 referenceVenueId,
                 makerConstraints: options.makerConstraints,
                 referenceConstraints: options.referenceConstraints,
@@ -2114,6 +2437,7 @@ export function runMakerQueueBacktest(options: MakerQueueRunOptions): MakerQueue
                   (scope === 'two_leg' ? 10_000 : 0) +
                   QUEUE_MODELS.indexOf(model) * 100,
                 wsProvenanceComplete,
+                initialCapitalUsd: options.initialCapitalUsd ?? options.notionalUsd,
               }),
             ];
           }),

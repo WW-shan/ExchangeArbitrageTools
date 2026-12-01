@@ -3,7 +3,10 @@ import { Decimal } from '@arb/core';
 import {
   DEFAULT_QUEUE_PARAMETERS,
   assessLedger,
+  buildInventoryMarkToMarket,
   buildQueueEventStream,
+  evaluateMarkout,
+  evaluationBookContext,
   executeHedge,
   latestBookAtOrBefore,
   simulateQueueOrder,
@@ -346,5 +349,541 @@ describe('sparse data assessment', () => {
     expect(decision.status).toBe('INSUFFICIENT_DATA');
     expect(decision.reasons).toContain('split_duration_below_threshold');
     expect(decision.reasons).toContain('fill_sample_below_threshold');
+  });
+});
+
+describe('split-boundary as-of evaluation', () => {
+  it('includes only causal lookback/lookahead books for a split', () => {
+    const window = { name: 'train' as const, start: 1_000, end: 2_000 };
+    const books = [
+      book({ id: 1, at: 899 }),
+      book({ id: 2, at: 900 }),
+      book({ id: 3, at: 1_000 }),
+      book({ id: 4, at: 2_000 }),
+      book({ id: 5, at: 2_100 }),
+      book({ id: 6, at: 2_100, bid: '101', ask: '102' }),
+      book({ id: 7, at: 2_200 }),
+    ];
+    expect(evaluationBookContext(books, window, 100, 100).map((entry) => entry.id)).toEqual([
+      2, 3, 4, 5, 6,
+    ]);
+  });
+
+  it('never selects a book received after the as-of timestamp', () => {
+    const books = [
+      book({ id: 1, at: 1_500, bid: '100', ask: '101' }),
+      book({ id: 2, at: 2_001, bid: '200', ask: '201' }),
+    ];
+    expect(latestBookAtOrBefore(books, 2_000, 1_000)?.id).toBe(1);
+    expect(latestBookAtOrBefore(books, 2_000, 100)).toBeNull();
+  });
+
+  it('uses the book at the 60s fill horizon and ignores later books', () => {
+    const at = 1_000_000;
+    const horizonBook = book({
+      id: 1,
+      at: at + 60_000,
+      bid: '103',
+      ask: '104',
+    });
+    const futureBook = book({
+      id: 2,
+      at: at + 60_100,
+      bid: '150',
+      ask: '151',
+    });
+    const result = evaluateMarkout({
+      orders: [horizonBook, futureBook],
+      afterAt: at,
+      horizon: '60s',
+      side: 'buy',
+      fillQuantity: D('1'),
+      fillPrice: D('100'),
+      maxBookAgeMs: 100,
+    });
+    expect(result.status).toBe('OK');
+    expect(result.bookAt).toBe(at + 60_000);
+    expect(result.mid?.toFixed()).toBe('103.5');
+    const missing = evaluateMarkout({
+      orders: [futureBook],
+      afterAt: at,
+      horizon: '60s',
+      side: 'buy',
+      fillQuantity: D('1'),
+      fillPrice: D('100'),
+      maxBookAgeMs: 100,
+    });
+    expect(missing.status).toBe('UNKNOWN');
+    expect(missing.bookAt).toBeNull();
+  });
+});
+
+describe('split inventory mark-to-market', () => {
+  it('produces a complete same-inventory buy-hold benchmark and reconciles cash plus inventory', () => {
+    const ledger: MakerOrderLedger[] = [
+      {
+        orderId: 'buy-1',
+        scope: 'two_leg',
+        split: 'train',
+        model: 'risk_averse',
+        venueId: 'bitget',
+        referenceVenueId: 'gateio',
+        symbol: 'ABC/USDT',
+        side: 'buy',
+        price: D('100'),
+        requestedQuantity: D('1'),
+        queueAheadAtPlacement: D('0'),
+        placedAt: 1_000,
+        expiresAt: 31_000,
+        status: 'partial',
+        reason: null,
+        filledQuantity: D('1'),
+        fillRatio: D('1'),
+        timeToFirstFillMs: 0,
+        timeToFullFillMs: null,
+        makerFeeUsd: D('0'),
+        hedgeStatus: 'partially_hedged',
+        hedgeQuantity: D('0.5'),
+        hedgeTargetQuantity: D('0.5'),
+        residualQuantity: D('0.5'),
+        hedgeNotionalUsd: D('50.5'),
+        hedgeFeeUsd: D('0'),
+        hedgeSlippageBps: D('0'),
+        realizedPnlUsd: null,
+        inventoryMarkoutUsd: null,
+        netPnlUsd: null,
+        markout1sBps: null,
+        markout1sUsd: null,
+        markout10sBps: null,
+        markout10sUsd: null,
+        markout60sBps: null,
+        markout60sUsd: null,
+        buyHoldPnlUsd: null,
+        netVsBuyHoldUsd: null,
+        pnlUnknownReason: 'diagnostic_per_order_markout_missing',
+        fills: [
+          {
+            fill: {
+              at: 1_100,
+              exchangeTimestamp: 1_100,
+              tradeId: 1,
+              quantity: D('1'),
+              price: D('100'),
+            },
+            makerFeeUsd: D('0'),
+            makerCashUsd: D('100'),
+            hedge: {
+              status: 'partially_hedged',
+              venueId: 'gateio',
+              bookAt: 1_100,
+              targetQuantity: D('0.5'),
+              hedgedQuantity: D('0.5'),
+              residualQuantity: D('0.5'),
+              averagePrice: D('101'),
+              topPrice: D('101'),
+              slippageBps: D('0'),
+              notionalUsd: D('50.5'),
+              feeUsd: D('0'),
+              extraSlippageUsd: D('0'),
+              reason: 'partial_hedge_or_amount_step_residual',
+            },
+            realizedPnlUsd: D('0.5'),
+            markouts: {
+              '1s': {
+                status: 'UNKNOWN',
+                at: 2_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+              '10s': {
+                status: 'UNKNOWN',
+                at: 11_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+              '60s': {
+                status: 'UNKNOWN',
+                at: 61_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+            },
+            buyHoldPnlUsd: null,
+            inventoryMarkoutUsd: null,
+          },
+        ],
+      },
+      {
+        orderId: 'buy-2',
+        scope: 'two_leg',
+        split: 'train',
+        model: 'risk_averse',
+        venueId: 'bitget',
+        referenceVenueId: 'gateio',
+        symbol: 'ABC/USDT',
+        side: 'buy',
+        price: D('102'),
+        requestedQuantity: D('0.5'),
+        queueAheadAtPlacement: D('0'),
+        placedAt: 2_000,
+        expiresAt: 32_000,
+        status: 'filled',
+        reason: null,
+        filledQuantity: D('0.5'),
+        fillRatio: D('1'),
+        timeToFirstFillMs: 0,
+        timeToFullFillMs: 0,
+        makerFeeUsd: D('0'),
+        hedgeStatus: 'unhedged',
+        hedgeQuantity: D('0'),
+        hedgeTargetQuantity: D('0'),
+        residualQuantity: D('0.5'),
+        hedgeNotionalUsd: D('0'),
+        hedgeFeeUsd: D('0'),
+        hedgeSlippageBps: null,
+        realizedPnlUsd: null,
+        inventoryMarkoutUsd: null,
+        netPnlUsd: null,
+        markout1sBps: null,
+        markout1sUsd: null,
+        markout10sBps: null,
+        markout10sUsd: null,
+        markout60sBps: null,
+        markout60sUsd: null,
+        buyHoldPnlUsd: null,
+        netVsBuyHoldUsd: null,
+        pnlUnknownReason: 'hedge_unknown:missing_synchronized_reference_l2',
+        fills: [
+          {
+            fill: {
+              at: 2_100,
+              exchangeTimestamp: 2_100,
+              tradeId: 2,
+              quantity: D('0.5'),
+              price: D('102'),
+            },
+            makerFeeUsd: D('0'),
+            makerCashUsd: D('51'),
+            hedge: {
+              status: 'unknown',
+              venueId: 'gateio',
+              bookAt: null,
+              targetQuantity: D('0.5'),
+              hedgedQuantity: D('0'),
+              residualQuantity: D('0.5'),
+              averagePrice: null,
+              topPrice: null,
+              slippageBps: null,
+              notionalUsd: D('0'),
+              feeUsd: D('0'),
+              extraSlippageUsd: D('0'),
+              reason: 'missing_synchronized_reference_l2',
+            },
+            realizedPnlUsd: null,
+            markouts: {
+              '1s': {
+                status: 'UNKNOWN',
+                at: 3_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+              '10s': {
+                status: 'UNKNOWN',
+                at: 12_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+              '60s': {
+                status: 'UNKNOWN',
+                at: 62_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+            },
+            buyHoldPnlUsd: null,
+            inventoryMarkoutUsd: null,
+          },
+        ],
+      },
+    ];
+    const result = buildInventoryMarkToMarket({
+      ledger,
+      endAt: 100_000,
+      booksByMarket: new Map([
+        ['bitget|ABC/USDT', [book({ id: 10, at: 90_000, bid: '103', ask: '104' })]],
+        ['bitget|JCT/USDT', [book({ id: 11, at: 90_000, bid: '1', ask: '2', symbol: 'JCT/USDT' })]],
+      ]),
+      maxBookAgeMs: 20_000,
+      initialCapitalUsd: D('200'),
+    });
+    expect(result.status).toBe('OK');
+    expect(result.inventoryBaseQuantity?.toFixed()).toBe('1');
+    expect(result.buyHoldPnlUsd?.toFixed()).toBe('2');
+    expect(result.realizedPnlUsd?.toFixed()).toBe('0.5');
+    expect(result.finalEquityUsd?.toFixed()).toBe('202.5');
+    expect(result.cashBalanceUsd?.toFixed()).toBe('99.5');
+    expect(result.inventoryValueUsd?.toFixed()).toBe('103');
+    expect(result.reconciles).toBe(true);
+    expect(result.perOrderBuyHoldUnknownOrders).toBe(2);
+    expect(result.perOrderBuyHoldKnownSubtotalUsd).toBeNull();
+  });
+
+  it('does not assume borrowed inventory for an uncovered short', () => {
+    const ledger: MakerOrderLedger[] = [
+      {
+        orderId: 'sell-uncovered',
+        scope: 'two_leg',
+        split: 'train',
+        model: 'risk_averse',
+        venueId: 'bitget',
+        referenceVenueId: 'gateio',
+        symbol: 'ABC/USDT',
+        side: 'sell',
+        price: D('100'),
+        requestedQuantity: D('1'),
+        queueAheadAtPlacement: D('0'),
+        placedAt: 1_000,
+        expiresAt: 31_000,
+        status: 'filled',
+        reason: null,
+        filledQuantity: D('1'),
+        fillRatio: D('1'),
+        timeToFirstFillMs: 0,
+        timeToFullFillMs: 0,
+        makerFeeUsd: D('0'),
+        hedgeStatus: 'unhedged',
+        hedgeQuantity: D('0'),
+        hedgeTargetQuantity: D('0'),
+        residualQuantity: D('1'),
+        hedgeNotionalUsd: D('0'),
+        hedgeFeeUsd: D('0'),
+        hedgeSlippageBps: null,
+        realizedPnlUsd: null,
+        inventoryMarkoutUsd: null,
+        netPnlUsd: null,
+        markout1sBps: null,
+        markout1sUsd: null,
+        markout10sBps: null,
+        markout10sUsd: null,
+        markout60sBps: null,
+        markout60sUsd: null,
+        buyHoldPnlUsd: null,
+        netVsBuyHoldUsd: null,
+        pnlUnknownReason: 'hedge_unknown:missing_synchronized_reference_l2',
+        fills: [
+          {
+            fill: {
+              at: 1_100,
+              exchangeTimestamp: 1_100,
+              tradeId: 1,
+              quantity: D('1'),
+              price: D('100'),
+            },
+            makerFeeUsd: D('0'),
+            makerCashUsd: D('100'),
+            hedge: {
+              status: 'unknown',
+              venueId: 'gateio',
+              bookAt: null,
+              targetQuantity: D('1'),
+              hedgedQuantity: D('0'),
+              residualQuantity: D('1'),
+              averagePrice: null,
+              topPrice: null,
+              slippageBps: null,
+              notionalUsd: D('0'),
+              feeUsd: D('0'),
+              extraSlippageUsd: D('0'),
+              reason: 'missing_synchronized_reference_l2',
+            },
+            realizedPnlUsd: null,
+            markouts: {
+              '1s': {
+                status: 'UNKNOWN',
+                at: 2_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+              '10s': {
+                status: 'UNKNOWN',
+                at: 11_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+              '60s': {
+                status: 'UNKNOWN',
+                at: 61_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+            },
+            buyHoldPnlUsd: null,
+            inventoryMarkoutUsd: null,
+          },
+        ],
+      },
+    ];
+    const result = buildInventoryMarkToMarket({
+      ledger,
+      endAt: 100_000,
+      booksByMarket: new Map([
+        ['bitget|ABC/USDT', [book({ id: 10, at: 90_000, bid: '100', ask: '101' })]],
+      ]),
+      maxBookAgeMs: 20_000,
+      initialCapitalUsd: D('100'),
+    });
+    expect(result.status).toBe('UNKNOWN');
+    expect(result.reason).toBe('negative_inventory_requires_borrow');
+    expect(result.requiresBorrow).toBe(true);
+    expect(result.buyHoldPnlUsd).toBeNull();
+  });
+});
+
+describe('inventory cash-solvency guard', () => {
+  it('marks negative cash as UNKNOWN instead of assuming financing', () => {
+    const ledger: MakerOrderLedger[] = [
+      {
+        orderId: 'cash-negative',
+        scope: 'two_leg',
+        split: 'train',
+        model: 'risk_averse',
+        venueId: 'bitget',
+        referenceVenueId: 'gateio',
+        symbol: 'ABC/USDT',
+        side: 'buy',
+        price: D('100'),
+        requestedQuantity: D('1'),
+        queueAheadAtPlacement: D('0'),
+        placedAt: 1_000,
+        expiresAt: 31_000,
+        status: 'filled',
+        reason: null,
+        filledQuantity: D('1'),
+        fillRatio: D('1'),
+        timeToFirstFillMs: 0,
+        timeToFullFillMs: 0,
+        makerFeeUsd: D('0'),
+        hedgeStatus: 'unhedged',
+        hedgeQuantity: D('0'),
+        hedgeTargetQuantity: D('0'),
+        residualQuantity: D('1'),
+        hedgeNotionalUsd: D('0'),
+        hedgeFeeUsd: D('0'),
+        hedgeSlippageBps: null,
+        realizedPnlUsd: null,
+        inventoryMarkoutUsd: null,
+        netPnlUsd: null,
+        markout1sBps: null,
+        markout1sUsd: null,
+        markout10sBps: null,
+        markout10sUsd: null,
+        markout60sBps: null,
+        markout60sUsd: null,
+        buyHoldPnlUsd: null,
+        netVsBuyHoldUsd: null,
+        pnlUnknownReason: 'hedge_unknown:missing_synchronized_reference_l2',
+        fills: [
+          {
+            fill: {
+              at: 1_100,
+              exchangeTimestamp: 1_100,
+              tradeId: 1,
+              quantity: D('1'),
+              price: D('100'),
+            },
+            makerFeeUsd: D('0'),
+            makerCashUsd: D('100'),
+            hedge: {
+              status: 'unknown',
+              venueId: 'gateio',
+              bookAt: null,
+              targetQuantity: D('1'),
+              hedgedQuantity: D('0'),
+              residualQuantity: D('1'),
+              averagePrice: null,
+              topPrice: null,
+              slippageBps: null,
+              notionalUsd: D('0'),
+              feeUsd: D('0'),
+              extraSlippageUsd: D('0'),
+              reason: 'missing_synchronized_reference_l2',
+            },
+            realizedPnlUsd: null,
+            markouts: {
+              '1s': {
+                status: 'UNKNOWN',
+                at: 2_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+              '10s': {
+                status: 'UNKNOWN',
+                at: 11_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+              '60s': {
+                status: 'UNKNOWN',
+                at: 61_100,
+                bookAt: null,
+                mid: null,
+                bps: null,
+                usd: null,
+                reason: 'missing_mark_book',
+              },
+            },
+            buyHoldPnlUsd: null,
+            inventoryMarkoutUsd: null,
+          },
+        ],
+      },
+    ];
+    const result = buildInventoryMarkToMarket({
+      ledger,
+      endAt: 100_000,
+      booksByMarket: new Map([
+        ['bitget|ABC/USDT', [book({ id: 10, at: 90_000, bid: '103', ask: '104' })]],
+      ]),
+      maxBookAgeMs: 20_000,
+      initialCapitalUsd: D('50'),
+    });
+    expect(result.status).toBe('UNKNOWN');
+    expect(result.reason).toBe('negative_cash_requires_borrow');
+    expect(result.requiresBorrow).toBe(true);
+    expect(result.cashBalanceUsd).toBeNull();
+    expect(result.finalEquityUsd).toBeNull();
   });
 });
