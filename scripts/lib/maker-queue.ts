@@ -16,11 +16,20 @@ export const QUEUE_MODELS = [
 export type QueueModel = (typeof QUEUE_MODELS)[number];
 
 export type MakerSide = 'buy' | 'sell';
-export type HedgeStatus = 'hedged' | 'partially_hedged' | 'unhedged' | 'unknown' | 'not_applicable';
+export const HEDGE_STATUSES = [
+  'hedged',
+  'partially_hedged',
+  'unhedged',
+  'unknown',
+  'not_applicable',
+] as const;
+export type HedgeStatus = (typeof HEDGE_STATUSES)[number];
 export type OrderStatus = 'filled' | 'partial' | 'expired' | 'unknown';
 export type AssessmentStatus = 'INSUFFICIENT_DATA' | 'UNKNOWN' | 'NO_EDGE' | 'CANDIDATE_POSITIVE';
 export type MarkoutHorizon = '1s' | '10s' | '60s';
 export const MARKOUT_HORIZONS: readonly MarkoutHorizon[] = ['1s', '10s', '60s'];
+export const HEDGE_LATENCY_SCENARIOS_MS = [0, 100, 250, 500, 1_000] as const;
+export const DEFAULT_HEDGE_LATENCY_MS = 0;
 export const MARKOUT_HORIZON_MS: Readonly<Record<MarkoutHorizon, number>> = {
   '1s': 1_000,
   '10s': 10_000,
@@ -785,10 +794,20 @@ export interface MarkoutResult {
   reason: string | null;
 }
 
+export interface HedgeBookGapDiagnostic {
+  lastBookAt: number | null;
+  lastBookAgeMs: number | null;
+  nextBookAt: number | null;
+  nextBookDeltaMs: number | null;
+}
+
 export interface HedgeResult {
   status: HedgeStatus;
   venueId: string;
+  latencyMs: number;
+  executionAt: number;
   bookAt: number | null;
+  bookGap: HedgeBookGapDiagnostic | null;
   targetQuantity: Decimal;
   hedgedQuantity: Decimal;
   residualQuantity: Decimal;
@@ -799,6 +818,16 @@ export interface HedgeResult {
   feeUsd: Decimal;
   extraSlippageUsd: Decimal;
   reason: string | null;
+}
+
+export type HedgeStatusCounts = Record<HedgeStatus, number>;
+
+export function countHedgeStatuses(hedges: readonly HedgeResult[]): HedgeStatusCounts {
+  const counts = Object.fromEntries(
+    HEDGE_STATUSES.map((status) => [status, 0]),
+  ) as HedgeStatusCounts;
+  for (const hedge of hedges) counts[hedge.status] += 1;
+  return counts;
 }
 
 export interface EvaluatedMakerFill {
@@ -856,27 +885,75 @@ export function latestBookAtOrBefore(
   return book;
 }
 
-function emptyHedge(
-  venueId: string,
-  fillQuantity: Decimal,
-  targetQuantity: Decimal,
-  status: HedgeStatus,
-  reason: string,
-): HedgeResult {
+function emptyHedge(input: {
+  venueId: string;
+  fillQuantity: Decimal;
+  targetQuantity: Decimal;
+  status: HedgeStatus;
+  reason: string;
+  latencyMs: number;
+  executionAt: number;
+  bookGap?: HedgeBookGapDiagnostic | null;
+}): HedgeResult {
   return {
-    status,
-    venueId,
+    status: input.status,
+    venueId: input.venueId,
+    latencyMs: input.latencyMs,
+    executionAt: input.executionAt,
     bookAt: null,
-    targetQuantity,
+    bookGap: input.bookGap ?? null,
+    targetQuantity: input.targetQuantity,
     hedgedQuantity: ZERO,
-    residualQuantity: fillQuantity,
+    residualQuantity: input.fillQuantity,
     averagePrice: null,
     topPrice: null,
     slippageBps: null,
     notionalUsd: ZERO,
     feeUsd: ZERO,
     extraSlippageUsd: ZERO,
-    reason,
+    reason: input.reason,
+  };
+}
+
+function normalizeLatencyMs(latencyMs: number): number {
+  if (!Number.isInteger(latencyMs) || latencyMs < 0) {
+    throw new Error('latencyMs must be a non-negative integer');
+  }
+  return latencyMs;
+}
+
+function hedgeBookGapDiagnostic(
+  books: readonly MakerQueueBook[],
+  executionAt: number,
+): HedgeBookGapDiagnostic {
+  let low = 0;
+  let high = books.length - 1;
+  let found = -1;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const book = books[middle];
+    if (book === undefined) break;
+    if (book.availableAt <= executionAt) {
+      found = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  const lastBook = found < 0 ? null : (books[found] ?? null);
+  let nextBook: MakerQueueBook | null = null;
+  for (let index = Math.max(found + 1, 0); index < books.length; index += 1) {
+    const candidate = books[index];
+    if (candidate !== undefined && candidate.availableAt > executionAt) {
+      nextBook = candidate;
+      break;
+    }
+  }
+  return {
+    lastBookAt: lastBook?.availableAt ?? null,
+    lastBookAgeMs: lastBook === null ? null : executionAt - lastBook.availableAt,
+    nextBookAt: nextBook?.availableAt ?? null,
+    nextBookDeltaMs: nextBook === null ? null : nextBook.availableAt - executionAt,
   };
 }
 
@@ -890,46 +967,74 @@ export function executeHedge(input: {
   fees: VenueFees;
   maxBookAgeMs: number;
   extraSlippageBps: Decimal;
+  latencyMs?: number;
+  windowEndAt?: number;
 }): HedgeResult {
+  const latencyMs = normalizeLatencyMs(input.latencyMs ?? DEFAULT_HEDGE_LATENCY_MS);
+  const executionAt = input.fillAt + latencyMs;
+  if (input.windowEndAt !== undefined && !Number.isInteger(input.windowEndAt)) {
+    throw new Error('windowEndAt must be an integer timestamp');
+  }
   const target = floorToStep(input.fillQuantity, input.constraints.amountStep);
   if (target.lte(0)) {
-    return emptyHedge(
-      input.referenceVenueId,
-      input.fillQuantity,
-      target,
-      'unknown',
-      'below_hedge_amount_step',
-    );
+    return emptyHedge({
+      venueId: input.referenceVenueId,
+      fillQuantity: input.fillQuantity,
+      targetQuantity: target,
+      status: 'unknown',
+      reason: 'below_hedge_amount_step',
+      latencyMs,
+      executionAt,
+    });
   }
   if (input.constraints.minAmount !== null && target.lt(input.constraints.minAmount)) {
-    return emptyHedge(
-      input.referenceVenueId,
-      input.fillQuantity,
-      target,
-      'unknown',
-      'below_hedge_min_amount',
-    );
+    return emptyHedge({
+      venueId: input.referenceVenueId,
+      fillQuantity: input.fillQuantity,
+      targetQuantity: target,
+      status: 'unknown',
+      reason: 'below_hedge_min_amount',
+      latencyMs,
+      executionAt,
+    });
   }
-  const book = latestBookAtOrBefore(input.referenceBooks, input.fillAt, input.maxBookAgeMs);
+  if (input.windowEndAt !== undefined && executionAt > input.windowEndAt) {
+    return emptyHedge({
+      venueId: input.referenceVenueId,
+      fillQuantity: input.fillQuantity,
+      targetQuantity: target,
+      status: 'unknown',
+      reason: 'hedge_execution_after_window_end',
+      latencyMs,
+      executionAt,
+      bookGap: hedgeBookGapDiagnostic(input.referenceBooks, executionAt),
+    });
+  }
+  const book = latestBookAtOrBefore(input.referenceBooks, executionAt, input.maxBookAgeMs);
   if (book === null) {
-    return emptyHedge(
-      input.referenceVenueId,
-      input.fillQuantity,
-      target,
-      'unknown',
-      'missing_synchronized_reference_l2',
-    );
+    return emptyHedge({
+      venueId: input.referenceVenueId,
+      fillQuantity: input.fillQuantity,
+      targetQuantity: target,
+      status: 'unknown',
+      reason: 'missing_synchronized_reference_l2',
+      latencyMs,
+      executionAt,
+      bookGap: hedgeBookGapDiagnostic(input.referenceBooks, executionAt),
+    });
   }
   const levels = input.makerSide === 'buy' ? book.bids : book.asks;
   const top = levels[0];
   if (top === undefined) {
-    return emptyHedge(
-      input.referenceVenueId,
-      input.fillQuantity,
-      target,
-      'unknown',
-      'empty_reference_l2',
-    );
+    return emptyHedge({
+      venueId: input.referenceVenueId,
+      fillQuantity: input.fillQuantity,
+      targetQuantity: target,
+      status: 'unknown',
+      reason: 'empty_reference_l2',
+      latencyMs,
+      executionAt,
+    });
   }
   let remaining = target;
   let rawNotional = ZERO;
@@ -944,26 +1049,30 @@ export function executeHedge(input: {
   }
   if (hedged.lte(0)) {
     return {
-      ...emptyHedge(
-        input.referenceVenueId,
-        input.fillQuantity,
-        target,
-        'unhedged',
-        'insufficient_reference_depth',
-      ),
+      ...emptyHedge({
+        venueId: input.referenceVenueId,
+        fillQuantity: input.fillQuantity,
+        targetQuantity: target,
+        status: 'unhedged',
+        reason: 'insufficient_reference_depth',
+        latencyMs,
+        executionAt,
+      }),
       bookAt: book.availableAt,
       topPrice: top.price,
     };
   }
   if (input.constraints.minNotional !== null && rawNotional.lt(input.constraints.minNotional)) {
     return {
-      ...emptyHedge(
-        input.referenceVenueId,
-        input.fillQuantity,
-        target,
-        'unhedged',
-        'below_hedge_min_notional',
-      ),
+      ...emptyHedge({
+        venueId: input.referenceVenueId,
+        fillQuantity: input.fillQuantity,
+        targetQuantity: target,
+        status: 'unhedged',
+        reason: 'below_hedge_min_notional',
+        latencyMs,
+        executionAt,
+      }),
       bookAt: book.availableAt,
       topPrice: top.price,
     };
@@ -986,7 +1095,10 @@ export function executeHedge(input: {
   return {
     status,
     venueId: input.referenceVenueId,
+    latencyMs,
+    executionAt,
     bookAt: book.availableAt,
+    bookGap: null,
     targetQuantity: target,
     hedgedQuantity: hedged,
     residualQuantity: input.fillQuantity.minus(hedged),
@@ -1085,7 +1197,10 @@ export function evaluateMakerFill(input: {
   referenceConstraints: MarketConstraints | null;
   maxBookAgeMs: number;
   extraSlippageBps: Decimal;
+  latencyMs?: number;
+  windowEndAt?: number;
 }): EvaluatedMakerFill {
+  const latencyMs = normalizeLatencyMs(input.latencyMs ?? DEFAULT_HEDGE_LATENCY_MS);
   const maker = makerCashAndFee({
     side: input.order.side,
     quantity: input.fill.quantity,
@@ -1104,8 +1219,18 @@ export function evaluateMakerFill(input: {
           fees: input.hedgeFees,
           maxBookAgeMs: input.maxBookAgeMs,
           extraSlippageBps: input.extraSlippageBps,
+          latencyMs,
+          ...(input.windowEndAt === undefined ? {} : { windowEndAt: input.windowEndAt }),
         })
-      : emptyHedge(input.referenceVenueId, ZERO, ZERO, 'not_applicable', 'calibration_only');
+      : emptyHedge({
+          venueId: input.referenceVenueId,
+          fillQuantity: ZERO,
+          targetQuantity: ZERO,
+          status: 'not_applicable',
+          reason: 'calibration_only',
+          latencyMs,
+          executionAt: input.fill.at + latencyMs,
+        });
   let realizedPnlUsd: Decimal | null = null;
   if (hedge.status === 'hedged' || hedge.status === 'partially_hedged') {
     const hedgeCash = hedgeCashUsd({
@@ -1284,6 +1409,7 @@ export interface MakerOrderLedger {
   queueAheadAtPlacement: Decimal;
   placedAt: number;
   expiresAt: number;
+  hedgeLatencyMs: number;
   status: OrderStatus;
   reason: string | null;
   filledQuantity: Decimal;
@@ -1357,7 +1483,10 @@ export function evaluateQueueOrder(input: {
   hedgeFees: VenueFees | null;
   referenceMaxAgeMs: number;
   extraSlippageBps: Decimal;
+  latencyMs?: number;
+  windowEndAt?: number;
 }): MakerOrderLedger {
+  const hedgeLatencyMs = normalizeLatencyMs(input.latencyMs ?? DEFAULT_HEDGE_LATENCY_MS);
   const fillEvaluations = input.simulation.fills.map((fill) =>
     evaluateMakerFill({
       fill,
@@ -1371,6 +1500,8 @@ export function evaluateQueueOrder(input: {
       referenceConstraints: input.referenceConstraints,
       maxBookAgeMs: input.referenceMaxAgeMs,
       extraSlippageBps: input.extraSlippageBps,
+      latencyMs: hedgeLatencyMs,
+      ...(input.windowEndAt === undefined ? {} : { windowEndAt: input.windowEndAt }),
     }),
   );
   const makerFeeUsd = sumDecimals(fillEvaluations.map((fill) => fill.makerFeeUsd));
@@ -1454,6 +1585,7 @@ export function evaluateQueueOrder(input: {
     queueAheadAtPlacement: input.plan.queueAheadAtPlacement,
     placedAt: input.plan.placedAt,
     expiresAt: input.plan.expiresAt,
+    hedgeLatencyMs,
     status: input.simulation.status,
     reason: input.simulation.reason,
     filledQuantity: input.simulation.filledQuantity,
@@ -1758,6 +1890,7 @@ export interface LedgerSummary {
   markout60sBps: Decimal | null;
   makerFeeUsd: Decimal;
   hedgeFeeUsd: Decimal;
+  hedgeStatusCounts: HedgeStatusCounts;
   realizedPnlUsd: Decimal | null;
   inventoryMarkoutUsd: Decimal | null;
   netPnlUsd: Decimal | null;
@@ -1779,6 +1912,9 @@ function nullableSum(values: readonly (Decimal | null)[]): Decimal | null {
 
 export function summarizeLedger(ledger: readonly MakerOrderLedger[]): LedgerSummary {
   const filled = ledger.filter((order) => order.filledQuantity.gt(0));
+  const hedgeStatusCounts = countHedgeStatuses(
+    ledger.flatMap((order) => order.fills.map((fill) => fill.hedge)),
+  );
   const timeToFirst = filled
     .map((order) => order.timeToFirstFillMs)
     .filter((value): value is number => value !== null);
@@ -1825,6 +1961,7 @@ export function summarizeLedger(ledger: readonly MakerOrderLedger[]): LedgerSumm
     markout60sBps: knownMarkout(allMarkout60s),
     makerFeeUsd: sumDecimals(ledger.map((order) => order.makerFeeUsd)),
     hedgeFeeUsd: sumDecimals(ledger.map((order) => order.hedgeFeeUsd)),
+    hedgeStatusCounts,
     realizedPnlUsd: filledKnownRealized
       ? nullableSum(ledger.map((order) => order.realizedPnlUsd))
       : null,
@@ -1864,6 +2001,7 @@ export function summarizeLedger(ledger: readonly MakerOrderLedger[]): LedgerSumm
 
 export interface CurvePoint {
   at: number;
+  hedgeLatencyMs: number;
   cumulativeNetPnlUsd: Decimal;
   cumulativeKnownOrders: number;
   cumulativeUnknownOrders: number;
@@ -1884,6 +2022,7 @@ export function buildLedgerCurve(ledger: readonly MakerOrderLedger[]): CurvePoin
     }
     points.push({
       at: order.placedAt,
+      hedgeLatencyMs: order.hedgeLatencyMs,
       cumulativeNetPnlUsd: cumulative,
       cumulativeKnownOrders: known,
       cumulativeUnknownOrders: unknown,
@@ -1983,12 +2122,14 @@ export interface MakerQueueRunOptions {
   extraSlippageBps: Decimal;
   queueParameters: QueueSimulationParameters;
   seed: number;
+  hedgeLatencyMs?: number;
   initialCapitalUsd?: Decimal;
   windows?: { cutoffAt: number; train: TimeWindow; test: TimeWindow };
 }
 
 export interface MakerQueueRunResult {
   windows: { cutoffAt: number; train: TimeWindow; test: TimeWindow };
+  hedgeLatencyMs: number;
   counts: {
     makerBooks: number;
     makerTrades: number;
@@ -2207,6 +2348,7 @@ function runScopeModel(input: {
   queueParameters: QueueSimulationParameters;
   seed: number;
   wsProvenanceComplete: boolean;
+  hedgeLatencyMs: number;
   initialCapitalUsd: Decimal;
 }): ModelSplitResult {
   const booksBySymbol = groupBooks(input.makerBooks);
@@ -2261,6 +2403,8 @@ function runScopeModel(input: {
         hedgeFees: referenceFees,
         referenceMaxAgeMs: input.maxReferenceAgeMs,
         extraSlippageBps: input.extraSlippageBps,
+        latencyMs: input.hedgeLatencyMs,
+        windowEndAt: input.window.end,
       }),
     );
   }
@@ -2298,6 +2442,7 @@ function runScopeModel(input: {
 export function runMakerQueueBacktest(options: MakerQueueRunOptions): MakerQueueRunResult {
   const makerVenueId = options.makerVenueId.trim().toLowerCase();
   const referenceVenueId = options.referenceVenueId.trim().toLowerCase();
+  const hedgeLatencyMs = normalizeLatencyMs(options.hedgeLatencyMs ?? DEFAULT_HEDGE_LATENCY_MS);
   const makerBooks = options.data.books.filter((book) => book.venueId === makerVenueId);
   const makerTrades = options.data.trades.filter((trade) => trade.venueId === makerVenueId);
   const referenceBooks = options.data.books.filter((book) => book.venueId === referenceVenueId);
@@ -2437,6 +2582,7 @@ export function runMakerQueueBacktest(options: MakerQueueRunOptions): MakerQueue
                   (scope === 'two_leg' ? 10_000 : 0) +
                   QUEUE_MODELS.indexOf(model) * 100,
                 wsProvenanceComplete,
+                hedgeLatencyMs,
                 initialCapitalUsd: options.initialCapitalUsd ?? options.notionalUsd,
               }),
             ];
@@ -2461,6 +2607,7 @@ export function runMakerQueueBacktest(options: MakerQueueRunOptions): MakerQueue
 
   return {
     windows,
+    hedgeLatencyMs,
     counts: {
       makerBooks: makerBooks.length,
       makerTrades: makerTrades.length,

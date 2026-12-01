@@ -2,10 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { Decimal } from '@arb/core';
 import {
   DEFAULT_QUEUE_PARAMETERS,
+  HEDGE_LATENCY_SCENARIOS_MS,
   assessLedger,
+  buildLedgerCurve,
   buildInventoryMarkToMarket,
   buildQueueEventStream,
+  countHedgeStatuses,
+  evaluateMakerFill,
   evaluateMarkout,
+  evaluateQueueOrder,
   evaluationBookContext,
   executeHedge,
   latestBookAtOrBefore,
@@ -252,6 +257,187 @@ describe('synchronization and execution constraints', () => {
     expect(hedge.status).toBe('hedged');
     expect(hedge.averagePrice?.toFixed()).toBe('101');
     expect(hedge.bookAt).toBe(4_500);
+    expect(hedge.latencyMs).toBe(0);
+    expect(hedge.executionAt).toBe(5_000);
+  });
+
+  it('uses only the reference book received by fillAt + 250ms', () => {
+    const common = {
+      makerSide: 'buy' as const,
+      fillQuantity: D('1'),
+      fillAt: 5_000,
+      referenceVenueId: 'gateio',
+      constraints: CONSTRAINTS,
+      fees: FEES,
+      maxBookAgeMs: 1_000,
+      extraSlippageBps: D(0),
+      latencyMs: 250,
+    };
+    const before = executeHedge({
+      ...common,
+      referenceBooks: [
+        book({ id: 1, at: 5_249, venue: 'gateio', bid: '101', ask: '102' }),
+        book({ id: 2, at: 5_251, venue: 'gateio', bid: '150', ask: '151' }),
+      ],
+    });
+    expect(before.status).toBe('hedged');
+    expect(before.bookAt).toBe(5_249);
+    expect(before.averagePrice?.toFixed()).toBe('101');
+    const boundary = executeHedge({
+      ...common,
+      referenceBooks: [
+        book({ id: 1, at: 5_249, venue: 'gateio', bid: '101', ask: '102' }),
+        book({ id: 2, at: 5_250, venue: 'gateio', bid: '102', ask: '103' }),
+        book({ id: 3, at: 5_251, venue: 'gateio', bid: '150', ask: '151' }),
+      ],
+    });
+    expect(boundary.executionAt).toBe(5_250);
+    expect(boundary.bookAt).toBe(5_250);
+    expect(boundary.averagePrice?.toFixed()).toBe('102');
+  });
+
+  it('keeps an execution-time gap UNKNOWN and diagnoses the next book without using it', () => {
+    const hedge = executeHedge({
+      makerSide: 'buy',
+      fillQuantity: D('1'),
+      fillAt: 5_000,
+      latencyMs: 250,
+      referenceVenueId: 'gateio',
+      referenceBooks: [
+        book({ id: 1, at: 4_000, venue: 'gateio', bid: '101', ask: '102' }),
+        book({ id: 2, at: 5_251, venue: 'gateio', bid: '150', ask: '151' }),
+      ],
+      constraints: CONSTRAINTS,
+      fees: FEES,
+      maxBookAgeMs: 1_000,
+      extraSlippageBps: D(0),
+    });
+    expect(hedge.status).toBe('unknown');
+    expect(hedge.reason).toBe('missing_synchronized_reference_l2');
+    expect(hedge.hedgedQuantity.toFixed()).toBe('0');
+    expect(hedge.bookGap).toEqual({
+      lastBookAt: 4_000,
+      lastBookAgeMs: 1_250,
+      nextBookAt: 5_251,
+      nextBookDeltaMs: 1,
+    });
+  });
+
+  it('reports each hedge status count across fixed latency scenarios', () => {
+    const results = HEDGE_LATENCY_SCENARIOS_MS.map((latencyMs) =>
+      executeHedge({
+        makerSide: 'buy',
+        fillQuantity: D('1'),
+        fillAt: 100_000,
+        latencyMs,
+        referenceVenueId: 'gateio',
+        referenceBooks: [
+          book({ id: 1, at: 100_100, venue: 'gateio', bid: '101', bidQty: '0.5', ask: '102' }),
+          book({ id: 2, at: 100_250, venue: 'gateio', bid: '102', ask: '103' }),
+          book({ id: 3, at: 100_500, venue: 'gateio', bid: '103', ask: '104' }),
+          book({ id: 4, at: 101_000, venue: 'gateio', bid: '104', ask: '105' }),
+        ],
+        constraints: CONSTRAINTS,
+        fees: FEES,
+        maxBookAgeMs: 2_000,
+        extraSlippageBps: D(0),
+      }),
+    );
+    expect(results.map((hedge) => hedge.status)).toEqual([
+      'unknown',
+      'partially_hedged',
+      'hedged',
+      'hedged',
+      'hedged',
+    ]);
+    expect(results.map((hedge) => hedge.executionAt)).toEqual([
+      100_000, 100_100, 100_250, 100_500, 101_000,
+    ]);
+    expect(countHedgeStatuses(results)).toEqual({
+      hedged: 3,
+      partially_hedged: 1,
+      unhedged: 0,
+      unknown: 1,
+      not_applicable: 0,
+    });
+  });
+
+  it('keeps a fill UNKNOWN when hedge execution falls past the split end', () => {
+    const hedge = executeHedge({
+      makerSide: 'buy',
+      fillQuantity: D('1'),
+      fillAt: 5_000,
+      latencyMs: 250,
+      windowEndAt: 5_100,
+      referenceVenueId: 'gateio',
+      referenceBooks: [book({ id: 1, at: 4_900, venue: 'gateio', bid: '101', ask: '102' })],
+      constraints: CONSTRAINTS,
+      fees: FEES,
+      maxBookAgeMs: 1_000,
+      extraSlippageBps: D(0),
+    });
+    expect(hedge.status).toBe('unknown');
+    expect(hedge.reason).toBe('hedge_execution_after_window_end');
+    expect(hedge.executionAt).toBe(5_250);
+    expect(hedge.bookAt).toBeNull();
+    expect(hedge.hedgedQuantity.toFixed()).toBe('0');
+  });
+
+  it('does not count a delayed UNKNOWN hedge as realized PnL', () => {
+    const evaluated = evaluateMakerFill({
+      fill: {
+        at: 5_000,
+        exchangeTimestamp: 5_000,
+        tradeId: 1,
+        quantity: D('1'),
+        price: D('100'),
+      },
+      order: order({ side: 'buy', queueAhead: '0', quantity: '1' }),
+      makerBooks: [book({ id: 1, at: 4_900 })],
+      referenceBooks: [book({ id: 2, at: 5_251, venue: 'gateio', bid: '150', ask: '151' })],
+      referenceVenueId: 'gateio',
+      hedge: true,
+      makerFees: FEES,
+      hedgeFees: FEES,
+      referenceConstraints: CONSTRAINTS,
+      maxBookAgeMs: 1_000,
+      extraSlippageBps: D(0),
+      latencyMs: 250,
+      windowEndAt: 100_000,
+    });
+    expect(evaluated.hedge.status).toBe('unknown');
+    expect(evaluated.realizedPnlUsd).toBeNull();
+  });
+
+  it('records the fixed hedge latency in the ledger and curve', () => {
+    const plan = order({ side: 'buy', queueAhead: '0', quantity: '1' });
+    const simulation = simulate({
+      plan,
+      model: 'touch_fill',
+      books: [book({ id: 1, at: 1_000 })],
+      trades: [trade({ id: 1, at: 2_000, side: 'sell', quantity: '1' })],
+    });
+    const ledger = evaluateQueueOrder({
+      plan,
+      scope: 'two_leg',
+      split: 'train',
+      model: 'touch_fill',
+      simulation,
+      makerBooks: [book({ id: 1, at: 1_000 })],
+      referenceBooks: [book({ id: 2, at: 1_900, venue: 'gateio', bid: '101', ask: '102' })],
+      referenceVenueId: 'gateio',
+      referenceConstraints: CONSTRAINTS,
+      makerFees: FEES,
+      hedgeFees: FEES,
+      referenceMaxAgeMs: 1_000,
+      extraSlippageBps: D(0),
+      latencyMs: 250,
+      windowEndAt: 100_000,
+    });
+    expect(ledger.hedgeLatencyMs).toBe(250);
+    expect(ledger.fills[0]?.hedge.latencyMs).toBe(250);
+    expect(ledger.fills[0]?.hedge.executionAt).toBe(2_250);
+    expect(buildLedgerCurve([ledger])[0]?.hedgeLatencyMs).toBe(250);
   });
 
   it('rounds maker quantity down to the lot step and rejects below minimum notional', () => {
@@ -297,6 +483,7 @@ describe('sparse data assessment', () => {
         queueAheadAtPlacement: D('0'),
         placedAt: 1_000,
         expiresAt: 31_000,
+        hedgeLatencyMs: 0,
         status: result.status,
         reason: result.reason,
         filledQuantity: result.filledQuantity,
@@ -435,6 +622,7 @@ describe('split inventory mark-to-market', () => {
         queueAheadAtPlacement: D('0'),
         placedAt: 1_000,
         expiresAt: 31_000,
+        hedgeLatencyMs: 0,
         status: 'partial',
         reason: null,
         filledQuantity: D('1'),
@@ -475,7 +663,10 @@ describe('split inventory mark-to-market', () => {
             hedge: {
               status: 'partially_hedged',
               venueId: 'gateio',
+              latencyMs: 0,
+              executionAt: 1_100,
               bookAt: 1_100,
+              bookGap: null,
               targetQuantity: D('0.5'),
               hedgedQuantity: D('0.5'),
               residualQuantity: D('0.5'),
@@ -536,6 +727,7 @@ describe('split inventory mark-to-market', () => {
         queueAheadAtPlacement: D('0'),
         placedAt: 2_000,
         expiresAt: 32_000,
+        hedgeLatencyMs: 0,
         status: 'filled',
         reason: null,
         filledQuantity: D('0.5'),
@@ -576,7 +768,10 @@ describe('split inventory mark-to-market', () => {
             hedge: {
               status: 'unknown',
               venueId: 'gateio',
+              latencyMs: 0,
+              executionAt: 2_100,
               bookAt: null,
+              bookGap: null,
               targetQuantity: D('0.5'),
               hedgedQuantity: D('0'),
               residualQuantity: D('0.5'),
@@ -662,6 +857,7 @@ describe('split inventory mark-to-market', () => {
         queueAheadAtPlacement: D('0'),
         placedAt: 1_000,
         expiresAt: 31_000,
+        hedgeLatencyMs: 0,
         status: 'filled',
         reason: null,
         filledQuantity: D('1'),
@@ -702,7 +898,10 @@ describe('split inventory mark-to-market', () => {
             hedge: {
               status: 'unknown',
               venueId: 'gateio',
+              latencyMs: 0,
+              executionAt: 1_100,
               bookAt: null,
+              bookGap: null,
               targetQuantity: D('1'),
               hedgedQuantity: D('0'),
               residualQuantity: D('1'),
@@ -783,6 +982,7 @@ describe('inventory cash-solvency guard', () => {
         queueAheadAtPlacement: D('0'),
         placedAt: 1_000,
         expiresAt: 31_000,
+        hedgeLatencyMs: 0,
         status: 'filled',
         reason: null,
         filledQuantity: D('1'),
@@ -823,7 +1023,10 @@ describe('inventory cash-solvency guard', () => {
             hedge: {
               status: 'unknown',
               venueId: 'gateio',
+              latencyMs: 0,
+              executionAt: 1_100,
               bookAt: null,
+              bookGap: null,
               targetQuantity: D('1'),
               hedgedQuantity: D('0'),
               residualQuantity: D('1'),
