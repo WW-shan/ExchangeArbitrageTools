@@ -152,7 +152,10 @@ function realtimeBook(
   };
 }
 
-function multiGroupFixture(groupCount: number) {
+function multiGroupFixture(
+  groupCount: number,
+  baseForIndex: (index: number) => string = (index) => `T${index}`,
+) {
   const marketsByVenue = new Map<string, MarketMetadata[]>([
     ['gateio', []],
     ['bitget', []],
@@ -164,7 +167,7 @@ function multiGroupFixture(groupCount: number) {
   const tickers: TickerSnapshot[] = [];
   const identities: Array<{ base: string; identityKey: string; address: string }> = [];
   for (let index = 0; index < groupCount; index += 1) {
-    const base = `T${index}`;
+    const base = baseForIndex(index);
     const address = `0x${(index + 1).toString(16).padStart(40, '0')}`;
     marketsByVenue.get('gateio')!.push(market('gateio', base));
     marketsByVenue.get('bitget')!.push(market('bitget', base));
@@ -336,6 +339,45 @@ describe('bounded group rotation', () => {
     expect(first.rotation.estimatedFullRotationMs).toBe(150_000);
     expect(first.groups.map((group) => group.key)).not.toEqual(
       second.groups.map((group) => group.key),
+    );
+  });
+
+  it('keeps an explicit DSYNC priority group resident while another slot rotates', () => {
+    const fixture = multiGroupFixture(10, (index) => (index === 9 ? 'DSYNC' : `T${index}`));
+    const rotatingBases = new Set<string>();
+    let rotationOffset = 0;
+
+    for (let round = 0; round < 9; round += 1) {
+      const selection = selectRealtimeCandidates({
+        venues: ['gateio', 'bitget'],
+        ...fixture,
+        topPerVenue: 2,
+        maxTotalSubscriptions: 4,
+        minVolumeUsd: new Decimal(1000),
+        maxVolumeUsd: new Decimal(20_000_000),
+        priorityBases: ['DSYNC'],
+        rotationOffset,
+      });
+
+      expect(selection.groups.some((group) => group.base === 'DSYNC')).toBe(true);
+      expect(selection.groups).toHaveLength(2);
+      expect(selection.selectedMarkets).toHaveLength(4);
+      expect(
+        new Set(
+          selection.selectedMarkets.map((market) => `${market.venueId}|${market.exchangeSymbol}`),
+        ).size,
+      ).toBe(4);
+      expect(selection.rotation.selectableGroupCount).toBe(9);
+      expect(selection.rotation.selectedGroupCount).toBe(1);
+
+      const rotating = selection.groups.filter((group) => group.base !== 'DSYNC');
+      expect(rotating).toHaveLength(1);
+      rotatingBases.add(rotating[0]!.base);
+      rotationOffset = selection.rotation.nextOffset;
+    }
+
+    expect([...rotatingBases].sort()).toEqual(
+      Array.from({ length: 9 }, (_, index) => `T${index}`).sort(),
     );
   });
 });

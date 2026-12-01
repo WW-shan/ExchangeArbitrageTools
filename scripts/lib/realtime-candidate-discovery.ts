@@ -784,7 +784,7 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
     'maxTotalSubscriptions',
   );
   const priorityBases = new Set(
-    (input.priorityBases ?? REALTIME_PRIORITY_BASES).map((base) => base.trim().toUpperCase()),
+    (input.priorityBases ?? REALTIME_PRIORITY_BASES).map((base) => canonicalPriorityBase(base)),
   );
   const minVolumeUsd = input.minVolumeUsd ?? DEFAULT_MIN_VOLUME_USD;
   const maxVolumeUsd = input.maxVolumeUsd ?? DEFAULT_MAX_VOLUME_USD;
@@ -907,6 +907,7 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
   const venueSubscriptionCounts = new Map<string, number>();
   let subscriptionCount = 0;
   const trySelectGroup = (group: GroupDraft): boolean => {
+    if (selectedKeys.has(group.key)) return false;
     const members = [...group.members.values()];
     if (members.length < 2) return false;
     if (subscriptionCount + members.length > maxTotalSubscriptions) return false;
@@ -927,23 +928,34 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
     return true;
   };
 
+  // Explicit priority groups are selected before the rotating slots. They are
+  // still subject to both capacity checks, so a priority hint cannot increase
+  // the requested subscription count or exceed a venue's limit.
+  const priorityPinnedKeys = new Set<string>();
+  for (const group of sharedGroups) {
+    if (group.priorityRank !== 0) continue;
+    if (trySelectGroup(group)) priorityPinnedKeys.add(group.key);
+  }
+
   let rotationOffset: number;
   let rotationSelectableGroupCount: number;
   let selectedRotationGroupCount: number;
   let activity: RealtimeSelectionActivity | undefined;
 
   if (!activityEnabled) {
-    rotationOffset = sharedGroups.length === 0 ? 0 : rotationOffsetInput % sharedGroups.length;
+    const rotatingGroups = rotationOrder.filter((group) => !priorityPinnedKeys.has(group.key));
+    rotationOffset = rotatingGroups.length === 0 ? 0 : rotationOffsetInput % rotatingGroups.length;
     const orderedGroups = [
-      ...rotationOrder.slice(rotationOffset),
-      ...rotationOrder.slice(0, rotationOffset),
+      ...rotatingGroups.slice(rotationOffset),
+      ...rotatingGroups.slice(0, rotationOffset),
     ];
+    const beforeRotation = selectedDrafts.length;
     for (const group of orderedGroups) {
       if (!trySelectGroup(group)) continue;
       if (subscriptionCount >= maxTotalSubscriptions) break;
     }
-    rotationSelectableGroupCount = sharedGroups.length;
-    selectedRotationGroupCount = selectedDrafts.length;
+    rotationSelectableGroupCount = rotatingGroups.length;
+    selectedRotationGroupCount = selectedDrafts.length - beforeRotation;
   } else {
     const snapshot = input.activitySnapshot!;
     const marketSignals = new Map<string, RealtimeMarketActivitySignal>();
@@ -1024,12 +1036,14 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
     );
 
     const selectedPins: RealtimeActivityPin[] = [];
-    const pinnedKeys = new Set<string>();
+    const pinnedKeys = new Set<string>(priorityPinnedKeys);
+    const activityPinnedKeys = new Set<string>();
     for (const candidate of pinCandidates) {
       if (selectedPins.length >= activityPinCount) break;
       if (!trySelectGroup(candidate.group)) continue;
       selectedPins.push(candidate.pin);
       pinnedKeys.add(candidate.group.key);
+      activityPinnedKeys.add(candidate.group.key);
     }
 
     const rotatingGroups = rotationOrder.filter((group) => !pinnedKeys.has(group.key));
@@ -1047,7 +1061,7 @@ export function selectRealtimeCandidates(input: SelectRealtimeCandidatesInput): 
     selectedRotationGroupCount = selectedDrafts.length - beforeRotation;
     rotationSelectableGroupCount = rotatingGroups.length;
     const pinnedMarketCount = selectedDrafts
-      .filter((group) => pinnedKeys.has(group.key))
+      .filter((group) => activityPinnedKeys.has(group.key))
       .reduce((sum, group) => sum + group.members.size, 0);
     const rotatingMarketCount = selectedDrafts
       .filter((group) => !pinnedKeys.has(group.key))
