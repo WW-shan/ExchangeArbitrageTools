@@ -120,7 +120,7 @@
 ## 未达成项
 
 - 未达成严格正收益：train 在 `0/500 ms` 有 UNKNOWN。
-- 未完成 2.5 小时采集；当前 snapshot 仅约 27 分钟。
+- 后续 2.5 小时采集已完成；完整库存回放仍未通过。
 - 固定 30 分钟 split 不足，不能做最终样本外判断。
 - 未验证真实 maker 回报与队列位置。
 - `touch_fill` 出现 `requiresBorrow=true`，组合库存 UNKNOWN。
@@ -157,3 +157,11 @@
 ## 最终判定
 
 延迟模型和事件驱动回放链路已建立，部分场景出现研究回放正数；但存在 UNKNOWN、样本不足、TTL 旧口径、借币库存和未验证队列假设，不能称为盈利或严格正收益。当前保持 `INSUFFICIENT_DATA`、`strictReady=false`、`strictPositiveReturn=false`，不改实盘。
+
+## 后续验收更新
+
+完整采集已完成，最终回放见 data/backtests/long-independent-20261202-2h/event-driven-inventory-final.json。最新状态见 docs/strict-inventory-replay-20261202.md。
+
+- 1376c83 已限制共享公共成交量与实际现金/库存，不能继续使用本文件旧版负库存正值。
+- WLFI taker 连续回放为 -0.0521004498 USDT，单标的 maker 终值也为负；均未通过严格正收益。
+- 新候选采样尚未提供足够双向退出证据，未改实盘。
