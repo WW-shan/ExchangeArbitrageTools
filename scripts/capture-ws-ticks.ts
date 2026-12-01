@@ -205,7 +205,18 @@ async function main(): Promise<void> {
           quote,
           adapter,
         });
-        targets.push(...resolved.targets);
+        targets.push(
+          ...resolved.targets.map((target) => ({
+            ...target,
+            market: {
+              ...target.market,
+              unifiedSymbol:
+                target.market.venueId === 'gateio' && target.market.base === 'HOLDSTATION'
+                  ? 'HOLD/USDT'
+                  : target.market.unifiedSymbol,
+            },
+          })),
+        );
         for (const missing of resolved.missing) {
           store.recordError(missing, new Error('market_not_found'));
         }
