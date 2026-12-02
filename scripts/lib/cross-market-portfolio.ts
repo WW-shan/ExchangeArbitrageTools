@@ -1165,6 +1165,10 @@ function computeBuyHold(input: {
           liquidationComplete = false;
           residualBaseQty = residualBaseQty.plus(initialBase);
           reasons.push(market === undefined ? 'missing_market_metadata' : 'missing_final_book');
+        } else if (input.endAt - book.fetchedAt > input.maxBookAgeMs || midPrice(book) === null) {
+          liquidationComplete = false;
+          reasons.push('stale_final_book');
+          unknown.push(`buyhold_stale_final_book:${venueId}:${symbol}`);
         } else {
           const liquidation = liquidateTakerTerminalInventory({
             cashUsd: cash.get(venueId)!,
@@ -1264,6 +1268,7 @@ function runSplit(input: {
     : totalNavUsd(initialRaw.cashByVenue, initialRaw.baseByVenueSymbol, initialMarks.prices);
   const latest = new Map(initialLatest);
   const claimed = new Map<string, TakerExecutionTradeActivity>();
+  const claimedSides = new Map<string, TakerExecutionTradeActivity>();
   const fills: CrossMarketFill[] = [];
   const curvePoints: Array<{ at: number; equityPnlUsd: Decimal }> = [];
   let cumulativeCashFlow = new Decimal(0);
@@ -1293,6 +1298,31 @@ function runSplit(input: {
       claimed,
     });
     if (candidate === null) continue;
+    const sideClaims = [
+      {
+        key: `${candidate.buyVenueId}|${candidate.symbol}|${candidate.buyBook.id}|asks`,
+        count: candidate.activity.buyVenueBuyAggressorCount,
+        quantity: candidate.activity.buyVenueBuyAggressorBaseQty,
+      },
+      {
+        key: `${candidate.sellVenueId}|${candidate.symbol}|${candidate.sellBook.id}|bids`,
+        count: candidate.activity.sellVenueSellAggressorCount,
+        quantity: candidate.activity.sellVenueSellAggressorBaseQty,
+      },
+    ];
+    if (
+      !sideClaims.every((claim) =>
+        claimTakerExecutionOpportunity(claimedSides, claim.key, {
+          buyVenueBuyAggressorCount: claim.count,
+          sellVenueSellAggressorCount: claim.count,
+          buyVenueBuyAggressorBaseQty: claim.quantity,
+          sellVenueSellAggressorBaseQty: claim.quantity,
+          requiredBuyVenueBuyBaseQty: candidate.quantity,
+          requiredSellVenueSellBaseQty: candidate.quantity,
+        }),
+      )
+    )
+      continue;
     candidatesEvaluated += 1;
     applyCandidate(candidate, states);
     cumulativeCashFlow = cumulativeCashFlow.plus(candidate.cashFlowUsd);
@@ -1415,6 +1445,9 @@ function runSplit(input: {
     initialBaseByVenueSymbol: copyBalances(initialRaw).baseByVenueSymbol,
     initialNavUsd: initialNav,
   });
+  for (const reason of buyHold.unknown) if (!unknown.includes(reason)) unknown.push(reason);
+  const complete =
+    initialNav !== null && liquidation.complete && buyHold.complete && unknown.length === 0;
   return {
     name: input.name,
     startAt: input.startAt,
@@ -1453,7 +1486,7 @@ function runSplit(input: {
       maxDrawdownUsd: curve.points.length === 0 ? null : curve.maxDrawdownUsd,
     },
     unknown,
-    complete: initialNav !== null && liquidation.complete && unknown.length === 0,
+    complete,
   };
 }
 function buildStrictResult(

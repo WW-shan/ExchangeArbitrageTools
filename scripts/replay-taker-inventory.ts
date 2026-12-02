@@ -44,6 +44,7 @@ type SplitName = 'train' | 'test' | 'continuous';
 
 interface VenueState {
   usdt: Decimal;
+  initialUsdtAfterBuild: Decimal;
   base: Decimal;
   initialBaseQty: Decimal;
   initialMarkPrice: Decimal;
@@ -306,7 +307,9 @@ function evaluateStrictReadiness(train: SplitResult, test: SplitResult): Record<
     test.unknown.length === 0 &&
     trainPnl !== null &&
     testPnl !== null &&
-    testBuyHold !== null;
+    testBuyHold !== null &&
+    train.buyHold.complete === true &&
+    test.buyHold.complete === true;
   const nonNegativeBalances = [train, test].every(
     (result) =>
       Object.keys(result.minimumBalances).length > 0 &&
@@ -316,10 +319,18 @@ function evaluateStrictReadiness(train: SplitResult, test: SplitResult): Record<
       result.cashConservation.balanced,
   );
   const sampleReady =
-    train.trades.length >= STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit &&
-    test.trades.length >= STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit;
-  const twoWayTrain = countActualDirections(train) >= 2;
-  const twoWayTest = countActualDirections(test) >= 2;
+    train.trades.filter((trade) => trade.partial === false).length >=
+      STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit &&
+    test.trades.filter((trade) => trade.partial === false).length >=
+      STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit;
+  const completeDirections = (result: SplitResult) =>
+    new Set(
+      result.trades
+        .filter((trade) => trade.partial === false)
+        .map((trade) => `${trade.buyVenueId}->${trade.sellVenueId}`),
+    ).size;
+  const twoWayTrain = completeDirections(train) >= 2;
+  const twoWayTest = completeDirections(test) >= 2;
   const durationsReady =
     train.endAt - train.startAt >= STRICT_VALIDITY.minSplitDurationMs &&
     test.endAt - test.startAt >= STRICT_VALIDITY.minSplitDurationMs;
@@ -439,6 +450,7 @@ function runSplit(input: {
     const cashAfterBuild = startingCashUsd.minus(build.quoteSpent).minus(buildFee);
     const state: VenueState = {
       usdt: cashAfterBuild,
+      initialUsdtAfterBuild: cashAfterBuild,
       base: baseQty,
       initialBaseQty: baseQty,
       initialMarkPrice: mark,
@@ -466,6 +478,7 @@ function runSplit(input: {
 
   const trades: TradePoint[] = [];
   const claimedExecutionBooks = new Map<string, TakerExecutionTradeActivity>();
+  const claimedSides = new Map<string, TakerExecutionTradeActivity>();
   let cumulativeCashFlow = new Decimal(0);
   let signals = 0;
   const directionAudit = new Map<string, DirectionAudit>();
@@ -684,6 +697,33 @@ function runSplit(input: {
         increment(rejections, 'duplicate_execution_opportunity');
         continue;
       }
+      const sideClaims = [
+        {
+          key: `${buyVenueId}|${buyBook.unifiedSymbol}|${buyBook.id}|asks`,
+          count: buyVenueActivity.buyAggressorCount,
+          quantity: buyVenueBuyAggressorBaseQty,
+        },
+        {
+          key: `${sellVenueId}|${sellBook.unifiedSymbol}|${sellBook.id}|bids`,
+          count: sellVenueActivity.sellAggressorCount,
+          quantity: sellVenueSellAggressorBaseQty,
+        },
+      ];
+      if (
+        !sideClaims.every((claim) =>
+          claimTakerExecutionOpportunity(claimedSides, claim.key, {
+            buyVenueBuyAggressorCount: claim.count,
+            sellVenueSellAggressorCount: claim.count,
+            buyVenueBuyAggressorBaseQty: claim.quantity,
+            sellVenueSellAggressorBaseQty: claim.quantity,
+            requiredBuyVenueBuyBaseQty: quantity,
+            requiredSellVenueSellBaseQty: quantity,
+          }),
+        )
+      ) {
+        increment(rejections, 'duplicate_execution_opportunity');
+        continue;
+      }
       const partialReasons: string[] = [];
       if (spendableQuote.lt(input.tradeNotionalUsd)) partialReasons.push('buy_cash');
       if (sellState.base.lt(buyAtBudget.baseAmount)) partialReasons.push('sell_inventory');
@@ -729,7 +769,7 @@ function runSplit(input: {
       let equityPnl = new Decimal(0);
       for (const [venueId, state] of states) {
         const mark = latestBookAtOrBefore(input.booksByVenue.get(venueId) ?? [], executionAt);
-        if (mark === undefined) {
+        if (mark === undefined || executionAt - mark.fetchedAt > input.maxBookAgeMs) {
           unknown.push(`missing_equity_mark:${venueId}:${executionAt}`);
           continue;
         }
@@ -827,7 +867,10 @@ function runSplit(input: {
     const state = states.get(venueId);
     if (state === undefined) continue;
     const finalBook = latestBookAtOrBefore(input.booksByVenue.get(venueId) ?? [], endAt);
-    if (finalBook !== undefined) state.lastMid = midPrice(finalBook);
+    if (finalBook !== undefined && endAt - finalBook.fetchedAt <= input.maxBookAgeMs)
+      state.lastMid = midPrice(finalBook);
+    if (finalBook === undefined || endAt - finalBook.fetchedAt > input.maxBookAgeMs)
+      unknown.push(`missing_final_mark:${venueId}`);
     finalBeforeLiquidation[venueId] = serializeVenueState(state);
     totalBaseBeforeLiquidation = totalBaseBeforeLiquidation.plus(state.base);
     markPnl = markPnl.plus(state.usdt).plus(state.base.mul(state.lastMid));
@@ -930,10 +973,10 @@ function runSplit(input: {
       continue;
     }
     const finalMid = midPrice(finalBook);
-    const markValue = input.initialUsdt.plus(state.initialBaseQty.mul(finalMid));
+    const markValue = state.initialUsdtAfterBuild.plus(state.initialBaseQty.mul(finalMid));
     buyHoldMarkValue = buyHoldMarkValue.plus(markValue);
     const terminal = liquidateTakerTerminalInventory({
-      cashUsd: input.initialUsdt,
+      cashUsd: state.initialUsdtAfterBuild,
       baseQty: state.initialBaseQty,
       bids: finalBook.bids,
       constraint: input.constraints.get(venueId)!,
@@ -1037,7 +1080,10 @@ function runSplit(input: {
   };
   const durationMs = endAt - startAt;
   const validityReasons: string[] = [];
-  if (trades.length < STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit) {
+  if (
+    trades.filter((trade) => trade.partial === false).length <
+    STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit
+  ) {
     validityReasons.push('two_leg_filled_orders_below_min');
   }
   if (durationMs < STRICT_VALIDITY.minSplitDurationMs) {
@@ -1281,13 +1327,13 @@ function main(): void {
     }),
   );
   const trainBooks = allBooks.filter(
-    (book) => book.fetchedAt >= initialAt && book.fetchedAt < cutoffAt,
+    (book) => book.fetchedAt > initialAt && book.fetchedAt < cutoffAt,
   );
   const testBooks = allBooks.filter(
-    (book) => book.fetchedAt >= cutoffAt && book.fetchedAt <= snapshotEnd,
+    (book) => book.fetchedAt > cutoffAt && book.fetchedAt <= snapshotEnd,
   );
   const continuousBooks = allBooks.filter(
-    (book) => book.fetchedAt >= initialAt && book.fetchedAt <= snapshotEnd,
+    (book) => book.fetchedAt > initialAt && book.fetchedAt <= snapshotEnd,
   );
 
   const common = {
