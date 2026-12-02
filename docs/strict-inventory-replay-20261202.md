@@ -101,3 +101,58 @@ Reports: `data/backtests/rotation-native-20261202/babyshark-final.json` and `dat
 Both have only one direction with positive executable probes and no positive reverse execution. The first trade exhausts the cash/inventory needed for another same-direction trade. Both tests lose money and underperform same-inventory buy-hold; neither supplies sufficient duration or two-way sample evidence. They are rejected for a pure taker inventory-rotation strategy, not promoted to live trading.
 
 Next research priority is candidate discovery and actual inventory recovery, not relaxing these thresholds. A high displayed spread is not enough: require a funded exit, affordable and available recovery, and repeatable out-of-sample equity growth.
+
+## Multi-asset Enumeration And Correctness Recheck
+
+The first 15-minute three-venue discovery sample contains 12 identities. Independent enumeration with chronological train selection and frozen test evaluation did not produce an accepted curve. The scan covered ENA, PEPE, TRUMP, IDOL, JCT, KII, USELESS, BTC, ETH, LINK, UNI and BTW. Repeated positive snapshots were not counted as independent episodes.
+
+- `.audit-tmp/scan-all-two-way.json` records 40 directed pairs in each fee regime. Public CCXT fees produce zero positive 5 USDT direction samples. The account-fee assumption has 173 positive samples, but no qualified two-way candidate.
+- TRUMP is `NOT_CLOSABLE_REVERSE_DELAY`: its isolated reverse quote disappeared within 384 ms. An executable decision quote is not a fill after the 250 ms execution delay.
+- BTW has 119 positive forward observations and zero positive reverse observations in the sampled direction. Its final native replay loses `-0.0985553 USDT` and underperforms same-inventory buy-hold. Do not repeat its parameter grid.
+- BTC/ETH taker and public-trade-driven conservative maker simulations have no training fills and negative terminal liquidation values. `.audit-tmp/enum-btc-eth.json` records 36 configuration/mode results and zero positive-after-all-cost configurations.
+- Gate `2.97 bps` and Bitget `2 bps` remain historical account-fee assumptions. KuCoin `30 bps` is a public fallback assumption. Neither is current private fee evidence.
+
+The independent replay audit found two correctness errors that invalidate parts of the earlier experimental reports: cash could become negative by a Decimal rounding ulp at high public fees, and some clipped trades were accepted using a signal/probe net rather than their actual delayed execution net. One unchanged book pair could also generate multiple simulated fills.
+
+Commit `aea4098` adds fee-inclusive buy budgets, hard budget walking, actual post-fee execution-net validation, and content-aware duplicate rejection. An unchanged pair can only be revisited after changed book content or new relevant public-trade evidence; public trade amount is not treated as our fill volume.
+
+| Corrected replay              | Test trades | Test PnL (USDT) | Same-inventory buy-hold | Continuous PnL | Decision                                           |
+| ----------------------------- | ----------: | --------------: | ----------------------: | -------------: | -------------------------------------------------- |
+| BTW, public fees              |           1 |   +0.0232257449 |           +0.0291198664 |  -0.0256026848 | REJECT                                             |
+| TRUMP, account-fee assumption |           4 |   -0.0251388329 |           -0.0403459483 |  +0.1397930732 | REJECT: test negative, insufficient two-way sample |
+| TRUMP, public fees            |           1 |   -0.0429294924 |           -0.0552033277 |  +0.1155426048 | REJECT: test negative, insufficient two-way sample |
+
+The positive continuous TRUMP paths contain directional price exposure and do not pass the frozen-test, sample-duration, trade-count or two-way inventory requirements. They are not accepted arbitrage profits.
+
+The three-venue path audit in `.audit-tmp/ds-group-g.json` also remains `NOT_STRICT_PASS`. No funded three-venue inventory cycle passed training. Transfer arrival times, some fees and withdrawal minima are UNKNOWN; no transfer or live order was submitted.
+
+### Expanded Candidate Capture
+
+An eight-venue public scan verified 663 contract groups but displayed extreme one-way dislocations. These are not accepted opportunities. WEEX TAI, for example, had a ticker timestamp 15 minutes older than its local capture time; contract equality alone does not prove a tradeable synchronized exit.
+
+The stricter five-venue prescan (`data/backtests/multivenue-strict-prescreen-20261202-0850.json`) used fresh tickers, price ratio <=1.5, gross divergence <=500 bps and full L2 at 3/5 USDT. It identified ACE, SENSO, ART, RIZ, POLS, SQR, DTEC, MAT, KAIO and AIN for research only. Early probes remain predominantly one-way, including ACE and ANTFUN. A sustained positive quote without a reverse exit is not a cycle.
+
+Public captures in progress:
+
+- `data/backtests/two-way/new-candidates-2h-20261202.sqlite`: ACE, SENSO, ART, RIZ, POLS, SQR, DTEC, MAT, KAIO, AIN, SIREN, ANTFUN.
+- `data/backtests/two-way/ds-group-l-2h.sqlite`: XCX, BLUAI, CUDIS, O, CHIP, SLC.
+
+The original `discovery-2h-20261202.sqlite` is an interrupted sample, not a completed two-hour validation. Its integrity check is `ok`, but its session has no normal end marker. A high-frequency redirected logging failure stopped the process. The capture CLI now suppresses per-trade console output and logs 30-second aggregate health. A later 90-second run still recorded book-path `disk I/O error` events; those gaps remain visible and require root-cause validation before treating any new capture as continuous.
+
+No live whitelist, order sizing, executor configuration or private account setting was changed by this research.
+
+### Long-history Supplement And Dislocation Rejection
+
+`.audit-tmp/ds-group-n.json` consolidates 72 corrected replays across AEON, IR, KAT, KNC, LIGHT and RLS. All have more than 30 minutes per split, zero replay errors and non-negative balances, but none has 50 qualifying fills in both splits and a positive test curve. LIGHT has 45 training fills and seven test fills with both directions, yet its test loses `-0.48613867 USDT`; this is not fixed by increasing trade count. IR has both directions but loses `-0.2031796465 USDT` on frozen test. See `data/backtests/ds-group-n/README.md`.
+
+Some experimental grids include notionals below Gate's 3 USDT minimum, so they are diagnostics only. Current account fee evidence still needs to be refreshed before any candidate is promoted.
+
+The MEXC/WEEX raw-data audit in `data/backtests/ds-group-j/summary.md` rejects the extreme TAI, PYR, ACE, SIREN and ANTFUN dislocations. They combine one-way pricing with closed deposits/withdrawals or stale public execution. MEXC currency/contract metadata requires authentication in this integration, so its identities remain UNKNOWN rather than symbol-matched.
+
+Recent public X research was read with Agent Reach. `@zx_hey`'s recent posts discuss linked assets and avoiding losses but do not provide a validated cross-venue strategy. A recent `quant_arb` discussion supports researching maker on the illiquid leg, taker on the liquid hedge, and global inventory accounting. That is a hypothesis to test with real queue evidence, not proof of profit.
+
+### Capture Resource Failure And Resolution
+
+Windows resource-exhaustion events coincided with SQLite `errcode=266` (`SQLITE_IOERR_READ`) and redirected stdout failures. Several old `--duration-ms 0` capture processes and new replay processes were active together. This was a host virtual-memory failure, not evidence of a strategy or a corrupt schema. Old candidate captures and the newly stopped one-way pools retain their databases but are incomplete sessions.
+
+The capture research path now records SQL/error/memory context, suppresses per-trade console spam, stops on a failed book write, and persists `COMPLETED` or `DEGRADED` session state. A final isolated 90-second Gate/Bitget run wrote 4,454 books and 168 public trades, returned `integrity_check=ok`, and completed normally with zero write failures. Verification: 26 related tests and production typecheck passed.

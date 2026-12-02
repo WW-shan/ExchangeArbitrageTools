@@ -41,6 +41,7 @@ import {
   type TwoWayCandidate,
   type TwoWayObservation,
 } from './lib/two-way-candidates.js';
+import { captureMemorySnapshot } from './lib/capture-write-path.js';
 
 interface LoadedVenue {
   venueId: string;
@@ -395,7 +396,9 @@ async function main(): Promise<void> {
   database.exec('PRAGMA journal_mode = WAL;');
   database.exec('PRAGMA synchronous = NORMAL;');
   database.exec('PRAGMA busy_timeout = 5000;');
-  const store = new TwoWayCandidateStore(isJsonl ? { jsonlPath: out } : { database });
+  const store = new TwoWayCandidateStore(
+    isJsonl ? { jsonlPath: out } : { database, databasePath: out },
+  );
   store.recordSession(
     {
       venues,
@@ -418,13 +421,17 @@ async function main(): Promise<void> {
     database,
     store: publicTradeStore,
     ...(proxyUrl ? { proxyUrl } : {}),
-    log,
   });
   const groups = tradeGroups(candidates);
   await tradeStream.sync(groups);
 
   const candidateMarkets = candidateMarketMap(candidates, adapters);
   const latestBooks = new Map<string, TwoWayBookSnapshot>();
+  let captureFailed = false;
+  const failCapture = (error: unknown): never => {
+    captureFailed = true;
+    throw error;
+  };
   const bookStore = new BookStore({
     depth,
     maxBookAgeMs,
@@ -433,8 +440,12 @@ async function main(): Promise<void> {
       if (!market) return;
       const normalized = normalizeTwoWayBook(book, market.venue, market.candidate.identityKey);
       if (!normalized) return;
-      latestBooks.set(`${market.candidate.identityKey}|${market.venue.venueId}`, normalized);
-      store.recordBook(normalized);
+      try {
+        store.recordBook(normalized);
+        latestBooks.set(`${market.candidate.identityKey}|${market.venue.venueId}`, normalized);
+      } catch (error) {
+        failCapture(error);
+      }
     },
     onError: (venueId, symbol, error) => {
       log({ event: 'book_error', venueId, symbol, error: errorMessage(error) });
@@ -459,8 +470,12 @@ async function main(): Promise<void> {
       restPollMs,
       fallbackController.signal,
       (book) => {
-        latestBooks.set(`${book.identityKey}|${book.venueId}`, book);
-        store.recordBook(book);
+        try {
+          store.recordBook(book);
+          latestBooks.set(`${book.identityKey}|${book.venueId}`, book);
+        } catch (error) {
+          failCapture(error);
+        }
       },
       (error) =>
         log({
@@ -553,6 +568,26 @@ async function main(): Promise<void> {
       }
     }
   }, evalMs);
+  const healthLog = setInterval(() => {
+    const streamReport = tradeStream.report();
+    log({
+      event: 'capture_health',
+      elapsedMs: Date.now() - startedAt,
+      latestBooks: latestBooks.size,
+      memory: captureMemorySnapshot(),
+      writes: store.writeHealth(),
+      tradeStream: {
+        requestedMarkets: streamReport.requestedMarkets,
+        subscriptionsStarted: streamReport.subscriptionsStarted,
+        activeSubscriptions: streamReport.activeSubscriptions,
+        unsupportedSubscriptions: streamReport.unsupportedSubscriptions,
+        streamErrors: streamReport.streamErrors,
+        tradesSeen: streamReport.tradesSeen,
+        tradesInserted: streamReport.tradesInserted,
+        byVenue: streamReport.byVenue,
+      },
+    });
+  }, 30_000);
 
   await new Promise<void>((resolveStop) => {
     if (stopping.signal.aborted) {
@@ -566,6 +601,7 @@ async function main(): Promise<void> {
     stopping.signal.addEventListener('abort', onAbort, { once: true });
   });
   clearInterval(evaluation);
+  clearInterval(healthLog);
   clearTimeout(stopTimer);
   fallbackController.abort();
   bookStore.close();
@@ -607,7 +643,7 @@ async function main(): Promise<void> {
     candidates: reports,
   };
   store.recordEvent('session_report', undefined, undefined, sessionReport, endedAt);
-  store.finishSession(endedAt);
+  store.finishSession(endedAt, captureFailed ? 'DEGRADED' : 'COMPLETED');
   log({ event: 'two_way_report', out, sessionReport });
   database.close();
 }

@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Decimal, type MarketMetadata, type OrderBookSnapshot } from '@arb/core';
 import type { SpotGroup } from '../discover-multivenue-live.js';
+import { CaptureWriteError, CaptureWritePath } from './capture-write-path.js';
 import { simulateWalkTrade, type BookLevel, type TickBook } from './tick-backtest.js';
 
 const TEN_THOUSAND = new Decimal(10_000);
@@ -1007,11 +1008,20 @@ export function buildTwoWayIdentityReport(
   };
 }
 
+const TWO_WAY_BOOK_INSERT_SQL = `
+  INSERT INTO two_way_books(
+    session_id, identity_key, venue_id, exchange_symbol, fetched_at, received_at,
+    exchange_timestamp, sequence, source, bids_json, asks_json, taker_fee_bps,
+    fee_source, fingerprint
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+
 export const TWO_WAY_SCHEMA = `
   CREATE TABLE IF NOT EXISTS two_way_sessions (
     session_id TEXT PRIMARY KEY,
     started_at INTEGER NOT NULL,
     ended_at INTEGER,
+    status TEXT NOT NULL DEFAULT 'CAPTURING',
     config_json TEXT NOT NULL,
     research_only INTEGER NOT NULL DEFAULT 1
   );
@@ -1102,6 +1112,7 @@ export const TWO_WAY_SCHEMA = `
 export interface TwoWayCandidateStoreOptions {
   sessionId?: string;
   database?: DatabaseSync;
+  databasePath?: string;
   jsonlPath?: string;
   clock?: () => number;
 }
@@ -1117,6 +1128,7 @@ function jsonValue(value: unknown): string {
 export class TwoWayCandidateStore {
   readonly sessionId: string;
   readonly #database: DatabaseSync | undefined;
+  readonly #writePath: CaptureWritePath;
   readonly #jsonlPath: string | undefined;
   readonly #clock: () => number;
   readonly #insertBook: ReturnType<DatabaseSync['prepare']> | undefined;
@@ -1125,6 +1137,9 @@ export class TwoWayCandidateStore {
   constructor(options: TwoWayCandidateStoreOptions) {
     this.sessionId = options.sessionId ?? `two-way-${Date.now()}`;
     this.#database = options.database;
+    this.#writePath = new CaptureWritePath(
+      options.databasePath ? { databasePath: options.databasePath } : {},
+    );
     this.#jsonlPath = options.jsonlPath;
     this.#clock = options.clock ?? Date.now;
     if (!this.#database && !this.#jsonlPath) {
@@ -1132,13 +1147,7 @@ export class TwoWayCandidateStore {
     }
     if (this.#database) {
       this.#database.exec(TWO_WAY_SCHEMA);
-      this.#insertBook = this.#database.prepare(`
-        INSERT INTO two_way_books(
-          session_id, identity_key, venue_id, exchange_symbol, fetched_at, received_at,
-          exchange_timestamp, sequence, source, bids_json, asks_json, taker_fee_bps,
-          fee_source, fingerprint
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+      this.#insertBook = this.#database.prepare(TWO_WAY_BOOK_INSERT_SQL);
       this.#insertObservation = this.#database.prepare(`
         INSERT INTO two_way_observations(
           session_id, identity_key, observed_at, fingerprint, status, reason, pair_skew_ms,
@@ -1149,6 +1158,10 @@ export class TwoWayCandidateStore {
     if (this.#jsonlPath) {
       mkdirSync(dirname(this.#jsonlPath), { recursive: true });
     }
+  }
+
+  writeHealth(): ReturnType<CaptureWritePath['health']> {
+    return this.#writePath.health();
   }
 
   recordSession(config: Record<string, unknown>, startedAt = this.#clock()): void {
@@ -1167,11 +1180,11 @@ export class TwoWayCandidateStore {
     });
   }
 
-  finishSession(endedAt = this.#clock()): void {
+  finishSession(endedAt = this.#clock(), status: 'COMPLETED' | 'DEGRADED' = 'COMPLETED'): void {
     this.#database
-      ?.prepare(`UPDATE two_way_sessions SET ended_at = ? WHERE session_id = ?`)
-      .run(endedAt, this.sessionId);
-    this.#append({ kind: 'session_end', sessionId: this.sessionId, endedAt });
+      ?.prepare(`UPDATE two_way_sessions SET ended_at = ?, status = ? WHERE session_id = ?`)
+      .run(endedAt, status, this.sessionId);
+    this.#append({ kind: 'session_end', sessionId: this.sessionId, endedAt, status });
   }
 
   recordCandidate(candidate: TwoWayCandidate): void {
@@ -1202,22 +1215,40 @@ export class TwoWayCandidateStore {
   }
 
   recordBook(book: TwoWayBookSnapshot): void {
-    this.#insertBook?.run(
-      this.sessionId,
-      book.identityKey,
-      book.venueId,
-      book.exchangeSymbol,
-      book.fetchedAt,
-      book.receivedAt,
-      book.exchangeTimestamp ?? null,
-      book.sequence ?? null,
-      book.source,
-      jsonLevels(book.bids),
-      jsonLevels(book.asks),
-      book.takerFeeBps ?? null,
-      book.feeSource,
-      book.fingerprint,
-    );
+    if (this.#insertBook) {
+      const context = {
+        operation: 'two_way_books.insert',
+        sql: TWO_WAY_BOOK_INSERT_SQL,
+        row: {
+          identityKey: book.identityKey,
+          venueId: book.venueId,
+          exchangeSymbol: book.exchangeSymbol,
+          receivedAt: book.receivedAt,
+          fingerprint: book.fingerprint,
+        },
+      } as const;
+      const result = this.#writePath.run(context, () =>
+        this.#insertBook!.run(
+          this.sessionId,
+          book.identityKey,
+          book.venueId,
+          book.exchangeSymbol,
+          book.fetchedAt,
+          book.receivedAt,
+          book.exchangeTimestamp ?? null,
+          book.sequence ?? null,
+          book.source,
+          jsonLevels(book.bids),
+          jsonLevels(book.asks),
+          book.takerFeeBps ?? null,
+          book.feeSource,
+          book.fingerprint,
+        ),
+      );
+      if (Number(result.changes) !== 1) {
+        throw new CaptureWriteError(context, new Error(`inserted ${String(result.changes)} rows`));
+      }
+    }
     this.#append({
       kind: 'book',
       sessionId: this.sessionId,
