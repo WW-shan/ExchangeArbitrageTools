@@ -156,3 +156,15 @@ Recent public X research was read with Agent Reach. `@zx_hey`'s recent posts dis
 Windows resource-exhaustion events coincided with SQLite `errcode=266` (`SQLITE_IOERR_READ`) and redirected stdout failures. Several old `--duration-ms 0` capture processes and new replay processes were active together. This was a host virtual-memory failure, not evidence of a strategy or a corrupt schema. Old candidate captures and the newly stopped one-way pools retain their databases but are incomplete sessions.
 
 The capture research path now records SQL/error/memory context, suppresses per-trade console spam, stops on a failed book write, and persists `COMPLETED` or `DEGRADED` session state. A final isolated 90-second Gate/Bitget run wrote 4,454 books and 168 public trades, returned `integrity_check=ok`, and completed normally with zero write failures. Verification: 26 related tests and production typecheck passed.
+
+### Final Inventory Attribution And Bounded WEEX Sample
+
+IR remains rejected after independent per-trade accounting (`.audit-tmp/ds-group-r.json`). Seven frozen-test trades contribute `+0.0158058165 USDT` cash flow, but the constant total base inventory loses `-0.2189854630 USDT` through terminal liquidation. Net test PnL is `-0.2031796465 USDT`. Every trade has identical base quantity on both legs; the loss is inventory beta, not an unmatched leg. It must not be presented as a profitable arbitrage curve.
+
+The IR audit also identified a reuse loophole: a non-executable side change could refresh the previous whole-book pair key. Commit `5dd101d` changes replay identity to the actual buy-side asks and sell-side bids, with public-trade freshness evidence preserved. The real IR rerun rejects more stale reuse while preserving the reported terminal PnL; strict failure is unchanged.
+
+Commit `5dd101d` also separates stale ticker metadata from live-book freshness. Explicit research bases may retain stale ticker metadata with warnings and `autoExecutionEligible=false`; default discovery and production execution do not inherit that relaxation. Per-observation book age, pair skew and exchange timestamps remain enforced.
+
+The resulting honest 15-minute CTR/ARTX/COLLECT sample is `.audit-tmp/ds-group-q.json` and `data/backtests/two-way/ds-group-q.sqlite`: 7,040 books, `integrity_check=ok`, and a normally completed session. All three identities are one-way with zero direction crossings. WEEX public-trade evidence remains UNKNOWN for these markets. No candidate was promoted.
+
+The conservative maker/taker run (`.audit-tmp/ds-group-o.json`) is also `NO_STRICT_PASS`. TRUMP's selected maker path has zero fills. A separate DTEC grid order had one partial queue fill, but its synchronized hedge and terminal valuation are UNKNOWN; its marked residual inventory is not realized profit. No maker curve is accepted.
