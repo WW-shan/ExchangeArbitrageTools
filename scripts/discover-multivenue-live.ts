@@ -1241,7 +1241,7 @@ export function evaluateGroupDepth(
           buyFeeBps: buy.takerFeeBps,
           sellFeeBps: sell.takerFeeBps,
         });
-        if (!result.ok) {
+        if (result.ok === false) {
           reject(result.reason);
           continue;
         }

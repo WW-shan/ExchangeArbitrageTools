@@ -134,7 +134,10 @@ async function main(): Promise<void> {
   ]);
   clearTimeout(stopTimer);
   clearInterval(timer);
-  await exchange.close();
+  await Promise.race([
+    exchange.close(),
+    new Promise<void>((resolveWait) => setTimeout(resolveWait, 5000)),
+  ]);
   database.close();
 }
 

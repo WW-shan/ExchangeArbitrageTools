@@ -99,7 +99,14 @@ async function main(): Promise<void> {
   } finally {
     clearInterval(timer);
     store.close();
-    await Promise.allSettled(adapters.map(async (adapter) => adapter.close?.()));
+    await Promise.allSettled(
+      adapters.map(async (adapter) => {
+        await Promise.race([
+          Promise.resolve(adapter.close?.()),
+          new Promise<void>((resolveWait) => setTimeout(resolveWait, 5000)),
+        ]);
+      }),
+    );
     database.close();
   }
 }
