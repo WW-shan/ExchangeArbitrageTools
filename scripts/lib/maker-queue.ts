@@ -148,6 +148,14 @@ export interface MakerQueueLoadStats {
   replay: MakerQueueReplayMetadata | null;
 }
 
+function tableExists(database: DatabaseSync, table: string): boolean {
+  return (
+    database
+      .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(table) !== undefined
+  );
+}
+
 export interface MakerQueueData {
   books: MakerQueueBook[];
   trades: MakerQueueTrade[];
@@ -293,6 +301,11 @@ export function loadMakerQueueData(options: MakerQueueLoadOptions): MakerQueueDa
   const tickDb = new DatabaseSync(options.ticksDbPath, { readOnly: true });
   const tradeDb = new DatabaseSync(options.tradesDbPath, { readOnly: true });
   try {
+    if (!tableExists(tickDb, 'tick_books')) {
+      throw new Error(`database has no tick_books table: ${options.ticksDbPath}`);
+    }
+    const publicTradesAvailable =
+      tableExists(tradeDb, 'public_trades') && tableExists(tradeDb, 'public_trade_stream_events');
     const venuePlaceholders = venues.map(() => '?').join(', ');
     const symbolFilter =
       symbols === 'all'
@@ -311,28 +324,35 @@ export function loadMakerQueueData(options: MakerQueueLoadOptions): MakerQueueDa
       Record<string, unknown>
     >;
 
-    const watchRows = tradeDb
-      .prepare(
-        `SELECT DISTINCT venue_id, exchange_symbol
-         FROM public_trade_stream_events
-         WHERE event = 'watch_started'
-           AND venue_id IN (${venuePlaceholders})
-           AND exchange_symbol IS NOT NULL`,
-      )
-      .all(...venues) as unknown as Array<{ venue_id: string; exchange_symbol: string }>;
+    const watchRows = publicTradesAvailable
+      ? (tradeDb
+          .prepare(
+            `SELECT DISTINCT venue_id, exchange_symbol
+             FROM public_trade_stream_events
+             WHERE event = 'watch_started'
+               AND venue_id IN (${venuePlaceholders})
+               AND exchange_symbol IS NOT NULL`,
+          )
+          .all(...venues) as unknown as Array<{
+          venue_id: string;
+          exchange_symbol: string;
+        }>)
+      : [];
     const tradeWsMarkets = new Set(
       watchRows.map((row) => makerMarketKey(String(row.venue_id), String(row.exchange_symbol))),
     );
 
-    const tradeRows = tradeDb
-      .prepare(
-        `SELECT id, venue_id, exchange_symbol, unified_symbol, exchange_timestamp,
-                local_received_at, price, amount, aggressor_side
-         FROM public_trades
-         WHERE venue_id IN (${venuePlaceholders})${symbolFilter}
-         ORDER BY local_received_at ASC, id ASC`,
-      )
-      .all(...venues, ...symbolParams) as unknown as RawTradeRow[];
+    const tradeRows = publicTradesAvailable
+      ? (tradeDb
+          .prepare(
+            `SELECT id, venue_id, exchange_symbol, unified_symbol, exchange_timestamp,
+                    local_received_at, price, amount, aggressor_side
+             FROM public_trades
+             WHERE venue_id IN (${venuePlaceholders})${symbolFilter}
+             ORDER BY local_received_at ASC, id ASC`,
+          )
+          .all(...venues, ...symbolParams) as unknown as RawTradeRow[])
+      : [];
 
     const books: MakerQueueBook[] = [];
     const trades: MakerQueueTrade[] = [];
