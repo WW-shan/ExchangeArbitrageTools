@@ -28,7 +28,12 @@ function split(input: {
     endAt: 1_000 + duration,
     triggerCount: 100,
     signals: 50,
-    trades: Array.from({ length: input.trades }, (_, index) => ({ at: 1_001 + index })),
+    trades: Array.from({ length: input.trades }, (_, index) => ({
+      at: 1_001 + index,
+      partial: false,
+      buyVenueId: index % directions === 0 ? 'gateio' : 'bitget',
+      sellVenueId: index % directions === 0 ? 'bitget' : 'gateio',
+    })),
     unknown: input.unknown ?? [],
     liquidation: { strategyPnlUsd: input.pnl, complete: input.complete ?? true },
     buyHold: {
@@ -38,17 +43,21 @@ function split(input: {
     },
     strategyVsBuyHoldLiquidationPnlUsd: input.pnl - (input.buyHold ?? 0),
     curve: { maxDrawdownUsd: 0.25, points: [{ at: 1_000, equityPnlUsd: 0, drawdownUsd: 0 }] },
-    directions: Object.fromEntries(
-      Array.from({ length: directions }, (_, index) => [
-        index === 0 ? 'gateio->bitget' : 'bitget->gateio',
-        { actualTradeCount: input.trades, actualCashFlowUsd: input.pnl / directions },
-      ]),
-    ),
     minimumBalances: {
       gateio: { minUsdtUsd: 5, minBaseQty: 0.1 },
       bitget: { minUsdtUsd: 5, minBaseQty: 0.1 },
     },
     cashConservation: { balanced: true },
+    ...(input.trades > 0
+      ? {
+          directions: Object.fromEntries(
+            Array.from({ length: directions }, (_, index) => [
+              index === 0 ? 'gateio->bitget' : 'bitget->gateio',
+              { actualTradeCount: input.trades, actualCashFlowUsd: input.pnl / directions },
+            ]),
+          ),
+        }
+      : {}),
     validity: { status: 'VALID' },
   };
 }
@@ -123,6 +132,30 @@ describe('new candidate pool parameter selection', () => {
     eligible.train!.buyHold!.liquidationPnlUsd = -0.1;
     eligible.train!.strategyVsBuyHoldLiquidationPnlUsd = 1.1;
     expect(selectTrainRun([eligible]).selected?.name).toBe('eligible');
+  });
+
+  it('counts only fully sized two-leg executions toward the strict sample', () => {
+    const partial = candidate('partial', '5', '0', 1, 60);
+    partial.train!.trades = partial.train!.trades.map((trade: Json, index: number) => ({
+      ...trade,
+      partial: index < 11,
+    }));
+    expect(selectTrainRun([partial]).selected).toBeNull();
+    const partialDirections = candidate('partial-directions', '5', '0', 1, 60);
+    partialDirections.train!.trades = partialDirections.train!.trades.map((trade: Json) => ({
+      ...trade,
+      buyVenueId: 'gateio',
+      sellVenueId: 'bitget',
+    }));
+    expect(selectTrainRun([partialDirections]).selected).toBeNull();
+    const valid = evaluateVerdict(passingInput());
+    expect(valid.status).toBe('STRICT_POSITIVE_CANDIDATE');
+    const partialTest = passingInput();
+    partialTest.test.trades = partialTest.test.trades.map((trade: Json, index: number) => ({
+      ...trade,
+      partial: index < 11,
+    }));
+    expect(evaluateVerdict(partialTest).status).toBe('DIAGNOSTIC_ONLY');
   });
 
   it('rejects unknown or negative train runs before selection', () => {

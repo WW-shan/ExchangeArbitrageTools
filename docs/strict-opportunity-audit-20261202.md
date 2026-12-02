@@ -130,3 +130,76 @@ npx tsx scripts/research-dgai-training.ts --min-training-trades 50
 npx tsx scripts/research-bard-training.ts --ticks-db data/ticks/strict-j/ws-ticks.sqlite --trades-db data/ticks/strict-j/public-trades.sqlite --out-dir data/backtests/strict-j/bard-training-volume-guard
 npx tsx scripts/replay-taker-inventory.ts --db data/ticks/strict-j/ws-ticks.sqlite --trades-db data/ticks/strict-j/public-trades.sqlite --symbol BARD/USDT --market-metadata data/backtests/strict-h/market-metadata.json --train-fraction 0.5 --trade-notional-usd 5 --min-executable-net-bps 1 --out data/backtests/strict-j/bard-shared-fixed-63m.json
 ```
+
+## Shared Cash And Fixed-Window Corrections - 16:10 UTC+8
+
+Commit `92c3106` adds an auditable multi-symbol portfolio replay and corrects
+the single-symbol replay before any new return claim:
+
+- Initial `--initial-base-usd` purchases each venue/symbol inventory from its
+  fresh start book. It deducts actual depth-weighted cost and taker fees from
+  shared venue cash; insufficient cash, depth, minimum size or start/end book
+  freshness fails the segment instead of manufacturing inventory.
+- Signals wait `250 ms`, then walk only the real books received by execution
+  time. Portfolio cash is shared per venue, base inventory is tracked per
+  symbol, and one event can execute at most one two-leg fill. Train, test and
+  continuous lifecycle use the same frozen sizing and edge parameters.
+- Buy-hold starts from the same post-entry cash and base quantities. Terminal
+  liquidation uses the latest book received by `endAt`; residuals remain
+  visible and make the result UNKNOWN. Decimal quantities are no longer
+  rounded to zero in reports.
+- Cash conservation now starts from actual cash after initial purchases and
+  equals `initial cash + complete fill cash flows + liquidation proceeds -
+liquidation fees`. DGAI's fixed-window train, test and continuous ledgers
+  each reconcile to exactly zero difference.
+- Explicit snapshot boundaries are passed to the replay engine. Training uses
+  `[start, cutoff)` and test uses `[cutoff, end]`. A training-only sub-database
+  may use its final in-window book for terminal valuation without generating a
+  test signal. Complete sample counts require explicit `partial: false` and
+  actual executions in both directions.
+
+Validation after commit `92c3106`: production `npm run typecheck` passed;
+`npm test` passed 123 files and 1094 tests. Subsequent fixed-window and
+complete-fill checks have targeted tests and strict standalone TypeScript
+checks before their final full-suite run.
+
+### Fixed DGAI/BTW technical replay
+
+`cross-market/corrected-dgai-btw-v2.json` uses a common complete-book start at
+Unix ms `1796187362000`, 70 minutes, 5 USDT entry budget per venue/symbol,
+250 ms and Gate/Bitget `2.97/2 bps`. It has 6 train, 3 test and 7 continuous
+fills. Cash conservation is exact, but 0.08 BTW remains below Bitget's minimum
+sale notional; all PnL values are therefore UNKNOWN and no test is promoted.
+
+The separate fixed DGAI replay has 9 train and 3 test fills with residuals,
+and an 11-fill continuous loss of about `0.035697287 USDT`. It is rejected on
+sample count, complete liquidation and continuous return.
+
+### Strict-K completed window
+
+`strict-k/final-fixed-70m-v8/replay-new-candidate-pool.json` evaluates RAVE,
+DTEC, BTC, ETH, ARIA, VELVET, FHE, SKY, JUP, RE, SOPH, PROMPT, ZBCN, IRYS,
+FLOCK and BR over the pre-registered Unix-ms window
+`1796193531772..1796197731772`, split in half. Every coin is rejected in
+training; no test is used for selection.
+
+The highest observed train fill counts are only 3 for IRYS and VELVET. JUP has
+a one-fill `+0.0519119716 USDT` diagnostic, but it is one-way and far below
+50 complete fills. RAVE has a one-fill approximately `858 bps` executable
+signal, also one-way and incomplete. Neither is a positive return curve.
+
+### Next real-data enumeration
+
+The DeepSeek public scan examined 261 contract-verified Gate/Bitget groups,
+excluding 105 unknown identities, 19 identity conflicts and 216 ambiguous
+pairs. It ranks public trade activity, recent minute-gap reversals, executable
+20 USDT two-way depth and long-tail volume, rather than just top volume.
+
+The first 16-coin collection is fixed at 10SET, XTER, GWEI, TCOM, GAME2, 2Z,
+PROPS, KAIO, AWE, WAI, BGSC, RWA, ERA, POWER, CGN and HTX. It writes separate
+`strict-l-capture` WebSocket books and public trades, using 250 ms coalescing
+and 20 levels. Both venue subscriptions started without missing markets or
+WebSocket errors. A full 70-minute pre-registered replay is required before
+claiming any result; public minute gaps are only discovery evidence.
+
+There is still no qualifying positive frozen-test or continuous return curve.

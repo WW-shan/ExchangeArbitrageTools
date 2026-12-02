@@ -1260,11 +1260,19 @@ function main(): void {
   const snapshotEndRaw = arg('--snapshot-end', '');
   const snapshotStart = snapshotStartRaw === undefined ? firstAt : Number(snapshotStartRaw);
   const snapshotEnd = snapshotEndRaw === undefined ? lastAt : Number(snapshotEndRaw);
+  const cutoffOverrideRaw = arg('--cutoff-at', '');
   if (!Number.isInteger(snapshotStart) || !Number.isInteger(snapshotEnd))
     throw new Error('--snapshot-start and --snapshot-end must be integer Unix milliseconds');
-  if (snapshotEnd > lastAt || snapshotStart >= snapshotEnd)
-    throw new Error('requested snapshot must be an ordered interval inside the captured books');
-  const cutoffAt = snapshotStart + Math.floor((snapshotEnd - snapshotStart) * trainFraction);
+  if (snapshotEnd - lastAt > maxBookAgeMs || snapshotStart >= snapshotEnd)
+    throw new Error(
+      `requested snapshot must be an ordered interval inside the captured books: start=${snapshotStart} end=${snapshotEnd} cutoff=${cutoffOverrideRaw} last=${lastAt}`,
+    );
+  const cutoffAt =
+    cutoffOverrideRaw === undefined
+      ? snapshotStart + Math.floor((snapshotEnd - snapshotStart) * trainFraction)
+      : Number(cutoffOverrideRaw);
+  if (!Number.isInteger(cutoffAt) || cutoffAt <= snapshotStart || cutoffAt > snapshotEnd)
+    throw new Error('--cutoff-at must be inside the snapshot interval');
   const initialAt = Math.max(
     ...venues.map((venueId) => {
       const book = booksByVenue.get(venueId)?.find((book) => book.fetchedAt >= snapshotStart);

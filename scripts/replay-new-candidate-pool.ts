@@ -162,8 +162,14 @@ export function summarizeSplit(split: Json | null, name: 'train' | 'test' | 'con
   const startAt = nullableNumber(split.startAt);
   const endAt = nullableNumber(split.endAt);
   const trades = Array.isArray(split.trades) ? split.trades : [];
+  const completeTrades = trades.filter((trade) => trade.partial === false);
   const unknown = Array.isArray(split.unknown) ? split.unknown : [];
-  const actualDirectionCount = directions.filter((row) => row.actualTradeCount > 0).length;
+  const actualDirectionCount = directions.filter((row) =>
+    trades.some(
+      (trade) =>
+        trade.partial === false && `${trade.buyVenueId}->${trade.sellVenueId}` === row.direction,
+    ),
+  ).length;
   return {
     name,
     available: true,
@@ -173,6 +179,7 @@ export function summarizeSplit(split: Json | null, name: 'train' | 'test' | 'con
     triggers: numberValue(split.triggerCount),
     signals: numberValue(split.signals),
     tradeCount: trades.length,
+    completeTradeCount: completeTrades.length,
     actualDirectionCount,
     bidirectional: actualDirectionCount >= 2,
     strategyPnlUsd: nullableNumber(split.liquidation?.strategyPnlUsd),
@@ -197,7 +204,7 @@ export function selectTrainRun(candidates: readonly SelectionCandidate[]): Selec
     const trades = Array.isArray(train.trades) ? train.trades : [];
     const summary = summarizeSplit(train, 'train');
     return (
-      trades.filter((trade) => trade.partial !== true).length >= STRICT_MIN_TRADES_PER_SPLIT &&
+      summary.completeTradeCount >= STRICT_MIN_TRADES_PER_SPLIT &&
       numberValue(train.durationMs, summary.durationMs ?? -1) >= STRICT_MIN_SPLIT_MS &&
       summary.actualDirectionCount >= 2 &&
       summary.strategyPnlUsd !== null &&
@@ -290,9 +297,9 @@ export function evaluateVerdict(input: {
   if (!nonNegativeBalances(input.train) || !nonNegativeBalances(input.test))
     reasons.add('NEGATIVE_BALANCE');
   if (!nonNegativeBalances(input.continuous)) reasons.add('CONTINUOUS_NEGATIVE_BALANCE');
-  if (numberValue(train.tradeCount, -1) < STRICT_MIN_TRADES_PER_SPLIT)
+  if (numberValue(train.completeTradeCount, -1) < STRICT_MIN_TRADES_PER_SPLIT)
     reasons.add('TRAIN_TRADES_BELOW_50');
-  if (numberValue(test.tradeCount, -1) < STRICT_MIN_TRADES_PER_SPLIT)
+  if (numberValue(test.completeTradeCount, -1) < STRICT_MIN_TRADES_PER_SPLIT)
     reasons.add('TEST_TRADES_BELOW_50');
   if (numberValue(train.durationMs, -1) < STRICT_MIN_SPLIT_MS)
     reasons.add('TRAIN_DURATION_BELOW_30M');
@@ -315,8 +322,8 @@ export function evaluateVerdict(input: {
     reasons.add('CONTINUOUS_DOES_NOT_BEAT_BUY_HOLD');
   const checks = {
     sampleReady:
-      numberValue(train.tradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
-      numberValue(test.tradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
+      numberValue(train.completeTradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
+      numberValue(test.completeTradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
       numberValue(train.durationMs, -1) >= STRICT_MIN_SPLIT_MS &&
       numberValue(test.durationMs, -1) >= STRICT_MIN_SPLIT_MS,
     trainBidirectional: train.actualDirectionCount >= 2,
@@ -565,6 +572,9 @@ function replayArgs(input: {
   minNetBps: string;
   depth: number;
   outPath: string;
+  snapshotStartAt: number;
+  snapshotEndAt: number;
+  cutoffAt: number;
 }): string[] {
   return [
     '--db',
@@ -579,6 +589,12 @@ function replayArgs(input: {
     String(input.maxBookAgeMs),
     '--train-fraction',
     input.trainFraction,
+    '--snapshot-start',
+    String(input.snapshotStartAt),
+    '--snapshot-end',
+    String(input.snapshotEndAt),
+    '--cutoff-at',
+    String(input.cutoffAt),
     '--initial-usdt',
     input.initialUsdt,
     '--initial-base-usd',
@@ -715,6 +731,9 @@ async function workerMain(args: readonly string[]): Promise<Json> {
         minNetBps: minNet,
         depth,
         outPath,
+        snapshotStartAt: window.firstAt,
+        snapshotEndAt: cutoffAt,
+        cutoffAt,
       });
       if (!result.payload) {
         candidates.push({
@@ -834,6 +853,9 @@ async function workerMain(args: readonly string[]): Promise<Json> {
       minNetBps: selected.minNetBps,
       depth,
       outPath: frozenTestPath,
+      snapshotStartAt: window.firstAt,
+      snapshotEndAt: window.lastAt,
+      cutoffAt,
     });
     payload = run.payload;
     const record: TestRecord = {
