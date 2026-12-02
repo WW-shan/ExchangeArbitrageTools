@@ -48,6 +48,7 @@ function split(input: {
       gateio: { minUsdtUsd: 5, minBaseQty: 0.1 },
       bitget: { minUsdtUsd: 5, minBaseQty: 0.1 },
     },
+    cashConservation: { balanced: true },
     validity: { status: 'VALID' },
   };
 }

@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { Decimal } from '@arb/core';
 
 export type Json = Record<string, any>;
 export type RunMode = 'DIAGNOSTIC' | 'FINAL';
@@ -92,6 +93,10 @@ function numberArg(raw: string, label: string, minimum = 0): number {
 }
 
 export function numberValue(value: unknown, fallback = 0): number {
+  if (typeof value === 'string' && value.trim() !== '') {
+    const exact = new Decimal(value);
+    if (exact.isFinite()) return exact.toNumber();
+  }
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
@@ -135,7 +140,7 @@ export function computeCutoffAt(firstAt: number, lastAt: number, trainFraction: 
 export function nonNegativeBalances(split: Json | null): boolean {
   const balances = split?.minimumBalances;
   const rows = balances && typeof balances === 'object' ? Object.values(balances as Json) : [];
-  if (rows.length === 0) return false;
+  if (rows.length === 0 || split?.cashConservation?.balanced !== true) return false;
   return rows.every((value) => {
     if (!value || typeof value !== 'object') return false;
     const row = value as Json;
@@ -178,6 +183,8 @@ export function summarizeSplit(split: Json | null, name: 'train' | 'test' | 'con
     unknown,
     liquidationComplete: split.liquidation?.complete === true,
     buyHoldComplete: split.buyHold?.complete === true,
+    cashConservation: split.cashConservation ?? null,
+    residualBaseQty: split.liquidation?.residualBaseQty ?? null,
     directions,
     validity: split.validity ?? null,
   };
@@ -197,6 +204,7 @@ export function selectTrainRun(candidates: readonly SelectionCandidate[]): Selec
       summary.strategyPnlUsd > 0 &&
       summary.buyHoldLiquidationPnlUsd !== null &&
       summary.strategyPnlUsd > summary.buyHoldLiquidationPnlUsd &&
+      train.cashConservation?.balanced === true &&
       train.buyHold?.complete === true &&
       Array.isArray(train.unknown) &&
       train.unknown.length === 0 &&

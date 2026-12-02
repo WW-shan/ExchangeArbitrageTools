@@ -110,15 +110,21 @@ interface SplitResult {
   trades: TradePoint[];
   rejections: RejectionCounter;
   unknown: string[];
-  initial: Record<string, Record<string, number>>;
+  initial: Record<string, Record<string, number | string>>;
   initialNavUsd: number;
-  minimumBalances: Record<string, Record<string, number>>;
+  minimumBalances: Record<string, Record<string, number | string>>;
   fees: Record<string, unknown>;
   directions: Record<string, unknown>;
   validity: Record<string, unknown>;
   strategyVsBuyHoldLiquidationPnlUsd: number | null;
   strategyVsBuyHoldMarkPnlUsd: number | null;
-  finalBeforeLiquidation: Record<string, Record<string, number>>;
+  finalBeforeLiquidation: Record<string, Record<string, number | string>>;
+  cashConservation: {
+    expectedFinalCashUsd: string;
+    actualFinalCashUsd: string;
+    differenceUsd: string;
+    balanced: boolean;
+  };
   liquidation: Record<string, unknown>;
   buyHold: Record<string, unknown>;
   curve: {
@@ -193,6 +199,11 @@ function numberJson(value: Decimal, digits = 10): number {
   return Object.is(parsed, -0) ? 0 : parsed;
 }
 
+function decimalJson(value: Decimal): string {
+  if (!value.isFinite()) throw new Error('cannot serialize a non-finite Decimal');
+  return value.toFixed();
+}
+
 function emptyRejections(): RejectionCounter {
   return Object.fromEntries(REJECTION_REASONS.map((reason) => [reason, 0]));
 }
@@ -264,10 +275,10 @@ function asTickBooks(
   }));
 }
 
-function serializeVenueState(state: VenueState): Record<string, number> {
+function serializeVenueState(state: VenueState): Record<string, number | string> {
   return {
     usdtUsd: numberJson(state.usdt),
-    baseQty: numberJson(state.base),
+    baseQty: decimalJson(state.base),
     lastMidPrice: numberJson(state.lastMid),
     baseValueUsd: numberJson(state.base.mul(state.lastMid)),
   };
@@ -296,10 +307,13 @@ function evaluateStrictReadiness(train: SplitResult, test: SplitResult): Record<
     trainPnl !== null &&
     testPnl !== null &&
     testBuyHold !== null;
-  const nonNegativeBalances = [train, test].every((result) =>
-    Object.values(result.minimumBalances).every(
-      (balances) => Number(balances.minUsdtUsd) >= 0 && Number(balances.minBaseQty) >= 0,
-    ),
+  const nonNegativeBalances = [train, test].every(
+    (result) =>
+      Object.keys(result.minimumBalances).length > 0 &&
+      Object.values(result.minimumBalances).every(
+        (balances) => Number(balances.minUsdtUsd) >= 0 && Number(balances.minBaseQty) >= 0,
+      ) &&
+      result.cashConservation.balanced,
   );
   const sampleReady =
     train.trades.length >= STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit &&
@@ -368,13 +382,13 @@ function runSplit(input: {
   const rejections = emptyRejections();
   const unknown: string[] = [];
   const states = new Map<string, VenueState>();
-  const initial: Record<string, Record<string, number>> = {};
+  const initial: Record<string, Record<string, number | string>> = {};
   let initialNav = new Decimal(0);
 
   for (const venueId of input.venues) {
     const venueBooks = input.booksByVenue.get(venueId) ?? [];
     const markBook = latestBookAtOrBefore(venueBooks, startAt);
-    if (markBook === undefined) {
+    if (markBook === undefined || startAt - markBook.fetchedAt > input.maxBookAgeMs) {
       unknown.push(`missing_initial_book:${venueId}`);
       continue;
     }
@@ -440,11 +454,15 @@ function runSplit(input: {
       buildQuoteSpentUsd: numberJson(build.quoteSpent),
       buildFeeUsd: numberJson(buildFee),
       usdtUsd: numberJson(cashAfterBuild),
-      baseQty: numberJson(baseQty),
+      baseQty: decimalJson(baseQty),
       baseMarkPrice: numberJson(mark),
       baseCostUsd: numberJson(build.quoteSpent.plus(buildFee)),
     };
   }
+  const cashAfterInitialBuild = [...states.values()].reduce(
+    (sum, state) => sum.plus(state.usdt),
+    new Decimal(0),
+  );
 
   const trades: TradePoint[] = [];
   const claimedExecutionBooks = new Map<string, TakerExecutionTradeActivity>();
@@ -636,7 +654,7 @@ function runSplit(input: {
         increment(rejections, 'actual_below_executable_net');
         continue;
       }
-      const executionOpportunityKey = takerExecutionOpportunityKey({ buyBook, sellBook });
+      const executionOpportunityKey = `${buyVenueId}->${sellVenueId}:${takerExecutionOpportunityKey({ buyBook, sellBook })}`;
       const buyVenueActivity = takerTradeActivityAtOrBefore(
         input.publicTradesByVenue.get(buyVenueId) ?? [],
         executionAt,
@@ -802,7 +820,7 @@ function runSplit(input: {
       ]),
   );
 
-  const finalBeforeLiquidation: Record<string, Record<string, number>> = {};
+  const finalBeforeLiquidation: Record<string, Record<string, number | string>> = {};
   let totalBaseBeforeLiquidation = new Decimal(0);
   let markPnl = new Decimal(0);
   for (const venueId of input.venues) {
@@ -831,7 +849,7 @@ function runSplit(input: {
       continue;
     }
     const finalBook = latestBookAtOrBefore(input.booksByVenue.get(venueId) ?? [], endAt);
-    if (finalBook === undefined) {
+    if (finalBook === undefined || endAt - finalBook.fetchedAt > input.maxBookAgeMs) {
       liquidationComplete = false;
       unknown.push(`missing_final_book:${venueId}`);
       stateRecord.unknown = 'missing_final_book';
@@ -858,10 +876,10 @@ function runSplit(input: {
       liquidationComplete = false;
       unknown.push(`${reason}:${venueId}`);
     }
-    stateRecord.soldBaseQty = numberJson(terminal.soldBaseQty);
+    stateRecord.soldBaseQty = decimalJson(terminal.soldBaseQty);
     stateRecord.grossProceedsUsd = numberJson(terminal.grossProceedsUsd);
     stateRecord.feeUsd = numberJson(terminal.feeUsd);
-    stateRecord.residualBaseQty = numberJson(terminal.residualBaseQty);
+    stateRecord.residualBaseQty = decimalJson(terminal.residualBaseQty);
     stateRecord.unknownReasons = terminal.reasons;
     stateRecord.complete = terminal.complete;
     stateRecord.cashAfterUsd = numberJson(state.usdt);
@@ -869,6 +887,23 @@ function runSplit(input: {
   }
   let finalCash = new Decimal(0);
   for (const state of states.values()) finalCash = finalCash.plus(state.usdt);
+  const expectedFinalCash = cashAfterInitialBuild
+    .plus(cumulativeCashFlow)
+    .plus(totalLiquidationProceeds)
+    .minus(totalLiquidationFees);
+  const cashConservation = {
+    expectedFinalCashUsd: decimalJson(expectedFinalCash),
+    actualFinalCashUsd: decimalJson(finalCash),
+    differenceUsd: decimalJson(
+      finalCash.minus(
+        cashAfterInitialBuild
+          .plus(cumulativeCashFlow)
+          .plus(totalLiquidationProceeds)
+          .minus(totalLiquidationFees),
+      ),
+    ),
+    balanced: finalCash.minus(expectedFinalCash).abs().lte('1e-18'),
+  };
   const strategyLiquidationPnl = liquidationComplete ? finalCash.minus(initialNav) : null;
 
   const buyHoldVenues: Record<string, unknown> = {};
@@ -886,7 +921,7 @@ function runSplit(input: {
       continue;
     }
     const finalBook = latestBookAtOrBefore(input.booksByVenue.get(venueId) ?? [], endAt);
-    if (finalBook === undefined) {
+    if (finalBook === undefined || endAt - finalBook.fetchedAt > input.maxBookAgeMs) {
       buyHoldComplete = false;
       unknown.push(`missing_final_mark:${venueId}`);
       venue.unknown = 'missing_final_mark';
@@ -918,11 +953,11 @@ function runSplit(input: {
     buyHoldLiquidationValue = buyHoldLiquidationValue.plus(liquidationValue);
     venue.finalMidPrice = numberJson(finalMid);
     venue.finalBidPrice = numberJson(finalBook.bids[0]!.price);
-    venue.initialBaseQty = numberJson(state.initialBaseQty);
-    venue.soldBaseQty = numberJson(terminal.soldBaseQty);
+    venue.initialBaseQty = decimalJson(state.initialBaseQty);
+    venue.soldBaseQty = decimalJson(terminal.soldBaseQty);
     venue.grossProceedsUsd = numberJson(terminal.grossProceedsUsd);
     venue.feeUsd = numberJson(terminal.feeUsd);
-    venue.residualBaseQty = numberJson(terminal.residualBaseQty);
+    venue.residualBaseQty = decimalJson(terminal.residualBaseQty);
     venue.unknownReasons = terminal.reasons;
     venue.complete = terminal.complete;
     venue.markValueUsd = numberJson(markValue);
@@ -947,13 +982,13 @@ function runSplit(input: {
       ? null
       : markPnl.minus(buyHoldMarkPnl);
 
-  const minimumBalances: Record<string, Record<string, number>> = {};
+  const minimumBalances: Record<string, Record<string, number | string>> = {};
   for (const venueId of input.venues) {
     const state = states.get(venueId);
     if (state === undefined) continue;
     minimumBalances[venueId] = {
       minUsdtUsd: numberJson(state.minUsdt),
-      minBaseQty: numberJson(state.minBase),
+      minBaseQty: decimalJson(state.minBase),
     };
   }
   const feeStats = new Map<
@@ -1040,13 +1075,14 @@ function runSplit(input: {
     strategyVsBuyHoldMarkPnlUsd:
       strategyVsBuyHoldMarkPnl === null ? null : numberJson(strategyVsBuyHoldMarkPnl),
     finalBeforeLiquidation,
+    cashConservation,
     liquidation: {
       at: endAt,
       venues: liquidationVenues,
-      totalBaseBefore: numberJson(totalBaseBeforeLiquidation),
+      totalBaseBefore: decimalJson(totalBaseBeforeLiquidation),
       totalGrossProceedsUsd: numberJson(totalLiquidationProceeds),
       totalFeesUsd: numberJson(totalLiquidationFees),
-      residualBaseQty: numberJson(totalResidualBase),
+      residualBaseQty: decimalJson(totalResidualBase),
       finalCashUsd: numberJson(finalCash),
       markToMarketPnlUsd: unknown.some(
         (reason) =>
@@ -1081,7 +1117,7 @@ function runSplit(input: {
       markToMarketPnlUsd: buyHoldMarkPnl === null ? null : numberJson(buyHoldMarkPnl),
       liquidationPnlUsd: buyHoldLiquidationPnl === null ? null : numberJson(buyHoldLiquidationPnl),
       complete: buyHoldComplete,
-      residualBaseQty: numberJson(buyHoldResidualBase),
+      residualBaseQty: decimalJson(buyHoldResidualBase),
     },
   };
 }
@@ -1220,15 +1256,31 @@ function main(): void {
   }
   const firstAt = allBooks[0]!.fetchedAt;
   const lastAt = allBooks[allBooks.length - 1]!.fetchedAt;
-  const cutoffAt = firstAt + Math.floor((lastAt - firstAt) * trainFraction);
+  const snapshotStartRaw = arg('--snapshot-start', '');
+  const snapshotEndRaw = arg('--snapshot-end', '');
+  const snapshotStart = snapshotStartRaw === undefined ? firstAt : Number(snapshotStartRaw);
+  const snapshotEnd = snapshotEndRaw === undefined ? lastAt : Number(snapshotEndRaw);
+  if (!Number.isInteger(snapshotStart) || !Number.isInteger(snapshotEnd))
+    throw new Error('--snapshot-start and --snapshot-end must be integer Unix milliseconds');
+  if (snapshotEnd > lastAt || snapshotStart >= snapshotEnd)
+    throw new Error('requested snapshot must be an ordered interval inside the captured books');
+  const cutoffAt = snapshotStart + Math.floor((snapshotEnd - snapshotStart) * trainFraction);
   const initialAt = Math.max(
-    ...venues.map((venueId) => booksByVenue.get(venueId)?.[0]?.fetchedAt ?? firstAt),
+    ...venues.map((venueId) => {
+      const book = booksByVenue.get(venueId)?.find((book) => book.fetchedAt >= snapshotStart);
+      if (book === undefined) throw new Error(`no initial book at snapshot start: ${venueId}`);
+      return book.fetchedAt;
+    }),
   );
   const trainBooks = allBooks.filter(
-    (book) => book.fetchedAt >= initialAt && book.fetchedAt <= cutoffAt,
+    (book) => book.fetchedAt >= initialAt && book.fetchedAt < cutoffAt,
   );
-  const testBooks = allBooks.filter((book) => book.fetchedAt > cutoffAt);
-  const continuousBooks = allBooks.filter((book) => book.fetchedAt >= initialAt);
+  const testBooks = allBooks.filter(
+    (book) => book.fetchedAt >= cutoffAt && book.fetchedAt <= snapshotEnd,
+  );
+  const continuousBooks = allBooks.filter(
+    (book) => book.fetchedAt >= initialAt && book.fetchedAt <= snapshotEnd,
+  );
 
   const common = {
     booksByVenue,
@@ -1255,14 +1307,14 @@ function main(): void {
     name: 'test',
     triggerBooks: testBooks,
     initialAt: cutoffAt,
-    endAt: lastAt,
+    endAt: snapshotEnd,
   });
   const continuous = runSplit({
     ...common,
     name: 'continuous',
     triggerBooks: continuousBooks,
     initialAt,
-    endAt: lastAt,
+    endAt: snapshotEnd,
     labelCutoffAt: cutoffAt,
   });
 
@@ -1296,6 +1348,8 @@ function main(): void {
       excludedMarkets: data.stats.excludedMarkets,
       firstAt,
       lastAt,
+      snapshotStartAt: snapshotStart,
+      snapshotEndAt: snapshotEnd,
       cutoffAt,
       venueBookCounts: Object.fromEntries(
         venues.map((venueId) => [venueId, booksByVenue.get(venueId)?.length ?? 0]),
