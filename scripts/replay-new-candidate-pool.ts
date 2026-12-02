@@ -1,0 +1,1280 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+export type Json = Record<string, any>;
+export type RunMode = 'DIAGNOSTIC' | 'FINAL';
+export type CoinStatus = 'STRICT_POSITIVE_CANDIDATE' | 'FAIL' | 'DIAGNOSTIC_ONLY' | 'UNKNOWN';
+
+export interface MarketConfig {
+  base: string;
+  quote: string;
+  symbol: string;
+  venues: string[];
+}
+
+export interface SelectionCandidate {
+  name: string;
+  clipUsd: string;
+  minNetBps: string;
+  path: string;
+  error: string | null;
+  train: Json | null;
+}
+
+export interface SelectionResult {
+  selected: SelectionCandidate | null;
+  eligibleCount: number;
+  reason: string;
+}
+
+export interface TestRecord {
+  base: string;
+  symbol: string;
+  mode: RunMode;
+  snapshotStartAt: number;
+  snapshotEndAt: number;
+  testStartAt: number;
+  testEndAt: number;
+  clipUsd: string;
+  minNetBps: string;
+  ok: boolean;
+  outputPath: string | null;
+  createdAt: string;
+}
+
+export type TestRecordAction =
+  { action: 'run' } | { action: 'reuse' } | { action: 'reject'; reason: string };
+
+export const DEFAULT_CLIPS = ['3', '5'] as const;
+export const DEFAULT_MIN_NET_BPS = ['0', '1'] as const;
+export const STRICT_MIN_TRADES_PER_SPLIT = 50;
+export const STRICT_MIN_SPLIT_MS = 30 * 60 * 1_000;
+
+const DEFAULT_DB = 'data/ticks/strict-i/ws-ticks.sqlite';
+const DEFAULT_TRADES_DB = 'data/ticks/strict-i/public-trades.sqlite';
+const DEFAULT_OUT = 'data/backtests/strict-i';
+const DEFAULT_METADATA = 'data/backtests/strict-h/market-metadata.json';
+const DEFAULT_FEES = 'gateio=2.97,bitget=2';
+const MAIN_REPLAY = resolve('scripts/replay-taker-inventory.ts');
+const TSX_CLI = resolve('node_modules/tsx/dist/cli.mjs');
+const SCRIPT_PATH = resolve('scripts/replay-new-candidate-pool.ts');
+const TRAIN_ONLY_FRACTION = '0.999999999999';
+
+function option(args: readonly string[], name: string, fallback?: string): string | undefined {
+  const index = args.indexOf(name);
+  if (index < 0) return fallback;
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith('--')) throw new Error(`${name} requires a value`);
+  return value;
+}
+
+function requiredOption(args: readonly string[], name: string): string {
+  const value = option(args, name);
+  if (!value) throw new Error(`${name} is required`);
+  return value;
+}
+
+function list(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
+function numberArg(raw: string, label: string, minimum = 0): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < minimum) throw new Error(`${label} must be >= ${minimum}`);
+  return value;
+}
+
+export function numberValue(value: unknown, fallback = 0): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+export function nullableNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function readJson(path: string): Json {
+  return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) as Json;
+}
+
+function writeJson(path: string, value: unknown): void {
+  mkdirSync(resolve(path, '..'), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+}
+
+function csvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+function sqlString(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+function sqlPath(path: string): string {
+  return resolve(path).replaceAll('\\', '/').replaceAll("'", "''");
+}
+
+export function computeCutoffAt(firstAt: number, lastAt: number, trainFraction: number): number {
+  if (!Number.isInteger(firstAt) || !Number.isInteger(lastAt) || lastAt < firstAt) {
+    throw new Error('invalid snapshot boundaries');
+  }
+  if (!Number.isFinite(trainFraction) || trainFraction <= 0 || trainFraction >= 1) {
+    throw new Error('trainFraction must be between 0 and 1');
+  }
+  return firstAt + Math.floor((lastAt - firstAt) * trainFraction);
+}
+
+export function nonNegativeBalances(split: Json | null): boolean {
+  const balances = split?.minimumBalances;
+  if (!balances || typeof balances !== 'object') return false;
+  return Object.values(balances as Json).every((value) => {
+    if (!value || typeof value !== 'object') return false;
+    const row = value as Json;
+    return numberValue(row.minUsdtUsd, -1) >= 0 && numberValue(row.minBaseQty, -1) >= 0;
+  });
+}
+
+export function summarizeSplit(split: Json | null, name: 'train' | 'test' | 'continuous'): Json {
+  if (!split) return { name, available: false };
+  const directions = Object.entries((split.directions ?? {}) as Json).map(([direction, raw]) => {
+    const value = (raw ?? {}) as Json;
+    return {
+      direction,
+      actualTradeCount: numberValue(value.actualTradeCount),
+      actualNetMeanBps: nullableNumber(value.actualNetMeanBps),
+      actualCashFlowUsd: nullableNumber(value.actualCashFlowUsd),
+    };
+  });
+  const startAt = nullableNumber(split.startAt);
+  const endAt = nullableNumber(split.endAt);
+  const trades = Array.isArray(split.trades) ? split.trades : [];
+  const unknown = Array.isArray(split.unknown) ? split.unknown : [];
+  const actualDirectionCount = directions.filter((row) => row.actualTradeCount > 0).length;
+  return {
+    name,
+    available: true,
+    startAt,
+    endAt,
+    durationMs: startAt !== null && endAt !== null ? endAt - startAt : null,
+    triggers: numberValue(split.triggerCount),
+    signals: numberValue(split.signals),
+    tradeCount: trades.length,
+    actualDirectionCount,
+    bidirectional: actualDirectionCount >= 2,
+    strategyPnlUsd: nullableNumber(split.liquidation?.strategyPnlUsd),
+    buyHoldMarkPnlUsd: nullableNumber(split.buyHold?.markToMarketPnlUsd),
+    buyHoldLiquidationPnlUsd: nullableNumber(split.buyHold?.liquidationPnlUsd),
+    strategyVsBuyHoldLiquidationPnlUsd: nullableNumber(split.strategyVsBuyHoldLiquidationPnlUsd),
+    maxDrawdownUsd: nullableNumber(split.curve?.maxDrawdownUsd),
+    unknown,
+    liquidationComplete: split.liquidation?.complete === true,
+    buyHoldComplete: split.buyHold?.complete === true,
+    directions,
+    validity: split.validity ?? null,
+  };
+}
+
+export function selectTrainRun(candidates: readonly SelectionCandidate[]): SelectionResult {
+  const eligible = candidates.filter((candidate) => {
+    if (candidate.error !== null || !candidate.train) return false;
+    const train = candidate.train;
+    const trades = Array.isArray(train.trades) ? train.trades : [];
+    return (
+      trades.length >= 1 &&
+      Array.isArray(train.unknown) &&
+      train.unknown.length === 0 &&
+      nullableNumber(train.liquidation?.strategyPnlUsd) !== null &&
+      train.liquidation?.complete === true &&
+      nonNegativeBalances(train)
+    );
+  });
+  if (eligible.length === 0)
+    return { selected: null, eligibleCount: 0, reason: 'NO_ELIGIBLE_TRAIN_RUN' };
+  eligible.sort((left, right) => {
+    const leftPnl = numberValue(left.train?.liquidation?.strategyPnlUsd, Number.NEGATIVE_INFINITY);
+    const rightPnl = numberValue(
+      right.train?.liquidation?.strategyPnlUsd,
+      Number.NEGATIVE_INFINITY,
+    );
+    if (rightPnl !== leftPnl) return rightPnl - leftPnl;
+    const leftTrades = Array.isArray(left.train?.trades) ? left.train.trades.length : 0;
+    const rightTrades = Array.isArray(right.train?.trades) ? right.train.trades.length : 0;
+    if (rightTrades !== leftTrades) return rightTrades - leftTrades;
+    const netDiff = numberValue(left.minNetBps) - numberValue(right.minNetBps);
+    if (netDiff !== 0) return netDiff;
+    return numberValue(left.clipUsd) - numberValue(right.clipUsd);
+  });
+  return {
+    selected: eligible[0]!,
+    eligibleCount: eligible.length,
+    reason: 'MAX_TRAIN_LIQUIDATION_PNL_ONLY',
+  };
+}
+
+export function decideTestRecordAction(
+  previous: TestRecord | undefined,
+  request: Omit<TestRecord, 'ok' | 'outputPath' | 'createdAt'>,
+): TestRecordAction {
+  if (!previous || previous.ok === false) return { action: 'run' };
+  const exact =
+    previous.mode === request.mode &&
+    previous.snapshotStartAt === request.snapshotStartAt &&
+    previous.snapshotEndAt === request.snapshotEndAt &&
+    previous.testStartAt === request.testStartAt &&
+    previous.testEndAt === request.testEndAt &&
+    numberValue(previous.clipUsd) === numberValue(request.clipUsd) &&
+    numberValue(previous.minNetBps) === numberValue(request.minNetBps);
+  if (exact) return { action: 'reuse' };
+  const overlap =
+    previous.testStartAt <= request.testEndAt && request.testStartAt <= previous.testEndAt;
+  return overlap
+    ? { action: 'reject', reason: 'TEST_WINDOW_ALREADY_EVALUATED' }
+    : { action: 'run' };
+}
+
+export function evaluateVerdict(input: {
+  mode: RunMode;
+  selected: boolean;
+  replayError: string | null;
+  train: Json | null;
+  test: Json | null;
+  continuous: Json | null;
+}): { status: CoinStatus; strictPositive: boolean; reasons: string[]; checks: Json } {
+  const reasons = new Set<string>();
+  if (input.replayError !== null) reasons.add('REPLAY_ERROR');
+  if (!input.selected) reasons.add('NO_ELIGIBLE_TRAIN_RUN');
+  if (!input.train || !input.test || !input.continuous) {
+    reasons.add('RESULT_MISSING');
+    return { status: 'UNKNOWN', strictPositive: false, reasons: [...reasons], checks: {} };
+  }
+  const train = summarizeSplit(input.train, 'train');
+  const test = summarizeSplit(input.test, 'test');
+  const continuous = summarizeSplit(input.continuous, 'continuous');
+  if (train.unknown.length || test.unknown.length) reasons.add('UNKNOWN_PRESENT');
+  if (continuous.unknown.length) reasons.add('CONTINUOUS_UNKNOWN_PRESENT');
+  if (!train.liquidationComplete || !test.liquidationComplete)
+    reasons.add('LIQUIDATION_INCOMPLETE');
+  if (!continuous.liquidationComplete || !continuous.buyHoldComplete)
+    reasons.add('CONTINUOUS_LIQUIDATION_INCOMPLETE');
+  if (!nonNegativeBalances(input.train) || !nonNegativeBalances(input.test))
+    reasons.add('NEGATIVE_BALANCE');
+  if (!nonNegativeBalances(input.continuous)) reasons.add('CONTINUOUS_NEGATIVE_BALANCE');
+  if (numberValue(train.tradeCount, -1) < STRICT_MIN_TRADES_PER_SPLIT)
+    reasons.add('TRAIN_TRADES_BELOW_50');
+  if (numberValue(test.tradeCount, -1) < STRICT_MIN_TRADES_PER_SPLIT)
+    reasons.add('TEST_TRADES_BELOW_50');
+  if (numberValue(train.durationMs, -1) < STRICT_MIN_SPLIT_MS)
+    reasons.add('TRAIN_DURATION_BELOW_30M');
+  if (numberValue(test.durationMs, -1) < STRICT_MIN_SPLIT_MS)
+    reasons.add('TEST_DURATION_BELOW_30M');
+  if (train.actualDirectionCount < 2) reasons.add('TRAIN_ONE_WAY_ONLY');
+  if (test.actualDirectionCount < 2) reasons.add('TEST_ONE_WAY_ONLY');
+  if (train.strategyPnlUsd === null || train.strategyPnlUsd <= 0)
+    reasons.add('TRAIN_PNL_NOT_POSITIVE');
+  if (test.strategyPnlUsd === null || test.strategyPnlUsd <= 0)
+    reasons.add('TEST_PNL_NOT_POSITIVE');
+  if (test.strategyVsBuyHoldLiquidationPnlUsd === null) reasons.add('TEST_BUY_HOLD_UNKNOWN');
+  else if (test.strategyVsBuyHoldLiquidationPnlUsd <= 0) reasons.add('TEST_DOES_NOT_BEAT_BUY_HOLD');
+  if (continuous.strategyPnlUsd === null || continuous.strategyPnlUsd <= 0)
+    reasons.add('CONTINUOUS_PNL_NOT_POSITIVE');
+  if (
+    continuous.strategyVsBuyHoldLiquidationPnlUsd === null ||
+    continuous.strategyVsBuyHoldLiquidationPnlUsd <= 0
+  )
+    reasons.add('CONTINUOUS_DOES_NOT_BEAT_BUY_HOLD');
+  const checks = {
+    sampleReady:
+      numberValue(train.tradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
+      numberValue(test.tradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
+      numberValue(train.durationMs, -1) >= STRICT_MIN_SPLIT_MS &&
+      numberValue(test.durationMs, -1) >= STRICT_MIN_SPLIT_MS,
+    trainBidirectional: train.actualDirectionCount >= 2,
+    testBidirectional: test.actualDirectionCount >= 2,
+    unknownFree:
+      train.unknown.length === 0 && test.unknown.length === 0 && continuous.unknown.length === 0,
+    nonNegative:
+      nonNegativeBalances(input.train) &&
+      nonNegativeBalances(input.test) &&
+      nonNegativeBalances(input.continuous),
+    trainPnlUsd: train.strategyPnlUsd,
+    testPnlUsd: test.strategyPnlUsd,
+    testBuyHoldLiquidationPnlUsd: test.buyHoldLiquidationPnlUsd,
+    continuousPnlUsd: continuous.strategyPnlUsd,
+    continuousBuyHoldLiquidationPnlUsd: continuous.buyHoldLiquidationPnlUsd,
+    trainDirections: train.actualDirectionCount,
+    testDirections: test.actualDirectionCount,
+    continuousDirections: continuous.actualDirectionCount,
+    trainTrades: train.tradeCount,
+    testTrades: test.tradeCount,
+    continuousTrades: continuous.tradeCount,
+    trainMaxDrawdownUsd: train.maxDrawdownUsd,
+    testMaxDrawdownUsd: test.maxDrawdownUsd,
+    continuousMaxDrawdownUsd: continuous.maxDrawdownUsd,
+  };
+  const unknownFailure =
+    train.unknown.length > 0 ||
+    test.unknown.length > 0 ||
+    continuous.unknown.length > 0 ||
+    train.strategyPnlUsd === null ||
+    test.strategyPnlUsd === null ||
+    test.buyHoldLiquidationPnlUsd === null ||
+    continuous.strategyPnlUsd === null ||
+    continuous.buyHoldLiquidationPnlUsd === null;
+  if (unknownFailure)
+    return { status: 'UNKNOWN', strictPositive: false, reasons: [...reasons], checks };
+  const sampleReady = checks.sampleReady as boolean;
+  const strictReady =
+    sampleReady &&
+    checks.trainBidirectional &&
+    checks.testBidirectional &&
+    checks.unknownFree &&
+    checks.nonNegative &&
+    checks.trainPnlUsd !== null &&
+    checks.trainPnlUsd > 0 &&
+    checks.testPnlUsd !== null &&
+    checks.testPnlUsd > 0 &&
+    checks.testBuyHoldLiquidationPnlUsd !== null &&
+    test.strategyVsBuyHoldLiquidationPnlUsd !== null &&
+    test.strategyVsBuyHoldLiquidationPnlUsd > 0 &&
+    checks.continuousPnlUsd !== null &&
+    checks.continuousPnlUsd > 0 &&
+    continuous.strategyVsBuyHoldLiquidationPnlUsd !== null &&
+    continuous.strategyVsBuyHoldLiquidationPnlUsd > 0;
+  if (input.mode === 'DIAGNOSTIC' || !sampleReady)
+    return { status: 'DIAGNOSTIC_ONLY', strictPositive: false, reasons: [...reasons], checks };
+  if (!strictReady) return { status: 'FAIL', strictPositive: false, reasons: [...reasons], checks };
+  return { status: 'STRICT_POSITIVE_CANDIDATE', strictPositive: true, reasons: [], checks };
+}
+
+export function discoverMarkets(
+  dbPath: string,
+  venues: readonly string[],
+  requestedSymbols: 'all' | readonly string[],
+): MarketConfig[] {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 15000');
+    const venuePlaceholders = venues.map(() => '?').join(', ');
+    const filters: string[] = [];
+    const params: string[] = [...venues];
+    if (requestedSymbols !== 'all') {
+      filters.push(
+        `AND UPPER(base || '/' || quote) IN (${requestedSymbols.map(() => '?').join(', ')})`,
+      );
+      params.push(...requestedSymbols);
+    }
+    const rows = db
+      .prepare(
+        `SELECT base, quote, COUNT(*) AS rows_read, COUNT(DISTINCT venue_id) AS venue_count
+         FROM tick_books WHERE venue_id IN (${venuePlaceholders}) ${filters.join(' ')}
+         GROUP BY base, quote HAVING COUNT(DISTINCT venue_id) >= ?
+         ORDER BY base, quote`,
+      )
+      .all(...params, venues.length) as Json[];
+    return rows.map((row) => {
+      const base = String(row.base).trim().toUpperCase();
+      const quote = String(row.quote).trim().toUpperCase();
+      return { base, quote, symbol: `${base}/${quote}`, venues: [...venues] };
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function snapshotRange(
+  dbPath: string,
+  venues: readonly string[],
+): { firstAt: number; lastAt: number } {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 15000');
+    const row = db
+      .prepare(
+        `SELECT MIN(received_at) AS first_at, MAX(received_at) AS last_at
+         FROM tick_books WHERE venue_id IN (${venues.map(() => '?').join(', ')})`,
+      )
+      .get(...venues) as Json;
+    return { firstAt: numberValue(row.first_at), lastAt: numberValue(row.last_at) };
+  } finally {
+    db.close();
+  }
+}
+
+function coinWindow(
+  dbPath: string,
+  market: MarketConfig,
+  snapshotStartAt: number,
+  snapshotEndAt: number,
+): { firstAt: number; lastAt: number; tickRows: number; venueCount: number } {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 15000');
+    const row = db
+      .prepare(
+        `SELECT MIN(received_at) AS first_at, MAX(received_at) AS last_at,
+                COUNT(*) AS tick_rows, COUNT(DISTINCT venue_id) AS venue_count
+         FROM tick_books
+         WHERE base = ? AND quote = ? AND venue_id IN (${market.venues.map(() => '?').join(', ')})
+           AND received_at >= ? AND received_at <= ?`,
+      )
+      .get(market.base, market.quote, ...market.venues, snapshotStartAt, snapshotEndAt) as Json;
+    return {
+      firstAt: numberValue(row.first_at),
+      lastAt: numberValue(row.last_at),
+      tickRows: numberValue(row.tick_rows),
+      venueCount: numberValue(row.venue_count),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+function removeSqliteFiles(path: string): void {
+  for (const suffix of ['', '-wal', '-shm']) {
+    const target = `${path}${suffix}`;
+    if (existsSync(target)) rmSync(target);
+  }
+}
+
+function prepareMarketDatabase(input: {
+  destPath: string;
+  wsDbPath: string;
+  tradesDbPath: string;
+  market: MarketConfig;
+  startAt: number;
+  endAt: number;
+}): { path: string; tickRows: number; tradeRows: number } {
+  mkdirSync(resolve(input.destPath, '..'), { recursive: true });
+  removeSqliteFiles(input.destPath);
+  const db = new DatabaseSync(input.destPath);
+  try {
+    db.exec('PRAGMA journal_mode = OFF');
+    db.exec('PRAGMA synchronous = OFF');
+    db.exec('PRAGMA busy_timeout = 15000');
+    db.exec(`ATTACH DATABASE '${sqlPath(input.wsDbPath)}' AS source`);
+    db.exec(`
+      CREATE TABLE tick_books AS
+      SELECT * FROM source.tick_books
+      WHERE base = ${sqlString(input.market.base)} AND quote = ${sqlString(input.market.quote)}
+        AND venue_id IN (${input.market.venues.map(sqlString).join(', ')})
+        AND received_at >= ${input.startAt} AND received_at <= ${input.endAt}
+      ORDER BY received_at, id;
+      CREATE INDEX idx_tick_books_lookup ON tick_books(venue_id, unified_symbol, received_at);
+    `);
+    db.exec('DETACH DATABASE source');
+    db.exec(`ATTACH DATABASE '${sqlPath(input.tradesDbPath)}' AS trades`);
+    db.exec(`
+      CREATE TABLE public_trades AS
+      SELECT * FROM trades.public_trades
+      WHERE base = ${sqlString(input.market.base)} AND quote = ${sqlString(input.market.quote)}
+        AND venue_id IN (${input.market.venues.map(sqlString).join(', ')})
+        AND local_received_at >= ${input.startAt} AND local_received_at <= ${input.endAt}
+      ORDER BY local_received_at, id;
+      CREATE TABLE public_trade_stream_events AS
+      SELECT * FROM trades.public_trade_stream_events
+      WHERE venue_id IN (${input.market.venues.map(sqlString).join(', ')})
+        AND (event = 'watch_started' OR (observed_at >= ${input.startAt} AND observed_at <= ${input.endAt}))
+      ORDER BY observed_at, id;
+    `);
+    db.exec('DETACH DATABASE trades');
+    const tickRows = numberValue(
+      (db.prepare('SELECT COUNT(*) AS n FROM tick_books').get() as Json).n,
+    );
+    const tradeRows = numberValue(
+      (db.prepare('SELECT COUNT(*) AS n FROM public_trades').get() as Json).n,
+    );
+    if (tickRows <= 0) throw new Error(`prepared market DB empty: ${input.market.base}`);
+    return { path: input.destPath, tickRows, tradeRows };
+  } finally {
+    db.close();
+  }
+}
+
+interface RunResult {
+  ok: boolean;
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function runProcess(command: string, args: readonly string[]): Promise<RunResult> {
+  return new Promise((resolvePromise) => {
+    const child = spawn(command, [...args], {
+      cwd: resolve('.'),
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on('error', (error) =>
+      resolvePromise({ ok: false, code: null, stdout, stderr: String(error) }),
+    );
+    child.on('close', (code) => resolvePromise({ ok: code === 0, code, stdout, stderr }));
+  });
+}
+
+function replayArgs(input: {
+  dbPath: string;
+  market: MarketConfig;
+  metadataPath: string;
+  fees: string;
+  latencyMs: number;
+  maxBookAgeMs: number;
+  trainFraction: string;
+  initialUsdt: string;
+  initialBaseUsd: string;
+  clipUsd: string;
+  minNetBps: string;
+  depth: number;
+  outPath: string;
+}): string[] {
+  return [
+    '--db',
+    input.dbPath,
+    '--venues',
+    input.market.venues.join(','),
+    '--symbol',
+    input.market.symbol,
+    '--latency-ms',
+    String(input.latencyMs),
+    '--max-book-age-ms',
+    String(input.maxBookAgeMs),
+    '--train-fraction',
+    input.trainFraction,
+    '--initial-usdt',
+    input.initialUsdt,
+    '--initial-base-usd',
+    input.initialBaseUsd,
+    '--trade-notional-usd',
+    input.clipUsd,
+    '--min-executable-net-bps',
+    input.minNetBps,
+    '--fees',
+    input.fees,
+    '--depth',
+    String(input.depth),
+    '--market-metadata',
+    input.metadataPath,
+    '--out',
+    input.outPath,
+  ];
+}
+
+async function runMainReplay(
+  input: Parameters<typeof replayArgs>[0],
+): Promise<RunResult & { payload: Json | null }> {
+  const result = await runProcess(process.execPath, [TSX_CLI, MAIN_REPLAY, ...replayArgs(input)]);
+  if (!result.ok || !existsSync(input.outPath)) return { ...result, payload: null };
+  try {
+    return { ...result, payload: readJson(input.outPath) };
+  } catch (error) {
+    return { ...result, ok: false, payload: null, stderr: `${result.stderr} ${String(error)}` };
+  }
+}
+
+function writeCurveCsv(split: Json | null, path: string): void {
+  const rows = ['at,equity_pnl_usd,equity_nav_usd,drawdown_usd'];
+  if (split && Array.isArray(split.curve?.points)) {
+    const initialNav = numberValue(split.initialNavUsd, 0);
+    for (const point of split.curve.points as Json[]) {
+      const at = nullableNumber(point.at);
+      const pnl = nullableNumber(point.equityPnlUsd);
+      const drawdown = nullableNumber(point.drawdownUsd);
+      if (at !== null && pnl !== null && drawdown !== null)
+        rows.push([at, pnl, initialNav + pnl, drawdown].map(csvCell).join(','));
+    }
+  }
+  writeFileSync(path, `${rows.join('\n')}\n`, 'utf8');
+}
+
+function coinSlug(base: string): string {
+  return base.toLowerCase().replaceAll(/[^a-z0-9_-]/g, '_');
+}
+
+async function workerMain(args: readonly string[]): Promise<Json> {
+  const base = requiredOption(args, '--base').trim().toUpperCase();
+  const symbol = option(args, '--symbol', `${base}/USDT`)!.trim().toUpperCase();
+  const dbPath = resolve(option(args, '--db', DEFAULT_DB)!);
+  const tradesDbPath = resolve(option(args, '--trades-db', DEFAULT_TRADES_DB)!);
+  const outDir = resolve(option(args, '--out', DEFAULT_OUT)!);
+  const metadataPath = resolve(option(args, '--market-metadata', DEFAULT_METADATA)!);
+  const fees = option(args, '--fees', DEFAULT_FEES)!;
+  const venues = list(option(args, '--venues', 'gateio,bitget')!).map((venue) =>
+    venue.toLowerCase(),
+  );
+  const latencyMs = numberArg(option(args, '--latency-ms', '250')!, '--latency-ms');
+  const maxBookAgeMs = numberArg(option(args, '--max-book-age-ms', '5000')!, '--max-book-age-ms');
+  const trainFraction = numberArg(option(args, '--train-fraction', '0.7')!, '--train-fraction');
+  if (trainFraction <= 0 || trainFraction >= 1)
+    throw new Error('--train-fraction must be between 0 and 1');
+  const initialUsdt = option(args, '--initial-usdt', '5')!;
+  const initialBaseUsd = option(args, '--initial-base-usd', '5')!;
+  const depth = numberArg(option(args, '--depth', '20')!, '--depth', 1);
+  const clips = list(option(args, '--clips', DEFAULT_CLIPS.join(','))!);
+  const minNetBps = list(option(args, '--min-net-bps', DEFAULT_MIN_NET_BPS.join(','))!);
+  const snapshotStartAt = Math.trunc(
+    numberArg(requiredOption(args, '--snapshot-start'), '--snapshot-start'),
+  );
+  const snapshotEndAt = Math.trunc(
+    numberArg(requiredOption(args, '--snapshot-end'), '--snapshot-end'),
+  );
+  const runMode = option(args, '--run-mode', 'DIAGNOSTIC')!.toUpperCase() as RunMode;
+  const market: MarketConfig = { base, quote: symbol.split('/')[1] ?? 'USDT', symbol, venues };
+  const coinDir = resolve(outDir, 'coins', coinSlug(base));
+  const workDir = resolve(coinDir, 'work');
+  mkdirSync(coinDir, { recursive: true });
+  const keepWork = args.includes('--keep-work');
+  const finish = (result: Json): Json => {
+    writeJson(resolve(coinDir, 'summary.json'), result);
+    if (!keepWork) rmSync(workDir, { recursive: true, force: true });
+    return result;
+  };
+  const window = coinWindow(dbPath, market, snapshotStartAt, snapshotEndAt);
+  if (window.tickRows <= 0 || window.venueCount < 2) {
+    return finish({
+      base,
+      symbol,
+      status: 'UNKNOWN',
+      strictPositive: false,
+      reasons: ['NO_TWO_VENUE_BOOK_DATA'],
+      selection: null,
+      frozenTest: null,
+    });
+  }
+  const cutoffAt = computeCutoffAt(window.firstAt, window.lastAt, trainFraction);
+  const fullDb = prepareMarketDatabase({
+    destPath: resolve(workDir, 'full.sqlite'),
+    wsDbPath: dbPath,
+    tradesDbPath,
+    market,
+    startAt: window.firstAt,
+    endAt: window.lastAt,
+  });
+  const trainDb = prepareMarketDatabase({
+    destPath: resolve(workDir, 'train.sqlite'),
+    wsDbPath: dbPath,
+    tradesDbPath,
+    market,
+    startAt: window.firstAt,
+    endAt: cutoffAt,
+  });
+  const candidates: SelectionCandidate[] = [];
+  for (const clip of clips) {
+    for (const minNet of minNetBps) {
+      const name = `${base.toLowerCase()}-clip${clip}-min${minNet}`;
+      const outPath = resolve(coinDir, `selection-${name}.json`);
+      const result = await runMainReplay({
+        dbPath: trainDb.path,
+        market,
+        metadataPath,
+        fees,
+        latencyMs,
+        maxBookAgeMs,
+        trainFraction: TRAIN_ONLY_FRACTION,
+        initialUsdt,
+        initialBaseUsd,
+        clipUsd: clip,
+        minNetBps: minNet,
+        depth,
+        outPath,
+      });
+      if (!result.payload) {
+        candidates.push({
+          name,
+          clipUsd: clip,
+          minNetBps: minNet,
+          path: outPath,
+          error: (result.stderr || result.stdout || `exit ${result.code}`)
+            .trim()
+            .split(/\r?\n/)
+            .slice(0, 6)
+            .join(' | '),
+          train: null,
+        });
+        continue;
+      }
+      const lastAt = nullableNumber(result.payload.data?.lastAt);
+      if (lastAt === null || lastAt > cutoffAt) {
+        candidates.push({
+          name,
+          clipUsd: clip,
+          minNetBps: minNet,
+          path: outPath,
+          error: `TRAIN_DB_LEAKS_TEST_DATA:${lastAt}>${cutoffAt}`,
+          train: null,
+        });
+        continue;
+      }
+      candidates.push({
+        name,
+        clipUsd: clip,
+        minNetBps: minNet,
+        path: outPath,
+        error: null,
+        train: result.payload.splits?.train ?? null,
+      });
+    }
+  }
+  const selection = selectTrainRun(candidates);
+  const selectionSummary = {
+    reason: selection.reason,
+    eligibleCount: selection.eligibleCount,
+    usesTestForSelection: false,
+    selected: selection.selected
+      ? {
+          name: selection.selected.name,
+          clipUsd: selection.selected.clipUsd,
+          minNetBps: selection.selected.minNetBps,
+          train: summarizeSplit(selection.selected.train, 'train'),
+        }
+      : null,
+    candidates: candidates.map((candidate) => ({
+      name: candidate.name,
+      clipUsd: candidate.clipUsd,
+      minNetBps: candidate.minNetBps,
+      error: candidate.error,
+      train: summarizeSplit(candidate.train, 'train'),
+    })),
+  };
+  if (!selection.selected) {
+    return finish({
+      base,
+      symbol,
+      status: 'FAIL',
+      strictPositive: false,
+      reasons: ['NO_ELIGIBLE_TRAIN_RUN'],
+      selection: selectionSummary,
+      frozenTest: null,
+    });
+  }
+  const selected = selection.selected;
+  const testRecordPath = resolve(coinDir, 'test-record.json');
+  const frozenTestPath = resolve(coinDir, 'frozen-test.json');
+  const request = {
+    base,
+    symbol,
+    mode: runMode,
+    snapshotStartAt: window.firstAt,
+    snapshotEndAt: window.lastAt,
+    testStartAt: cutoffAt,
+    testEndAt: window.lastAt,
+    clipUsd: selected.clipUsd,
+    minNetBps: selected.minNetBps,
+  };
+  const previous = existsSync(testRecordPath)
+    ? (readJson(testRecordPath) as unknown as TestRecord)
+    : undefined;
+  const action = decideTestRecordAction(previous, request);
+  if (action.action === 'reject') {
+    return finish({
+      base,
+      symbol,
+      status: 'UNKNOWN',
+      strictPositive: false,
+      reasons: [action.reason],
+      selection: selectionSummary,
+      frozenTest: null,
+    });
+  }
+  let payload: Json | null = null;
+  let reused = false;
+  if (action.action === 'reuse' && existsSync(frozenTestPath)) {
+    payload = readJson(frozenTestPath);
+    reused = true;
+  } else {
+    const run = await runMainReplay({
+      dbPath: fullDb.path,
+      market,
+      metadataPath,
+      fees,
+      latencyMs,
+      maxBookAgeMs,
+      trainFraction: String(trainFraction),
+      initialUsdt,
+      initialBaseUsd,
+      clipUsd: selected.clipUsd,
+      minNetBps: selected.minNetBps,
+      depth,
+      outPath: frozenTestPath,
+    });
+    payload = run.payload;
+    const record: TestRecord = {
+      ...request,
+      ok: payload !== null,
+      outputPath: payload ? frozenTestPath : null,
+      createdAt: new Date().toISOString(),
+    };
+    writeJson(testRecordPath, record);
+    if (!payload) {
+      return finish({
+        base,
+        symbol,
+        status: 'UNKNOWN',
+        strictPositive: false,
+        reasons: [
+          `REPLAY_ERROR:${(run.stderr || run.stdout || `exit ${run.code}`).trim().split(/\r?\n/).slice(0, 4).join(' | ')}`,
+        ],
+        selection: selectionSummary,
+        frozenTest: null,
+      });
+    }
+  }
+  const train = payload.splits?.train ?? null;
+  const test = payload.splits?.test ?? null;
+  const continuous = payload.continuous ?? null;
+  const verdict = evaluateVerdict({
+    mode: runMode,
+    selected: true,
+    replayError: null,
+    train,
+    test,
+    continuous,
+  });
+  const curvePath = resolve(coinDir, 'continuous-curve.csv');
+  writeCurveCsv(continuous, curvePath);
+  const summary = {
+    base,
+    symbol,
+    status: verdict.status,
+    strictPositive: verdict.strictPositive,
+    reasons: verdict.reasons,
+    checks: verdict.checks,
+    window: {
+      snapshotStartAt,
+      snapshotEndAt,
+      firstAt: window.firstAt,
+      lastAt: window.lastAt,
+      cutoffAt,
+      trainDurationMs: cutoffAt - window.firstAt,
+      testDurationMs: window.lastAt - cutoffAt,
+    },
+    selection: selectionSummary,
+    frozenTest: {
+      reused,
+      path: frozenTestPath,
+      csv: frozenTestPath.replace(/\.json$/i, '.csv'),
+      continuousCsv: frozenTestPath.replace(/\.json$/i, '.continuous.csv'),
+      curveCsv: curvePath,
+      train: summarizeSplit(train, 'train'),
+      test: summarizeSplit(test, 'test'),
+      continuous: summarizeSplit(continuous, 'continuous'),
+    },
+    testRecord:
+      previous && action.action === 'reuse'
+        ? previous
+        : { ...request, ok: true, outputPath: frozenTestPath, createdAt: new Date().toISOString() },
+  };
+  writeJson(resolve(coinDir, 'summary.json'), summary);
+  if (!keepWork) rmSync(workDir, { recursive: true, force: true });
+  return summary;
+}
+
+function parseMode(raw: string | undefined): 'diagnostic' | 'final' | 'auto' {
+  const value = (raw ?? 'auto').toLowerCase();
+  if (value !== 'diagnostic' && value !== 'final' && value !== 'auto')
+    throw new Error('--mode must be diagnostic, final or auto');
+  return value;
+}
+
+async function masterMain(args: readonly string[]): Promise<void> {
+  const dbPath = resolve(option(args, '--db', DEFAULT_DB)!);
+  const tradesDbPath = resolve(option(args, '--trades-db', DEFAULT_TRADES_DB)!);
+  const outDir = resolve(option(args, '--out', DEFAULT_OUT)!);
+  const metadataPath = resolve(option(args, '--market-metadata', DEFAULT_METADATA)!);
+  const fees = option(args, '--fees', DEFAULT_FEES)!;
+  const venues = list(option(args, '--venues', 'gateio,bitget')!).map((venue) =>
+    venue.toLowerCase(),
+  );
+  const symbolsRaw = option(args, '--symbols', 'all')!;
+  const symbols =
+    symbolsRaw.toLowerCase() === 'all'
+      ? ('all' as const)
+      : list(symbolsRaw).map((value) => {
+          const upper = value.toUpperCase();
+          return upper.includes('/') ? upper : `${upper}/USDT`;
+        });
+  const latencyMs = numberArg(option(args, '--latency-ms', '250')!, '--latency-ms');
+  const maxBookAgeMs = numberArg(option(args, '--max-book-age-ms', '5000')!, '--max-book-age-ms');
+  const trainFraction = numberArg(option(args, '--train-fraction', '0.7')!, '--train-fraction');
+  if (trainFraction <= 0 || trainFraction >= 1)
+    throw new Error('--train-fraction must be between 0 and 1');
+  const initialUsdt = option(args, '--initial-usdt', '5')!;
+  const initialBaseUsd = option(args, '--initial-base-usd', '5')!;
+  const depth = numberArg(option(args, '--depth', '20')!, '--depth', 1);
+  const clips = list(option(args, '--clips', DEFAULT_CLIPS.join(','))!);
+  const minNetBps = list(option(args, '--min-net-bps', DEFAULT_MIN_NET_BPS.join(','))!);
+  const parallel = numberArg(option(args, '--parallel', '6')!, '--parallel', 1);
+  const requestedMode = parseMode(option(args, '--mode', 'auto'));
+  if (!existsSync(dbPath)) throw new Error(`database missing: ${dbPath}`);
+  if (!existsSync(tradesDbPath)) throw new Error(`trades database missing: ${tradesDbPath}`);
+  if (!existsSync(metadataPath)) throw new Error(`metadata missing: ${metadataPath}`);
+  if (!existsSync(TSX_CLI)) throw new Error(`tsx CLI missing: ${TSX_CLI}`);
+  const range = snapshotRange(dbPath, venues);
+  const snapshotStartAt =
+    option(args, '--snapshot-start') !== undefined
+      ? Math.trunc(numberArg(option(args, '--snapshot-start')!, '--snapshot-start'))
+      : range.firstAt;
+  const snapshotEndAt =
+    option(args, '--snapshot-end') !== undefined
+      ? Math.trunc(numberArg(option(args, '--snapshot-end')!, '--snapshot-end'))
+      : range.lastAt;
+  if (snapshotStartAt >= snapshotEndAt) throw new Error('snapshot start must be before end');
+  const markets = discoverMarkets(dbPath, venues, symbols);
+  if (markets.length === 0) throw new Error('no shared markets found');
+  const windows = markets.map((market) => {
+    const window = coinWindow(dbPath, market, snapshotStartAt, snapshotEndAt);
+    const cutoffAt =
+      window.tickRows > 0 ? computeCutoffAt(window.firstAt, window.lastAt, trainFraction) : null;
+    return {
+      market,
+      ...window,
+      cutoffAt,
+      trainDurationMs: cutoffAt === null ? null : cutoffAt - window.firstAt,
+      testDurationMs: cutoffAt === null ? null : window.lastAt - cutoffAt,
+    };
+  });
+  const finalBlockers = windows
+    .filter(
+      (window) =>
+        window.tickRows <= 0 ||
+        window.venueCount < 2 ||
+        window.cutoffAt === null ||
+        numberValue(window.trainDurationMs, -1) < STRICT_MIN_SPLIT_MS ||
+        numberValue(window.testDurationMs, -1) < STRICT_MIN_SPLIT_MS,
+    )
+    .map((window) => window.market.base);
+  let effectiveMode: RunMode;
+  if (requestedMode === 'diagnostic') effectiveMode = 'DIAGNOSTIC';
+  else if (requestedMode === 'final') {
+    if (finalBlockers.length > 0)
+      throw new Error(
+        `final mode requires >=30m train and test per coin; blockers=${finalBlockers.join(',')}`,
+      );
+    effectiveMode = 'FINAL';
+  } else effectiveMode = finalBlockers.length === 0 ? 'FINAL' : 'DIAGNOSTIC';
+  mkdirSync(outDir, { recursive: true });
+  const results = new Map<string, Json>();
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.trunc(parallel), markets.length);
+  const loop = async (): Promise<void> => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= markets.length) return;
+      const market = markets[index]!;
+      const childArgs = [
+        SCRIPT_PATH,
+        '--worker',
+        '--base',
+        market.base,
+        '--symbol',
+        market.symbol,
+        '--db',
+        dbPath,
+        '--trades-db',
+        tradesDbPath,
+        '--out',
+        outDir,
+        '--market-metadata',
+        metadataPath,
+        '--fees',
+        fees,
+        '--venues',
+        venues.join(','),
+        '--latency-ms',
+        String(latencyMs),
+        '--max-book-age-ms',
+        String(maxBookAgeMs),
+        '--train-fraction',
+        String(trainFraction),
+        '--initial-usdt',
+        initialUsdt,
+        '--initial-base-usd',
+        initialBaseUsd,
+        '--depth',
+        String(depth),
+        '--clips',
+        clips.join(','),
+        '--min-net-bps',
+        minNetBps.join(','),
+        '--snapshot-start',
+        String(snapshotStartAt),
+        '--snapshot-end',
+        String(snapshotEndAt),
+        '--run-mode',
+        effectiveMode,
+        ...(args.includes('--keep-work') ? ['--keep-work'] : []),
+      ];
+      const result = await runProcess(process.execPath, [TSX_CLI, ...childArgs]);
+      const summaryPath = resolve(outDir, 'coins', coinSlug(market.base), 'summary.json');
+      if (existsSync(summaryPath)) {
+        try {
+          results.set(market.base, readJson(summaryPath));
+          continue;
+        } catch {
+          // fall through
+        }
+      }
+      results.set(market.base, {
+        base: market.base,
+        symbol: market.symbol,
+        status: 'UNKNOWN',
+        strictPositive: false,
+        reasons: [
+          `WORKER_ERROR:${(result.stderr || result.stdout || `exit ${result.code}`).trim().split(/\r?\n/).slice(0, 4).join(' | ')}`,
+        ],
+        checks: {},
+        selection: null,
+        frozenTest: null,
+      });
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, loop));
+  const coins = markets.map((market) => results.get(market.base)!).filter(Boolean);
+  const statusCounts: Record<string, number> = {
+    STRICT_POSITIVE_CANDIDATE: 0,
+    FAIL: 0,
+    DIAGNOSTIC_ONLY: 0,
+    UNKNOWN: 0,
+  };
+  for (const coin of coins)
+    statusCounts[String(coin.status)] = (statusCounts[String(coin.status)] ?? 0) + 1;
+  const payload = {
+    generatedAt: new Date().toISOString(),
+    researchOnly: true,
+    simulationOnly: true,
+    mode: effectiveMode,
+    source: {
+      db: dbPath,
+      tradesDb: tradesDbPath,
+      marketMetadata: metadataPath,
+      mainReplay: MAIN_REPLAY,
+      mainReplaySha256: createHash('sha256').update(readFileSync(MAIN_REPLAY)).digest('hex'),
+    },
+    snapshot: {
+      startAt: snapshotStartAt,
+      endAt: snapshotEndAt,
+      durationMs: snapshotEndAt - snapshotStartAt,
+      startIso: new Date(snapshotStartAt).toISOString(),
+      endIso: new Date(snapshotEndAt).toISOString(),
+    },
+    constraints: {
+      venues,
+      latencyMs,
+      maxBookAgeMs,
+      depth,
+      trainFraction,
+      initialUsdtPerVenue: initialUsdt,
+      initialBaseUsdPerVenue: initialBaseUsd,
+      clipsUsd: clips,
+      minNetBps,
+      fees,
+      trainSelection: 'MAX_TRAIN_LIQUIDATION_PNL_ONLY',
+      testPolicy: 'SINGLE_FROZEN_TEST_PER_COIN_PER_WINDOW',
+      unknownPolicy: 'UNKNOWN_IS_FAILURE',
+      strictMinimum: {
+        tradesPerSplit: STRICT_MIN_TRADES_PER_SPLIT,
+        splitDurationMs: STRICT_MIN_SPLIT_MS,
+        bothDirections: true,
+      },
+    },
+    sampleGate: {
+      mode: effectiveMode,
+      finalModeRequiresTrainAndTestEachAtLeast30m: true,
+      blockers: finalBlockers,
+    },
+    aggregate: {
+      markets: markets.length,
+      completed: coins.length,
+      statusCounts,
+      strictPositiveMarkets: statusCounts.STRICT_POSITIVE_CANDIDATE ?? 0,
+      unknownMarkets: statusCounts.UNKNOWN ?? 0,
+      diagnosticOnlyMarkets: statusCounts.DIAGNOSTIC_ONLY ?? 0,
+      verdict:
+        effectiveMode === 'DIAGNOSTIC'
+          ? 'DIAGNOSTIC_ONLY'
+          : (statusCounts.STRICT_POSITIVE_CANDIDATE ?? 0) > 0
+            ? 'STRICT_POSITIVE_FOUND'
+            : 'NO_STRICT_POSITIVE_RETURN',
+    },
+    coins: Object.fromEntries(coins.map((coin) => [String(coin.base), coin])),
+  };
+  writeJson(resolve(outDir, 'replay-new-candidate-pool.json'), payload);
+  const header = [
+    'market',
+    'symbol',
+    'status',
+    'selected_clip_usd',
+    'selected_min_net_bps',
+    'train_trades',
+    'test_trades',
+    'train_duration_ms',
+    'test_duration_ms',
+    'train_pnl_usd',
+    'test_pnl_usd',
+    'test_buy_hold_liquidation_pnl_usd',
+    'test_vs_buy_hold_usd',
+    'test_max_drawdown_usd',
+    'continuous_trades',
+    'continuous_pnl_usd',
+    'continuous_buy_hold_liquidation_pnl_usd',
+    'continuous_vs_buy_hold_usd',
+    'continuous_max_drawdown_usd',
+    'train_directions',
+    'test_directions',
+    'continuous_directions',
+    'unknown',
+    'reasons',
+  ];
+  const csv = [header.join(',')];
+  const curve = ['market,at,equity_pnl_usd,equity_nav_usd,drawdown_usd'];
+  for (const coin of coins) {
+    const selected = coin.selection?.selected as Json | null;
+    const frozen = coin.frozenTest as Json | null;
+    const train = frozen?.train as Json | null;
+    const test = frozen?.test as Json | null;
+    const continuous = frozen?.continuous as Json | null;
+    const unknown = [
+      ...(Array.isArray(train?.unknown) ? train.unknown : []),
+      ...(Array.isArray(test?.unknown) ? test.unknown : []),
+      ...(Array.isArray(continuous?.unknown) ? continuous.unknown : []),
+    ];
+    csv.push(
+      [
+        coin.base,
+        coin.symbol,
+        coin.status,
+        selected?.clipUsd ?? null,
+        selected?.minNetBps ?? null,
+        train?.tradeCount ?? null,
+        test?.tradeCount ?? null,
+        train?.durationMs ?? null,
+        test?.durationMs ?? null,
+        train?.strategyPnlUsd ?? null,
+        test?.strategyPnlUsd ?? null,
+        test?.buyHoldLiquidationPnlUsd ?? null,
+        test?.strategyVsBuyHoldLiquidationPnlUsd ?? null,
+        test?.maxDrawdownUsd ?? null,
+        continuous?.tradeCount ?? null,
+        continuous?.strategyPnlUsd ?? null,
+        continuous?.buyHoldLiquidationPnlUsd ?? null,
+        continuous?.strategyVsBuyHoldLiquidationPnlUsd ?? null,
+        continuous?.maxDrawdownUsd ?? null,
+        train?.actualDirectionCount ?? null,
+        test?.actualDirectionCount ?? null,
+        continuous?.actualDirectionCount ?? null,
+        unknown.join('|'),
+        (coin.reasons ?? []).join('|'),
+      ]
+        .map(csvCell)
+        .join(','),
+    );
+    const curvePath = frozen?.curveCsv;
+    if (typeof curvePath === 'string' && existsSync(curvePath)) {
+      for (const line of readFileSync(curvePath, 'utf8').trim().split(/\r?\n/).slice(1))
+        if (line.trim()) curve.push(`${csvCell(coin.base)},${line}`);
+    }
+  }
+  writeFileSync(resolve(outDir, 'replay-new-candidate-pool.csv'), `${csv.join('\n')}\n`, 'utf8');
+  writeFileSync(
+    resolve(outDir, 'replay-new-candidate-pool.curve.csv'),
+    `${curve.join('\n')}\n`,
+    'utf8',
+  );
+  const manifestPath = resolve(outDir, 'frozen-tests.json');
+  const prior = existsSync(manifestPath) ? readJson(manifestPath) : { version: 1, records: [] };
+  const records = Array.isArray(prior.records) ? (prior.records as TestRecord[]) : [];
+  for (const coin of coins) {
+    const record = coin.testRecord as TestRecord | null;
+    if (!record || typeof record !== 'object') continue;
+    const index = records.findIndex(
+      (entry) =>
+        entry.base === record.base &&
+        entry.testStartAt === record.testStartAt &&
+        entry.testEndAt === record.testEndAt,
+    );
+    if (index >= 0) records[index] = record;
+    else records.push(record);
+  }
+  writeJson(manifestPath, { version: 1, updatedAt: new Date().toISOString(), records });
+  for (const coin of coins)
+    console.log(
+      JSON.stringify({
+        base: coin.base,
+        status: coin.status,
+        selected: coin.selection?.selected
+          ? {
+              clipUsd: coin.selection.selected.clipUsd,
+              minNetBps: coin.selection.selected.minNetBps,
+              trainTrades: coin.selection.selected.train?.tradeCount ?? null,
+              trainPnlUsd: coin.selection.selected.train?.strategyPnlUsd ?? null,
+            }
+          : null,
+        test: coin.frozenTest?.test
+          ? {
+              trades: coin.frozenTest.test.tradeCount,
+              pnlUsd: coin.frozenTest.test.strategyPnlUsd,
+              buyHoldLiquidationPnlUsd: coin.frozenTest.test.buyHoldLiquidationPnlUsd,
+              vsBuyHoldUsd: coin.frozenTest.test.strategyVsBuyHoldLiquidationPnlUsd,
+              maxDrawdownUsd: coin.frozenTest.test.maxDrawdownUsd,
+              directions: coin.frozenTest.test.actualDirectionCount,
+              unknown: coin.frozenTest.test.unknown,
+            }
+          : null,
+        continuous: coin.frozenTest?.continuous
+          ? {
+              trades: coin.frozenTest.continuous.tradeCount,
+              pnlUsd: coin.frozenTest.continuous.strategyPnlUsd,
+              buyHoldLiquidationPnlUsd: coin.frozenTest.continuous.buyHoldLiquidationPnlUsd,
+              vsBuyHoldUsd: coin.frozenTest.continuous.strategyVsBuyHoldLiquidationPnlUsd,
+              maxDrawdownUsd: coin.frozenTest.continuous.maxDrawdownUsd,
+              directions: coin.frozenTest.continuous.actualDirectionCount,
+              unknown: coin.frozenTest.continuous.unknown,
+            }
+          : null,
+        reasons: coin.reasons,
+      }),
+    );
+  console.log(
+    JSON.stringify({
+      out: resolve(outDir, 'replay-new-candidate-pool.json'),
+      csv: resolve(outDir, 'replay-new-candidate-pool.csv'),
+      curveCsv: resolve(outDir, 'replay-new-candidate-pool.curve.csv'),
+      mode: effectiveMode,
+      snapshot: payload.snapshot,
+      aggregate: payload.aggregate,
+    }),
+  );
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  if (args.includes('--worker')) {
+    const result = await workerMain(args);
+    console.log(JSON.stringify(result));
+    return;
+  }
+  await masterMain(args);
+}
+
+const invokedPath = process.argv[1];
+if (invokedPath !== undefined && import.meta.url === pathToFileURL(resolve(invokedPath)).href) {
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

@@ -702,10 +702,7 @@ function analyzeBase(input: {
       perpContractSize: spec.perpContractSize.toFixed(),
       spotTakerBps: spec.spotTakerBps.toFixed(),
       perpTakerBps: spec.perpTakerBps.toFixed(),
-      roundTripTakerFeeBps: spec.spotTakerBps
-        .plus(spec.perpTakerBps)
-        .mul(2)
-        .toFixed(),
+      roundTripTakerFeeBps: spec.spotTakerBps.plus(spec.perpTakerBps).mul(2).toFixed(),
       matchedBaseStep: matchedBaseStep(spec).toFixed(),
     },
     bookUnitEvidence: bookUnitEvidence(perpBooks, spec, startAt, input.maxAgeMs),
