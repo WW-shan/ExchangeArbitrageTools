@@ -9,6 +9,7 @@ export interface TickBook {
   id: number;
   venueId: string;
   unifiedSymbol: string;
+  exchangeSymbol?: string;
   fetchedAt: number;
   bids: BookLevel[];
   asks: BookLevel[];
@@ -461,7 +462,7 @@ export function runTickBacktest(
             });
             if (!selected.ok) {
               samplesRejected += 1;
-              incrementReason(rejectionReasons, selected.reason);
+              if (selected.ok === false) incrementReason(rejectionReasons, selected.reason);
               continue;
             }
             const { buyBook, sellBook, buyBookAgeMs, sellBookAgeMs, gapMs } = selected.selection;
@@ -485,7 +486,7 @@ export function runTickBacktest(
                 sellFeeBps,
               });
               if (!simulated.ok) {
-                lastFailure = simulated.reason;
+                if (simulated.ok === false) lastFailure = simulated.reason;
                 continue;
               }
               if (simulated.trade.netBps.lt(options.minNetBps)) {

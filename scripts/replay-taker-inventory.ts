@@ -1,7 +1,25 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { Decimal, TEN_THOUSAND } from '@arb/core';
-import { loadMakerQueueData } from './lib/maker-queue.js';
+import {
+  Decimal,
+  TEN_THOUSAND,
+  canonicalMarketForEvaluation,
+  floorToStep,
+  normalizeBookForMarket,
+} from '@arb/core';
+import {
+  loadMakerQueueData,
+  makerMarketKey,
+  parseMarketMetadataBundle,
+} from './lib/maker-queue.js';
+import {
+  buildTakerNetValueCurve,
+  commonTakerOrderConstraint,
+  fitTakerQuantity,
+  floorLiquidationQuantity,
+  requireTakerOrderConstraint,
+  type TakerOrderConstraint,
+} from './lib/taker-replay-audit.js';
 import {
   latestBookAtOrBefore,
   selectExecutionBooksAt,
@@ -102,6 +120,10 @@ interface SplitResult {
   finalBeforeLiquidation: Record<string, Record<string, number>>;
   liquidation: Record<string, unknown>;
   buyHold: Record<string, unknown>;
+  curve: {
+    points: Array<{ at: number; equityPnlUsd: number; drawdownUsd: number }>;
+    maxDrawdownUsd: number;
+  };
 }
 
 const REJECTION_REASONS = [
@@ -121,6 +143,7 @@ const REJECTION_REASONS = [
   'actual_below_executable_net',
   'duplicate_execution_opportunity',
   'matched_zero',
+  'below_order_constraints',
 ] as const;
 
 const STRICT_VALIDITY = {
@@ -337,6 +360,7 @@ function runSplit(input: {
   tradeNotionalUsd: Decimal;
   fees: Readonly<Record<string, Decimal>>;
   minExecutableNetBps: Decimal;
+  constraints: ReadonlyMap<string, TakerOrderConstraint>;
 }): SplitResult {
   const startAt = input.initialAt ?? input.triggerBooks[0]?.fetchedAt ?? 0;
   const endAt =
@@ -362,9 +386,38 @@ function runSplit(input: {
     const feeBps = input.fees[venueId] ?? new Decimal(0);
     const startingCashUsd = input.initialUsdt.plus(input.initialBaseUsd);
     const buildQuoteBudget = input.initialBaseUsd.mul(TEN_THOUSAND).div(TEN_THOUSAND.plus(feeBps));
-    const build = walkBuyAsks(markBook.asks, buildQuoteBudget);
-    if (!build.filled) {
+    const constraint = input.constraints.get(venueId)!;
+    const rawBuild = walkBuyAsks(markBook.asks, buildQuoteBudget);
+    const buildQuantity = fitTakerQuantity(
+      rawBuild.baseAmount,
+      rawBuild.baseAmount,
+      constraint,
+      markBook.asks[0]!.price,
+    );
+    const build =
+      buildQuantity === null
+        ? { ...rawBuild, baseAmount: new Decimal(0), quoteSpent: new Decimal(0), filled: false }
+        : walkBuyBaseWithinTakerBudget(markBook.asks, buildQuantity, buildQuoteBudget);
+    if (!build.filled || !buildQuantity || build.baseAmount.lt(buildQuantity)) {
       unknown.push(`insufficient_initial_depth:${venueId}`);
+      continue;
+    }
+    const buildSellConstraint = input.constraints.get(venueId)!;
+    const buildSellQuantity = floorToStep(build.baseAmount, buildSellConstraint.amountStep);
+    if (
+      buildSellQuantity.lt(build.baseAmount) ||
+      (buildSellConstraint.minAmount !== null &&
+        buildSellQuantity.lt(buildSellConstraint.minAmount))
+    ) {
+      unknown.push(`initial_inventory_not_liquidatable:${venueId}`);
+      continue;
+    }
+    const buildNotional = walkSellBids(markBook.bids, build.baseAmount);
+    if (
+      !buildNotional.filled ||
+      buildNotional.quoteReceived.lt(buildSellConstraint.minNotional ?? new Decimal(0))
+    ) {
+      unknown.push(`initial_inventory_not_liquidatable:${venueId}`);
       continue;
     }
     const buildFee = build.quoteSpent.mul(feeBps).div(TEN_THOUSAND);
@@ -474,13 +527,13 @@ function runSplit(input: {
         executionTime: executionAt,
         maxGapMs: input.maxBookAgeMs,
       });
-      if (!selected.ok) {
+      if (selected.ok === false) {
         audit.probeExecutionMissing += 1;
         increment(
           rejections,
-          selected.reason === 'no_execution_book'
+          !selected.ok && selected.reason === 'no_execution_book'
             ? 'execution_book_missing'
-            : selected.reason === 'stale_execution_book'
+            : !selected.ok && selected.reason === 'stale_execution_book'
               ? 'execution_book_stale'
               : 'execution_gap_exceeded',
         );
@@ -544,7 +597,19 @@ function runSplit(input: {
       const targetBase = buyAtBudget.baseAmount.lt(sellAtInventory.baseAmount)
         ? buyAtBudget.baseAmount
         : sellAtInventory.baseAmount;
-      const buy = walkBuyBaseWithinTakerBudget(buyBook.asks, targetBase, buyBudget);
+      const buyConstraint = input.constraints.get(buyVenueId)!;
+      const sellConstraint = input.constraints.get(sellVenueId)!;
+      const quantity = fitTakerQuantity(
+        targetBase,
+        sellState.base,
+        commonTakerOrderConstraint(buyConstraint, sellConstraint),
+        Decimal.min(buyBook.asks[0]!.price, sellBook.bids[0]!.price),
+      );
+      if (quantity === null) {
+        increment(rejections, 'below_order_constraints');
+        continue;
+      }
+      const buy = walkBuyBaseWithinTakerBudget(buyBook.asks, quantity, buyBudget);
       if (buy.baseAmount.lte(0)) {
         increment(rejections, 'matched_zero');
         continue;
@@ -554,7 +619,7 @@ function runSplit(input: {
         increment(rejections, 'sell_venue_no_depth');
         continue;
       }
-      if (sell.baseAmount.lt(buy.baseAmount)) {
+      if (sell.baseAmount.lt(quantity) || buy.baseAmount.lt(quantity)) {
         increment(rejections, 'matched_zero');
         continue;
       }
@@ -632,8 +697,15 @@ function runSplit(input: {
       sellState.lastMid = midPrice(sellBook);
       cumulativeCashFlow = cumulativeCashFlow.plus(cashFlow);
       let equityPnl = new Decimal(0);
-      for (const state of states.values())
+      for (const [venueId, state] of states) {
+        const mark = latestBookAtOrBefore(input.booksByVenue.get(venueId) ?? [], executionAt);
+        if (mark === undefined) {
+          unknown.push(`missing_equity_mark:${venueId}:${executionAt}`);
+          continue;
+        }
+        state.lastMid = midPrice(mark);
         equityPnl = equityPnl.plus(state.usdt).plus(state.base.mul(state.lastMid));
+      }
       equityPnl = equityPnl.minus(initialNav);
       trades.push({
         split:
@@ -759,11 +831,24 @@ function runSplit(input: {
     let soldBase = new Decimal(0);
     let grossProceeds = new Decimal(0);
     let fee = new Decimal(0);
-    if (preBase.gt(0)) {
-      const sale = walkSellBids(finalBook.bids, preBase);
+    const liquidatable = floorLiquidationQuantity(preBase, input.constraints.get(venueId)!);
+    if (preBase.gt(0) && liquidatable === null) {
+      liquidationComplete = false;
+      unknown.push(`below_liquidation_amount:${venueId}`);
+    }
+    if (liquidatable !== null && liquidatable.lt(preBase)) {
+      liquidationComplete = false;
+      unknown.push(`residual_liquidation_rounding:${venueId}`);
+    }
+    if (liquidatable !== null && liquidatable.gt(0)) {
+      const sale = walkSellBids(finalBook.bids, liquidatable);
       if (!sale.filled) {
         liquidationComplete = false;
         unknown.push(`insufficient_end_depth:${venueId}`);
+      }
+      if (sale.quoteReceived.lt(input.constraints.get(venueId)!.minNotional ?? new Decimal(0))) {
+        liquidationComplete = false;
+        unknown.push(`below_liquidation_notional:${venueId}`);
       }
       soldBase = sale.baseAmount;
       grossProceeds = sale.quoteReceived;
@@ -789,6 +874,7 @@ function runSplit(input: {
   let buyHoldMarkValue = new Decimal(0);
   let buyHoldLiquidationValue = new Decimal(0);
   let buyHoldComplete = true;
+  let buyHoldResidualBase = new Decimal(0);
   for (const venueId of input.venues) {
     const state = states.get(venueId);
     const venue: Record<string, unknown> = {};
@@ -814,6 +900,7 @@ function runSplit(input: {
       const sale = walkSellBids(finalBook.bids, state.initialBaseQty);
       const fee = sale.quoteReceived.mul(input.fees[venueId] ?? new Decimal(0)).div(TEN_THOUSAND);
       liquidationValue = liquidationValue.plus(sale.quoteReceived).minus(fee);
+      buyHoldResidualBase = buyHoldResidualBase.plus(state.initialBaseQty.minus(sale.baseAmount));
       if (!sale.filled) {
         buyHoldComplete = false;
         unknown.push(`insufficient_buyhold_end_depth:${venueId}`);
@@ -957,11 +1044,29 @@ function runSplit(input: {
       strategyPnlUsd: strategyLiquidationPnl === null ? null : numberJson(strategyLiquidationPnl),
       complete: liquidationComplete,
     },
+    curve: (() => {
+      const curve = buildTakerNetValueCurve([
+        { at: startAt, equityPnlUsd: new Decimal(0) },
+        ...trades.map((trade) => ({ at: trade.at, equityPnlUsd: trade.equityPnlUsd })),
+        ...(strategyLiquidationPnl === null
+          ? []
+          : [{ at: endAt, equityPnlUsd: strategyLiquidationPnl }]),
+      ]);
+      return {
+        points: curve.points.map((point) => ({
+          at: point.at,
+          equityPnlUsd: numberJson(point.equityPnlUsd),
+          drawdownUsd: numberJson(point.drawdownUsd),
+        })),
+        maxDrawdownUsd: numberJson(curve.maxDrawdownUsd),
+      };
+    })(),
     buyHold: {
       venues: buyHoldVenues,
       markToMarketPnlUsd: buyHoldMarkPnl === null ? null : numberJson(buyHoldMarkPnl),
       liquidationPnlUsd: buyHoldLiquidationPnl === null ? null : numberJson(buyHoldLiquidationPnl),
       complete: buyHoldComplete,
+      residualBaseQty: numberJson(buyHoldResidualBase),
     },
   };
 }
@@ -1041,6 +1146,25 @@ function main(): void {
     if (fees[venueId] === undefined) throw new Error(`missing taker fee for venue ${venueId}`);
   }
 
+  const metadataPath = resolve(arg('--market-metadata', 'data/backtests/dislocation-markets.json'));
+  const metadata = parseMarketMetadataBundle(
+    JSON.parse(readFileSync(metadataPath, 'utf8').replace(/^\uFEFF/, '')),
+    venues,
+    [symbol],
+  );
+  const constraints = new Map<string, TakerOrderConstraint>();
+  const normalizedMarkets = new Map<string, ReturnType<typeof canonicalMarketForEvaluation>>();
+  for (const venueId of venues) {
+    const market = metadata.get(makerMarketKey(venueId, symbol));
+    if (market === undefined) {
+      throw new Error(
+        `missing market metadata: ${venueId} ${symbol}; capture current public metadata first`,
+      );
+    }
+    const canonical = canonicalMarketForEvaluation(market);
+    normalizedMarkets.set(venueId, canonical);
+    constraints.set(venueId, requireTakerOrderConstraint(canonical));
+  }
   const data = loadMakerQueueData({
     ticksDbPath: dbPath,
     tradesDbPath: dbPath,
@@ -1049,7 +1173,23 @@ function main(): void {
     maxBookDepth: Number(arg('--depth', '20')),
   });
   if (data.books.length === 0) throw new Error('no websocket books matched the request');
-  const allBooks = asTickBooks(data.books);
+  const allBooks = asTickBooks(data.books).map((book) => {
+    const market = normalizedMarkets.get(book.venueId)!;
+    if (book.exchangeSymbol === market.exchangeSymbol) return book;
+    const normalized = normalizeBookForMarket(
+      {
+        venueId: book.venueId,
+        exchangeSymbol: book.exchangeSymbol,
+        fetchedAt: book.fetchedAt,
+        receivedAt: book.fetchedAt,
+        asks: book.asks,
+        bids: book.bids,
+        source: 'websocket',
+      },
+      market,
+    );
+    return { ...book, bids: normalized.bids, asks: normalized.asks };
+  });
   const booksByVenue = new Map<string, TickBook[]>();
   for (const venueId of venues) booksByVenue.set(venueId, []);
   for (const book of allBooks) {
@@ -1085,6 +1225,7 @@ function main(): void {
     tradeNotionalUsd,
     fees,
     minExecutableNetBps,
+    constraints,
   };
   const train = runSplit({
     ...common,
@@ -1115,6 +1256,7 @@ function main(): void {
     researchOnly: true,
     simulationOnly: true,
     executionModel: 'taker_walk_asof_received_books_plus_fixed_latency',
+    marketMetadata: metadataPath,
     db: dbPath,
     venues,
     symbol,
