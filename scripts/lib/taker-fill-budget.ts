@@ -143,6 +143,22 @@ export function takerBookContentFingerprint(book: ExecutionBook): string {
   return createHash('sha256').update(payload).digest('hex');
 }
 
+function takerExecutionSideFingerprint(book: ExecutionBook, side: 'asks' | 'bids'): string {
+  const levels = side === 'asks' ? book.asks : book.bids;
+  const payload = [
+    book.venueId.trim().toLowerCase(),
+    book.unifiedSymbol.trim().toUpperCase(),
+    side,
+    canonicalLevels(levels),
+  ].join('|');
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+/**
+ * Pair identity uses only the liquidity that the pair would execute against:
+ * the buy leg's asks and the sell leg's bids. A change on either book's
+ * non-executable side does not prove that the consumed side replenished.
+ */
 export function takerExecutionOpportunityKey(input: {
   buyBook: ExecutionBook;
   sellBook: ExecutionBook;
@@ -150,10 +166,10 @@ export function takerExecutionOpportunityKey(input: {
   const buyVenue = input.buyBook.venueId.trim().toLowerCase();
   const sellVenue = input.sellBook.venueId.trim().toLowerCase();
   return [
-    buyVenue,
-    takerBookContentFingerprint(input.buyBook),
-    sellVenue,
-    takerBookContentFingerprint(input.sellBook),
+    `${buyVenue}:${input.buyBook.unifiedSymbol.trim().toUpperCase()}:buy_asks`,
+    takerExecutionSideFingerprint(input.buyBook, 'asks'),
+    `${sellVenue}:${input.sellBook.unifiedSymbol.trim().toUpperCase()}:sell_bids`,
+    takerExecutionSideFingerprint(input.sellBook, 'bids'),
   ].join('>');
 }
 

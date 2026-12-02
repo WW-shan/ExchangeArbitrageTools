@@ -161,6 +161,89 @@ describe('execution book deduplication', () => {
     expect(claimTakerExecutionOpportunity(seen, changed, newPublicTrade)).toBe(true);
   });
 
+  it('ignores changes on the non-executable side of either book', () => {
+    const seen = new Map<
+      string,
+      { buyVenueBuyAggressorCount: number; sellVenueSellAggressorCount: number }
+    >();
+    const original = takerExecutionOpportunityKey({
+      buyBook: {
+        venueId: 'gateio',
+        unifiedSymbol: 'BTW/USDT',
+        bids: levels([['2.31', '100']]),
+        asks: levels([['2.32', '100']]),
+      },
+      sellBook: {
+        venueId: 'bitget',
+        unifiedSymbol: 'BTW/USDT',
+        bids: levels([['2.33', '100']]),
+        asks: levels([['2.34', '100']]),
+      },
+    });
+    const nonExecutableSidesChanged = takerExecutionOpportunityKey({
+      buyBook: {
+        venueId: 'gateio',
+        unifiedSymbol: 'BTW/USDT',
+        bids: levels([['2.305', '75']]),
+        asks: levels([['2.32', '100']]),
+      },
+      sellBook: {
+        venueId: 'bitget',
+        unifiedSymbol: 'BTW/USDT',
+        bids: levels([['2.33', '100']]),
+        asks: levels([['2.345', '125']]),
+      },
+    });
+    const noNewTrades = { buyVenueBuyAggressorCount: 4, sellVenueSellAggressorCount: 7 };
+
+    expect(nonExecutableSidesChanged).toBe(original);
+    expect(claimTakerExecutionOpportunity(seen, original, noNewTrades)).toBe(true);
+    expect(claimTakerExecutionOpportunity(seen, nonExecutableSidesChanged, noNewTrades)).toBe(
+      false,
+    );
+  });
+
+  it('allows a changed buy ask or sell bid without new public trades', () => {
+    const seen = new Map<
+      string,
+      { buyVenueBuyAggressorCount: number; sellVenueSellAggressorCount: number }
+    >();
+    const original = takerExecutionOpportunityKey({
+      buyBook: book('100'),
+      sellBook: {
+        venueId: 'bitget',
+        unifiedSymbol: 'BTW/USDT',
+        bids: levels([['2.33', '100']]),
+        asks: levels([['2.34', '100']]),
+      },
+    });
+    const buyAsksChanged = takerExecutionOpportunityKey({
+      buyBook: book('99'),
+      sellBook: {
+        venueId: 'bitget',
+        unifiedSymbol: 'BTW/USDT',
+        bids: levels([['2.33', '100']]),
+        asks: levels([['2.34', '100']]),
+      },
+    });
+    const sellBidsChanged = takerExecutionOpportunityKey({
+      buyBook: book('100'),
+      sellBook: {
+        venueId: 'bitget',
+        unifiedSymbol: 'BTW/USDT',
+        bids: levels([['2.331', '90']]),
+        asks: levels([['2.34', '100']]),
+      },
+    });
+    const noNewTrades = { buyVenueBuyAggressorCount: 4, sellVenueSellAggressorCount: 7 };
+
+    expect(buyAsksChanged).not.toBe(original);
+    expect(sellBidsChanged).not.toBe(original);
+    expect(claimTakerExecutionOpportunity(seen, original, noNewTrades)).toBe(true);
+    expect(claimTakerExecutionOpportunity(seen, buyAsksChanged, noNewTrades)).toBe(true);
+    expect(claimTakerExecutionOpportunity(seen, sellBidsChanged, noNewTrades)).toBe(true);
+  });
+
   it('counts only public trades already received at the execution timestamp', () => {
     const activity = takerTradeActivityAtOrBefore(
       [

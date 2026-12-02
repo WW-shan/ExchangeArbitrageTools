@@ -18,6 +18,7 @@ import { createCexAdapter, createPublicRuntime, type CexAdapter } from '@arb/ven
 const TEN_THOUSAND = new Decimal(10_000);
 
 export type VenueMarketType = 'spot' | 'perp';
+export type TickerMetadataFreshness = 'fresh' | 'stale' | 'unknown';
 
 export const DEFAULT_VENUES = [
   'gateio',
@@ -60,6 +61,8 @@ export interface CanonicalTicker {
   last?: Decimal;
   quoteVolume?: Decimal;
   timestamp: number;
+  metadataFreshness?: TickerMetadataFreshness;
+  metadataAgeMs?: number;
   takerFeeBps: Decimal;
   feeSource: 'cli' | 'market' | 'default';
   rawTicker: TickerSnapshot;
@@ -98,6 +101,7 @@ export interface BuildSpotGroupsOptions {
   quotes: readonly string[];
   now: number;
   maxTickerAgeMs: number;
+  allowStaleMetadataForResearch?: boolean;
   minQuoteVolumeUsd?: Decimal;
   maxQuoteVolumeUsd?: Decimal;
   maxPriceScaleRatio?: Decimal;
@@ -263,14 +267,24 @@ function canonicalSpotTickers(
     if (!quotes.has(normalizeSymbol(input.market.quote))) continue;
     const ticker = canonicalTickerFrom(input, options.feeOverrides);
     if (!ticker) continue;
-    if (options.maxTickerAgeMs > 0 && options.now - ticker.timestamp > options.maxTickerAgeMs) {
-      continue;
-    }
+    const metadataAgeMs = options.now - ticker.timestamp;
+    const metadataFreshness: TickerMetadataFreshness =
+      !Number.isFinite(metadataAgeMs) || options.maxTickerAgeMs <= 0
+        ? 'unknown'
+        : metadataAgeMs <= options.maxTickerAgeMs
+          ? 'fresh'
+          : 'stale';
+    if (metadataFreshness === 'stale' && !options.allowStaleMetadataForResearch) continue;
+    const classifiedTicker: CanonicalTicker = {
+      ...ticker,
+      metadataFreshness,
+      metadataAgeMs,
+    };
     if (!volumeAtLeast(ticker.quoteVolume, options.minQuoteVolumeUsd)) continue;
     if (!volumeAtMost(ticker.quoteVolume, options.maxQuoteVolumeUsd)) continue;
     const key = `${ticker.venueId}|${ticker.base}|${ticker.quote}`;
     const existing = perVenue.get(key);
-    perVenue.set(key, existing ? preferredTicker(existing, ticker) : ticker);
+    perVenue.set(key, existing ? preferredTicker(existing, classifiedTicker) : classifiedTicker);
   }
   return [...perVenue.values()].sort(
     (left, right) =>
@@ -604,6 +618,13 @@ function volumeAtMost(value: Decimal | undefined, maximum: Decimal | undefined):
 }
 
 function preferredTicker(left: CanonicalTicker, right: CanonicalTicker): CanonicalTicker {
+  const freshnessRank = (ticker: CanonicalTicker): number => {
+    if (ticker.metadataFreshness === 'fresh') return 0;
+    if (ticker.metadataFreshness === 'stale') return 2;
+    return 1;
+  };
+  const freshness = freshnessRank(left) - freshnessRank(right);
+  if (freshness !== 0) return freshness < 0 ? left : right;
   const leftVolume = left.quoteVolume ?? new Decimal(-1);
   const rightVolume = right.quoteVolume ?? new Decimal(-1);
   const compared = leftVolume.comparedTo(rightVolume);

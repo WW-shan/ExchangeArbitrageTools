@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Decimal, type MarketMetadata, type OrderBookSnapshot } from '@arb/core';
-import type { SpotGroup } from '../discover-multivenue-live.js';
+import type { SpotGroup, TickerMetadataFreshness } from '../discover-multivenue-live.js';
 import { CaptureWriteError, CaptureWritePath } from './capture-write-path.js';
 import { simulateWalkTrade, type BookLevel, type TickBook } from './tick-backtest.js';
 
@@ -40,6 +40,9 @@ export interface TwoWayMarket {
   volumeUsd?: string;
   takerFeeBps?: string;
   feeSource: TwoWayFeeSource;
+  metadataFreshness: TickerMetadataFreshness;
+  metadataTimestamp?: number;
+  metadataAgeMs?: number;
 }
 
 export interface TwoWayBboDirection {
@@ -64,6 +67,9 @@ export interface TwoWayCandidate {
   selectionScore: string;
   selectionReasons: string[];
   explicitBase: boolean;
+  metadataWarnings: string[];
+  autoExecutionEligible: boolean;
+  autoExecutionBlockers: string[];
 }
 
 export interface TwoWayBookSnapshot {
@@ -188,6 +194,10 @@ export interface TwoWayIdentityReport {
   earlyRejection: boolean;
   earlyRejectionReason: string | null;
   rankingScore: string;
+  metadataFreshness: TickerMetadataFreshness;
+  metadataWarnings: string[];
+  autoExecutionEligible: boolean;
+  autoExecutionBlockers: string[];
   researchOnly: true;
 }
 
@@ -361,7 +371,33 @@ function marketFromTicker(
     ...(ticker.quoteVolume?.isFinite() ? { volumeUsd: ticker.quoteVolume.toFixed() } : {}),
     ...(fee.bps ? { takerFeeBps: fee.bps.toFixed() } : {}),
     feeSource: fee.source,
+    metadataFreshness: ticker.metadataFreshness ?? 'unknown',
+    metadataTimestamp: ticker.timestamp,
+    ...(ticker.metadataAgeMs !== undefined ? { metadataAgeMs: ticker.metadataAgeMs } : {}),
   };
+}
+
+function metadataWarningsForVenue(market: TwoWayMarket): string[] {
+  if (market.metadataFreshness === 'stale') {
+    return [`stale_ticker_metadata:${market.venueId}:${market.metadataAgeMs ?? 'unknown'}ms`];
+  }
+  if (market.metadataFreshness === 'unknown') {
+    return [`unknown_ticker_metadata_freshness:${market.venueId}`];
+  }
+  return [];
+}
+
+function autoExecutionBlockersForVenue(market: TwoWayMarket): string[] {
+  return [
+    ...metadataWarningsForVenue(market),
+    ...(market.feeSource === 'unknown' ? [`unknown_taker_fee:${market.venueId}`] : []),
+  ];
+}
+
+function aggregateMetadataFreshness(venues: readonly TwoWayMarket[]): TickerMetadataFreshness {
+  if (venues.some((venue) => venue.metadataFreshness === 'stale')) return 'stale';
+  if (venues.some((venue) => venue.metadataFreshness === 'unknown')) return 'unknown';
+  return 'fresh';
 }
 
 function bboDirections(
@@ -466,6 +502,8 @@ export function buildTwoWayCandidate(
       : null;
   const directions = bboDirections(venues, group, DEFAULT_TWO_WAY_CLIP_USD);
   const venueSpread = maxVenueSpreadBps(group, venues);
+  const metadataWarnings = venues.flatMap(metadataWarningsForVenue);
+  const autoExecutionBlockers = venues.flatMap(autoExecutionBlockersForVenue);
   const maxAbsCrossBps =
     directions.length === 0
       ? null
@@ -487,6 +525,9 @@ export function buildTwoWayCandidate(
     selectionScore: candidateScore(minVolumeUsd, venueSpread).toFixed(),
     selectionReasons: ['verified_same_contract'],
     explicitBase: false,
+    metadataWarnings,
+    autoExecutionEligible: autoExecutionBlockers.length === 0,
+    autoExecutionBlockers,
   };
 }
 
@@ -1004,6 +1045,10 @@ export function buildTwoWayIdentityReport(
       ? `one_way_positive_for_${oneWay.positiveDurationMs}ms_without_reverse_positive_evidence`
       : null,
     rankingScore: rankingScore.toFixed(6),
+    metadataFreshness: aggregateMetadataFreshness(candidate.venues),
+    metadataWarnings: candidate.metadataWarnings,
+    autoExecutionEligible: candidate.autoExecutionEligible,
+    autoExecutionBlockers: candidate.autoExecutionBlockers,
     researchOnly: true,
   };
 }

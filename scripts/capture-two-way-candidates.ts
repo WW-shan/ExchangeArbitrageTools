@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, extname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -56,6 +56,19 @@ interface CandidateMarket {
   candidate: TwoWayCandidate;
   venue: TwoWayCandidate['venues'][number];
   adapter: CexAdapter;
+}
+
+interface BookTelemetry {
+  identityKey: string;
+  venueId: string;
+  exchangeSymbol: string;
+  bookCount: number;
+  sources: Record<TwoWayBookSnapshot['source'], number>;
+  firstReceivedAt: number;
+  lastReceivedAt: number;
+  latestFetchedAt: number;
+  latestExchangeTimestamp: number | null;
+  latestSource: TwoWayBookSnapshot['source'];
 }
 
 function arg(name: string, fallback: string): string {
@@ -239,6 +252,35 @@ function candidateMarketMap(
   return result;
 }
 
+function recordBookTelemetry(
+  telemetry: Map<string, BookTelemetry>,
+  book: TwoWayBookSnapshot,
+): void {
+  const key = `${book.identityKey}|${book.venueId}`;
+  const existing = telemetry.get(key);
+  if (!existing) {
+    telemetry.set(key, {
+      identityKey: book.identityKey,
+      venueId: book.venueId,
+      exchangeSymbol: book.exchangeSymbol,
+      bookCount: 1,
+      sources: { websocket: 0, rest: 0, replay: 0, [book.source]: 1 },
+      firstReceivedAt: book.receivedAt,
+      lastReceivedAt: book.receivedAt,
+      latestFetchedAt: book.fetchedAt,
+      latestExchangeTimestamp: book.exchangeTimestamp ?? null,
+      latestSource: book.source,
+    });
+    return;
+  }
+  existing.bookCount += 1;
+  existing.sources[book.source] += 1;
+  existing.lastReceivedAt = book.receivedAt;
+  existing.latestFetchedAt = book.fetchedAt;
+  existing.latestExchangeTimestamp = book.exchangeTimestamp ?? null;
+  existing.latestSource = book.source;
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolveSleep) => {
     if (signal.aborted) {
@@ -280,6 +322,7 @@ async function main(): Promise<void> {
     console.log(`Usage: npx tsx scripts/capture-two-way-candidates.ts [options]
   --venues gateio,bitget,kucoin   Venues to compare
   --bases NPC,LMWR                Optional explicit bases; otherwise bounded auto selection
+                                  Explicit bases retain stale ticker metadata as research warnings
   --max-candidates 6              Maximum selected identities
   --quote USDT                    Quote asset
   --duration-ms 600000            Capture duration
@@ -297,6 +340,7 @@ async function main(): Promise<void> {
   --taker-fee-bps gateio=...      Explicit fee evidence override; omitted fee remains UNKNOWN
   --proxy socks5://127.0.0.1:10808
   --out data/backtests/two-way/candidates.sqlite
+  --report-json data/backtests/two-way/candidates.session.json
 `);
     return;
   }
@@ -337,8 +381,11 @@ async function main(): Promise<void> {
     process.env.ARB_SOCKS_PROXY = proxyUrl;
   }
   const out = resolve(arg('--out', 'data/backtests/two-way/candidates.sqlite'));
+  const reportJsonArg = arg('--report-json', '').trim();
+  const reportJson = reportJsonArg === '' ? undefined : resolve(reportJsonArg);
   const isJsonl = extname(out).toLowerCase() === '.jsonl';
   mkdirSync(dirname(out), { recursive: true });
+  if (reportJson) mkdirSync(dirname(reportJson), { recursive: true });
 
   const startedAt = Date.now();
   const loaded: LoadedVenue[] = [];
@@ -362,6 +409,7 @@ async function main(): Promise<void> {
     quotes: [quote],
     now: Date.now(),
     maxTickerAgeMs: 120_000,
+    allowStaleMetadataForResearch: bases.length > 0,
     minQuoteVolumeUsd: new Decimal(0),
     maxPriceScaleRatio: DEFAULT_TWO_WAY_MAX_PRICE_SCALE_RATIO,
     feeOverrides: takerFeeOverrides,
@@ -388,6 +436,9 @@ async function main(): Promise<void> {
       maxAbsBboCrossBps: candidate.maxAbsBboCrossBps,
       bboDirections: candidate.bboDirections,
       selectionReasons: candidate.selectionReasons,
+      metadataWarnings: candidate.metadataWarnings,
+      autoExecutionEligible: candidate.autoExecutionEligible,
+      autoExecutionBlockers: candidate.autoExecutionBlockers,
     })),
   });
   if (candidates.length === 0) throw new Error('no verified two-way candidates selected');
@@ -410,6 +461,12 @@ async function main(): Promise<void> {
       maxCandidates,
       maxVenueSpreadBps: maxVenueSpreadBps.toFixed(),
       minVolumeUsd: minVolumeUsd.toFixed(),
+      maxBookAgeMs,
+      maxPairSkewMs,
+      activityWindowMs,
+      metadataPolicy:
+        bases.length > 0 ? 'retain_stale_for_explicit_research_bases' : 'exclude_stale',
+      metadataMaxAgeMs: 120_000,
       researchOnly: true,
     },
     startedAt,
@@ -427,6 +484,7 @@ async function main(): Promise<void> {
 
   const candidateMarkets = candidateMarketMap(candidates, adapters);
   const latestBooks = new Map<string, TwoWayBookSnapshot>();
+  const bookTelemetry = new Map<string, BookTelemetry>();
   let captureFailed = false;
   const failCapture = (error: unknown): never => {
     captureFailed = true;
@@ -440,6 +498,7 @@ async function main(): Promise<void> {
       if (!market) return;
       const normalized = normalizeTwoWayBook(book, market.venue, market.candidate.identityKey);
       if (!normalized) return;
+      recordBookTelemetry(bookTelemetry, normalized);
       try {
         store.recordBook(normalized);
         latestBooks.set(`${market.candidate.identityKey}|${market.venue.venueId}`, normalized);
@@ -470,6 +529,7 @@ async function main(): Promise<void> {
       restPollMs,
       fallbackController.signal,
       (book) => {
+        recordBookTelemetry(bookTelemetry, book);
         try {
           store.recordBook(book);
           latestBooks.set(`${book.identityKey}|${book.venueId}`, book);
@@ -604,6 +664,7 @@ async function main(): Promise<void> {
   clearInterval(healthLog);
   clearTimeout(stopTimer);
   fallbackController.abort();
+  const finalStreamReport = tradeStream.report();
   bookStore.close();
   await tradeStream.close();
   for (const venue of loaded) await venue.adapter.close?.();
@@ -640,10 +701,28 @@ async function main(): Promise<void> {
     endedAt,
     quote,
     clipUsd: clipUsd.toFixed(),
+    metadataPolicy: bases.length > 0 ? 'retain_stale_for_explicit_research_bases' : 'exclude_stale',
+    bookHealth: [...bookTelemetry.values()]
+      .map((row) => ({
+        ...row,
+        latestReceivedAgeMs: endedAt - row.lastReceivedAt,
+        latestExchangeTimestampAgeMs:
+          row.latestExchangeTimestamp === null ? null : endedAt - row.latestExchangeTimestamp,
+        staleAtEnd: endedAt - row.lastReceivedAt > maxBookAgeMs,
+      }))
+      .sort(
+        (left, right) =>
+          left.identityKey.localeCompare(right.identityKey) ||
+          left.venueId.localeCompare(right.venueId),
+      ),
+    streamHealth: finalStreamReport,
     candidates: reports,
   };
   store.recordEvent('session_report', undefined, undefined, sessionReport, endedAt);
   store.finishSession(endedAt, captureFailed ? 'DEGRADED' : 'COMPLETED');
+  if (reportJson) {
+    writeFileSync(reportJson, `${JSON.stringify(sessionReport, null, 2)}\n`, 'utf8');
+  }
   log({ event: 'two_way_report', out, sessionReport });
   database.close();
 }
