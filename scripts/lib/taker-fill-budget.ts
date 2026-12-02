@@ -19,6 +19,7 @@ export interface TakerActualExecutionInput {
 export interface VenueTradeLike {
   availableAt: number;
   aggressorSide: 'buy' | 'sell';
+  quantity?: Decimal;
 }
 
 export interface TakerBookTradeActivity {
@@ -29,6 +30,10 @@ export interface TakerBookTradeActivity {
 export interface TakerExecutionTradeActivity {
   buyVenueBuyAggressorCount: number;
   sellVenueSellAggressorCount: number;
+  buyVenueBuyAggressorBaseQty?: Decimal;
+  sellVenueSellAggressorBaseQty?: Decimal;
+  requiredBuyVenueBuyBaseQty?: Decimal;
+  requiredSellVenueSellBaseQty?: Decimal;
 }
 
 type ExecutionBook = Pick<TickBook, 'venueId' | 'unifiedSymbol' | 'bids' | 'asks'>;
@@ -188,10 +193,29 @@ export function takerTradeActivityAtOrBefore(
   return { buyAggressorCount, sellAggressorCount };
 }
 
+export function takerTradeVolumeAtOrBefore(
+  trades: readonly VenueTradeLike[],
+  at: number,
+): { buyAggressorBaseQty: Decimal; sellAggressorBaseQty: Decimal } {
+  if (!Number.isFinite(at)) throw new Error('volume cutoff must be finite');
+  let buyAggressorBaseQty = new Decimal(0);
+  let sellAggressorBaseQty = new Decimal(0);
+  for (const trade of trades) {
+    if (trade.availableAt > at) break;
+    if (trade.quantity === undefined) continue;
+    if (!trade.quantity.isFinite() || trade.quantity.lt(0))
+      throw new Error('trade quantity must be non-negative and finite');
+    if (trade.aggressorSide === 'buy')
+      buyAggressorBaseQty = buyAggressorBaseQty.plus(trade.quantity);
+    else sellAggressorBaseQty = sellAggressorBaseQty.plus(trade.quantity);
+  }
+  return { buyAggressorBaseQty, sellAggressorBaseQty };
+}
+
 /**
- * Blocks reuse of an unchanged two-book content pair until at least one new
- * relevant public trade proves that the displayed market moved. A changed book
- * content already produces a different key.
+ * Blocks reuse of an unchanged two-book content pair until new relevant public
+ * trades on both execution sides cover the prior simulated consumption. A
+ * changed book content already produces a different key.
  */
 export function claimTakerExecutionOpportunity(
   seen: Map<string, TakerExecutionTradeActivity>,
@@ -205,7 +229,23 @@ export function claimTakerExecutionOpportunity(
       activity.buyVenueBuyAggressorCount > previous.buyVenueBuyAggressorCount;
     const hasNewSellSideTrade =
       activity.sellVenueSellAggressorCount > previous.sellVenueSellAggressorCount;
-    if (!hasNewBuySideTrade && !hasNewSellSideTrade) return false;
+    if (!hasNewBuySideTrade || !hasNewSellSideTrade) return false;
+    if (
+      activity.buyVenueBuyAggressorBaseQty !== undefined &&
+      activity.sellVenueSellAggressorBaseQty !== undefined &&
+      previous.buyVenueBuyAggressorBaseQty !== undefined &&
+      previous.sellVenueSellAggressorBaseQty !== undefined &&
+      previous.requiredBuyVenueBuyBaseQty !== undefined &&
+      previous.requiredSellVenueSellBaseQty !== undefined
+    ) {
+      const buyReplenished = activity.buyVenueBuyAggressorBaseQty
+        .minus(previous.buyVenueBuyAggressorBaseQty)
+        .gte(previous.requiredBuyVenueBuyBaseQty);
+      const sellReplenished = activity.sellVenueSellAggressorBaseQty
+        .minus(previous.sellVenueSellAggressorBaseQty)
+        .gte(previous.requiredSellVenueSellBaseQty);
+      if (!buyReplenished || !sellReplenished) return false;
+    }
   }
   seen.set(key, activity);
   return true;

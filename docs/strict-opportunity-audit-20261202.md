@@ -74,3 +74,59 @@ npx tsx scripts/research-shared-spot-candidates.ts --out data/backtests/strict-h
 Gate `2.97 bps` and Bitget `2 bps` are historical account-fee assumptions,
 not freshly proven private fee receipts. They must not be treated as current
 account proof for a live order.
+
+## Executable Replay Corrections - 14:40 UTC+8
+
+The audit found three issues in the taker research replay before accepting any
+new coin. These are correctness fixes, not strategy loosening:
+
+- A terminal order below the venue minimum notional was incorrectly booked as
+  a fill. For example, one Gate BARD offered at `0.08315 USDT` must remain an
+  unsold BARD when the minimum order is `3 USDT`. It may not become cash.
+  Strategy and same-inventory buy-hold now share one Decimal liquidation
+  ledger; rejected orders do not mutate balances, partial book fills record
+  only executed quantity, and every residual makes the result incomplete.
+- Reusing an unchanged two-book pair now requires new public buy-aggressor
+  trades at the buy venue and sell-aggressor trades at the sell venue. Their
+  cumulative base volume must cover the previous simulated consumption on each
+  side. One unrelated small trade no longer unlocks both sides.
+- Direct replay supports a separate `--trades-db`. A tick-only database does
+  not silently supply fictitious cross-symbol public-trade evidence. The pool
+  runner creates per-symbol work databases containing only that symbol's books
+  and public trades.
+
+Training selection now requires 50 complete two-leg fills, at least 30 minutes,
+both directions, non-negative per-venue balances, complete strategy and
+buy-hold liquidation, positive strategy liquidation PnL and positive excess
+over buy-hold. No selection means no test-set evaluation or parameter retuning.
+
+### Completed fixed-window results
+
+| Evidence                                                                                             | Strict result                                                                                                                                                                                                                                 |
+| ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `strict-i/ds-forward-strict-70m`: 16 coins, 35-minute training plus 35-minute frozen test boundaries | All 16 rejected during training. No candidate reached 50 fills with two-way positive liquidation. DGAI's highest observed grid count was 9, with an unsold residual; the separate training guard completed 8 fills but is still insufficient. |
+| `strict-j/ds-forward-strict-70m`: COAI, CT, ICNT, SKYAI, TRUST and UAI, fixed 70-minute boundaries   | All six rejected during training. The highest observed grid count was ICNT at 5. TRUST had an incomplete liquidation, not a realizable profit.                                                                                                |
+| BARD immutable training, 181 sizing combinations with volume-aware duplicate suppression             | 55 combinations had small positive complete-liquidation PnL but all had only 3 fills. None qualified. Best diagnostic was `+0.02753726612 USDT` versus buy-hold `-0.02483299747 USDT`, maximum drawdown `401.2 bps`.                          |
+| BARD shared fixed-window replay, `minNet=1 bps`, `clip=5 USDT`, 250 ms                               | Train 15 fills and `-0.0315559564 USDT`; test 15 fills and `-0.4124883992 USDT`. Both durations exceeded 30 minutes and liquidation was complete. This rejects extrapolating the small early positive sample.                                 |
+
+The small positive diagnostic numbers are not accepted return curves. There is
+still no qualifying positive frozen-test curve. No live executor, production
+allowlist, account balance or transfer was changed.
+
+### Current collection
+
+`strict-k` records RAVE, DTEC, BTC, ETH, ARIA, VELVET, FHE, SKY, JUP, RE, SOPH,
+PROMPT, ZBCN, IRYS, FLOCK and BR on Gate and Bitget, using WebSocket books and
+public trades. It follows a new public scan of 247 contract-verified shared
+markets with a reduced `1,000 USDT` volume floor. RAVE and DTEC showed positive
+instantaneous depth estimates, but a one-way dislocation is not a completed
+arbitrage. Their train/test boundaries will be fixed only after at least 70
+minutes of collection; neither is authorized for live orders.
+
+Reproduce the focused studies:
+
+```powershell
+npx tsx scripts/research-dgai-training.ts --min-training-trades 50
+npx tsx scripts/research-bard-training.ts --ticks-db data/ticks/strict-j/ws-ticks.sqlite --trades-db data/ticks/strict-j/public-trades.sqlite --out-dir data/backtests/strict-j/bard-training-volume-guard
+npx tsx scripts/replay-taker-inventory.ts --db data/ticks/strict-j/ws-ticks.sqlite --trades-db data/ticks/strict-j/public-trades.sqlite --symbol BARD/USDT --market-metadata data/backtests/strict-h/market-metadata.json --train-fraction 0.5 --trade-notional-usd 5 --min-executable-net-bps 1 --out data/backtests/strict-j/bard-shared-fixed-63m.json
+```

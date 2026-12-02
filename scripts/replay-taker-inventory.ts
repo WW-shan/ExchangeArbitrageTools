@@ -16,7 +16,7 @@ import {
   buildTakerNetValueCurve,
   commonTakerOrderConstraint,
   fitTakerQuantity,
-  floorLiquidationQuantity,
+  liquidateTakerTerminalInventory,
   requireTakerOrderConstraint,
   type TakerOrderConstraint,
 } from './lib/taker-replay-audit.js';
@@ -35,6 +35,7 @@ import {
   takerExecutionOpportunityKey,
   takerNetPassesThreshold,
   takerTradeActivityAtOrBefore,
+  takerTradeVolumeAtOrBefore,
   walkBuyBaseWithinTakerBudget,
   type TakerExecutionTradeActivity,
 } from './lib/taker-fill-budget.js';
@@ -149,7 +150,6 @@ const REJECTION_REASONS = [
 const STRICT_VALIDITY = {
   minTwoLegFilledOrdersPerSplit: 50,
   minSplitDurationMs: 30 * 60 * 1_000,
-  minDistinctMarkets: 2,
 } as const;
 
 function arg(name: string, fallback: string): string {
@@ -350,7 +350,7 @@ function runSplit(input: {
   booksByVenue: ReadonlyMap<string, readonly TickBook[]>;
   publicTradesByVenue: ReadonlyMap<
     string,
-    readonly { availableAt: number; aggressorSide: 'buy' | 'sell' }[]
+    readonly { availableAt: number; aggressorSide: 'buy' | 'sell'; quantity: Decimal }[]
   >;
   venues: readonly string[];
   latencyMs: number;
@@ -645,10 +645,22 @@ function runSplit(input: {
         input.publicTradesByVenue.get(sellVenueId) ?? [],
         executionAt,
       );
+      const buyVenueBuyAggressorBaseQty = takerTradeVolumeAtOrBefore(
+        input.publicTradesByVenue.get(buyVenueId) ?? [],
+        executionAt,
+      ).buyAggressorBaseQty;
+      const sellVenueSellAggressorBaseQty = takerTradeVolumeAtOrBefore(
+        input.publicTradesByVenue.get(sellVenueId) ?? [],
+        executionAt,
+      ).sellAggressorBaseQty;
       if (
         !claimTakerExecutionOpportunity(claimedExecutionBooks, executionOpportunityKey, {
           buyVenueBuyAggressorCount: buyVenueActivity.buyAggressorCount,
           sellVenueSellAggressorCount: sellVenueActivity.sellAggressorCount,
+          buyVenueBuyAggressorBaseQty,
+          sellVenueSellAggressorBaseQty,
+          requiredBuyVenueBuyBaseQty: buy.baseAmount,
+          requiredSellVenueSellBaseQty: sell.baseAmount,
         })
       ) {
         increment(rejections, 'duplicate_execution_opportunity');
@@ -828,41 +840,30 @@ function runSplit(input: {
       continue;
     }
     const preBase = state.base;
-    let soldBase = new Decimal(0);
-    let grossProceeds = new Decimal(0);
-    let fee = new Decimal(0);
-    const liquidatable = floorLiquidationQuantity(preBase, input.constraints.get(venueId)!);
-    if (preBase.gt(0) && liquidatable === null) {
+    if (preBase.lt(0)) unknown.push(`negative_terminal_base:${venueId}`);
+    const terminal = liquidateTakerTerminalInventory({
+      cashUsd: state.usdt,
+      baseQty: preBase,
+      bids: finalBook.bids,
+      constraint: input.constraints.get(venueId)!,
+      feeBps: input.fees[venueId] ?? new Decimal(0),
+    });
+    state.base = terminal.residualBaseQty;
+    state.usdt = terminal.cashAfterUsd;
+    totalResidualBase = totalResidualBase.plus(terminal.residualBaseQty);
+    totalLiquidationProceeds = totalLiquidationProceeds.plus(terminal.grossProceedsUsd);
+    totalLiquidationFees = totalLiquidationFees.plus(terminal.feeUsd);
+    if (!terminal.complete) liquidationComplete = false;
+    for (const reason of terminal.reasons) {
       liquidationComplete = false;
-      unknown.push(`below_liquidation_amount:${venueId}`);
+      unknown.push(`${reason}:${venueId}`);
     }
-    if (liquidatable !== null && liquidatable.lt(preBase)) {
-      liquidationComplete = false;
-      unknown.push(`residual_liquidation_rounding:${venueId}`);
-    }
-    if (liquidatable !== null && liquidatable.gt(0)) {
-      const sale = walkSellBids(finalBook.bids, liquidatable);
-      if (!sale.filled) {
-        liquidationComplete = false;
-        unknown.push(`insufficient_end_depth:${venueId}`);
-      }
-      if (sale.quoteReceived.lt(input.constraints.get(venueId)!.minNotional ?? new Decimal(0))) {
-        liquidationComplete = false;
-        unknown.push(`below_liquidation_notional:${venueId}`);
-      }
-      soldBase = sale.baseAmount;
-      grossProceeds = sale.quoteReceived;
-      fee = grossProceeds.mul(input.fees[venueId] ?? new Decimal(0)).div(TEN_THOUSAND);
-      state.base = state.base.minus(soldBase);
-      state.usdt = state.usdt.plus(grossProceeds).minus(fee);
-      totalResidualBase = totalResidualBase.plus(state.base);
-      totalLiquidationProceeds = totalLiquidationProceeds.plus(grossProceeds);
-      totalLiquidationFees = totalLiquidationFees.plus(fee);
-    }
-    stateRecord.soldBaseQty = numberJson(soldBase);
-    stateRecord.grossProceedsUsd = numberJson(grossProceeds);
-    stateRecord.feeUsd = numberJson(fee);
-    stateRecord.residualBaseQty = numberJson(state.base);
+    stateRecord.soldBaseQty = numberJson(terminal.soldBaseQty);
+    stateRecord.grossProceedsUsd = numberJson(terminal.grossProceedsUsd);
+    stateRecord.feeUsd = numberJson(terminal.feeUsd);
+    stateRecord.residualBaseQty = numberJson(terminal.residualBaseQty);
+    stateRecord.unknownReasons = terminal.reasons;
+    stateRecord.complete = terminal.complete;
     stateRecord.cashAfterUsd = numberJson(state.usdt);
     liquidationVenues[venueId] = stateRecord;
   }
@@ -889,27 +890,41 @@ function runSplit(input: {
       buyHoldComplete = false;
       unknown.push(`missing_final_mark:${venueId}`);
       venue.unknown = 'missing_final_mark';
+      buyHoldResidualBase = buyHoldResidualBase.plus(state.initialBaseQty);
       buyHoldVenues[venueId] = venue;
       continue;
     }
     const finalMid = midPrice(finalBook);
     const markValue = input.initialUsdt.plus(state.initialBaseQty.mul(finalMid));
     buyHoldMarkValue = buyHoldMarkValue.plus(markValue);
-    let liquidationValue = input.initialUsdt;
-    if (state.initialBaseQty.gt(0)) {
-      const sale = walkSellBids(finalBook.bids, state.initialBaseQty);
-      const fee = sale.quoteReceived.mul(input.fees[venueId] ?? new Decimal(0)).div(TEN_THOUSAND);
-      liquidationValue = liquidationValue.plus(sale.quoteReceived).minus(fee);
-      buyHoldResidualBase = buyHoldResidualBase.plus(state.initialBaseQty.minus(sale.baseAmount));
-      if (!sale.filled) {
-        buyHoldComplete = false;
-        unknown.push(`insufficient_buyhold_end_depth:${venueId}`);
-      }
+    const terminal = liquidateTakerTerminalInventory({
+      cashUsd: input.initialUsdt,
+      baseQty: state.initialBaseQty,
+      bids: finalBook.bids,
+      constraint: input.constraints.get(venueId)!,
+      feeBps: input.fees[venueId] ?? new Decimal(0),
+    });
+    const liquidationValue = terminal.cashAfterUsd;
+    buyHoldResidualBase = buyHoldResidualBase.plus(terminal.residualBaseQty);
+    if (!terminal.complete) buyHoldComplete = false;
+    for (const reason of terminal.reasons) {
+      buyHoldComplete = false;
+      unknown.push(
+        reason === 'insufficient_end_depth'
+          ? `insufficient_buyhold_end_depth:${venueId}`
+          : `buyhold_${reason}:${venueId}`,
+      );
     }
     buyHoldLiquidationValue = buyHoldLiquidationValue.plus(liquidationValue);
     venue.finalMidPrice = numberJson(finalMid);
     venue.finalBidPrice = numberJson(finalBook.bids[0]!.price);
     venue.initialBaseQty = numberJson(state.initialBaseQty);
+    venue.soldBaseQty = numberJson(terminal.soldBaseQty);
+    venue.grossProceedsUsd = numberJson(terminal.grossProceedsUsd);
+    venue.feeUsd = numberJson(terminal.feeUsd);
+    venue.residualBaseQty = numberJson(terminal.residualBaseQty);
+    venue.unknownReasons = terminal.reasons;
+    venue.complete = terminal.complete;
     venue.markValueUsd = numberJson(markValue);
     venue.liquidationValueUsd = numberJson(liquidationValue);
     buyHoldVenues[venueId] = venue;
@@ -993,7 +1008,6 @@ function runSplit(input: {
   if (durationMs < STRICT_VALIDITY.minSplitDurationMs) {
     validityReasons.push('split_duration_below_min');
   }
-  if (1 < STRICT_VALIDITY.minDistinctMarkets) validityReasons.push('market_diversity_below_min');
   const validity = {
     status: validityReasons.length === 0 ? 'VALID' : 'INSUFFICIENT_SAMPLE',
     reasons: validityReasons,
@@ -1002,6 +1016,7 @@ function runSplit(input: {
       twoLegFilledOrders: trades.length,
       durationMs,
       distinctMarkets: 1,
+      marketDiversityEvaluatedAtPortfolioLevel: true,
     },
   };
 
@@ -1120,6 +1135,7 @@ function main(): void {
   const dbPath = resolve(
     arg('--db', 'data/ticks/long-independent-20261202-2h/active-replay-wlfi-20261202.sqlite'),
   );
+  const tradesDbPath = resolve(arg('--trades-db', dbPath));
   const venues = listArg('--venues', 'gateio,bitget').map((venue) => venue.toLowerCase());
   const symbol = arg('--symbol', 'WLFI/USDT').toUpperCase();
   const latencyMs = Number(arg('--latency-ms', '250'));
@@ -1167,7 +1183,7 @@ function main(): void {
   }
   const data = loadMakerQueueData({
     ticksDbPath: dbPath,
-    tradesDbPath: dbPath,
+    tradesDbPath,
     venues,
     symbols: [symbol],
     maxBookDepth: Number(arg('--depth', '20')),
@@ -1179,7 +1195,7 @@ function main(): void {
     const normalized = normalizeBookForMarket(
       {
         venueId: book.venueId,
-        exchangeSymbol: book.exchangeSymbol,
+        exchangeSymbol: book.exchangeSymbol ?? market.exchangeSymbol,
         fetchedAt: book.fetchedAt,
         receivedAt: book.fetchedAt,
         asks: book.asks,
@@ -1258,6 +1274,7 @@ function main(): void {
     executionModel: 'taker_walk_asof_received_books_plus_fixed_latency',
     marketMetadata: metadataPath,
     db: dbPath,
+    tradesDb: tradesDbPath,
     venues,
     symbol,
     feesBps: Object.fromEntries(venues.map((venueId) => [venueId, numberJson(fees[venueId]!)])),
@@ -1343,6 +1360,8 @@ function main(): void {
       out: outPath,
       csv: csvPath,
       continuousCsv: continuousCsvPath,
+      db: dbPath,
+      tradesDb: tradesDbPath,
       data: payload.data,
       strict: payload.strict,
       continuous: {

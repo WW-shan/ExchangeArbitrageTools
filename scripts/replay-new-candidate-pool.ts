@@ -134,8 +134,9 @@ export function computeCutoffAt(firstAt: number, lastAt: number, trainFraction: 
 
 export function nonNegativeBalances(split: Json | null): boolean {
   const balances = split?.minimumBalances;
-  if (!balances || typeof balances !== 'object') return false;
-  return Object.values(balances as Json).every((value) => {
+  const rows = balances && typeof balances === 'object' ? Object.values(balances as Json) : [];
+  if (rows.length === 0) return false;
+  return rows.every((value) => {
     if (!value || typeof value !== 'object') return false;
     const row = value as Json;
     return numberValue(row.minUsdtUsd, -1) >= 0 && numberValue(row.minBaseQty, -1) >= 0;
@@ -187,8 +188,16 @@ export function selectTrainRun(candidates: readonly SelectionCandidate[]): Selec
     if (candidate.error !== null || !candidate.train) return false;
     const train = candidate.train;
     const trades = Array.isArray(train.trades) ? train.trades : [];
+    const summary = summarizeSplit(train, 'train');
     return (
-      trades.length >= 1 &&
+      trades.filter((trade) => trade.partial !== true).length >= STRICT_MIN_TRADES_PER_SPLIT &&
+      numberValue(train.durationMs, summary.durationMs ?? -1) >= STRICT_MIN_SPLIT_MS &&
+      summary.actualDirectionCount >= 2 &&
+      summary.strategyPnlUsd !== null &&
+      summary.strategyPnlUsd > 0 &&
+      summary.buyHoldLiquidationPnlUsd !== null &&
+      summary.strategyPnlUsd > summary.buyHoldLiquidationPnlUsd &&
+      train.buyHold?.complete === true &&
       Array.isArray(train.unknown) &&
       train.unknown.length === 0 &&
       nullableNumber(train.liquidation?.strategyPnlUsd) !== null &&
@@ -260,6 +269,12 @@ export function evaluateVerdict(input: {
   const continuous = summarizeSplit(input.continuous, 'continuous');
   if (train.unknown.length || test.unknown.length) reasons.add('UNKNOWN_PRESENT');
   if (continuous.unknown.length) reasons.add('CONTINUOUS_UNKNOWN_PRESENT');
+  if (
+    train.strategyPnlUsd === null ||
+    train.buyHoldLiquidationPnlUsd === null ||
+    train.strategyPnlUsd <= train.buyHoldLiquidationPnlUsd
+  )
+    reasons.add('TRAIN_DOES_NOT_BEAT_BUY_HOLD');
   if (!train.liquidationComplete || !test.liquidationComplete)
     reasons.add('LIQUIDATION_INCOMPLETE');
   if (!continuous.liquidationComplete || !continuous.buyHoldComplete)

@@ -92,12 +92,12 @@ describe('new candidate pool parameter selection', () => {
   });
 
   it('selects on train PnL only and never reads a higher test PnL', () => {
-    const lowerTrain = candidate('a', '5', '0', 1);
+    const lowerTrain = candidate('a', '5', '0', 1, 60);
     (lowerTrain as SelectionCandidate & { test: Record<string, any> }).test = split({
       pnl: 999,
       trades: 60,
     });
-    const higherTrain = candidate('b', '3', '1', 2);
+    const higherTrain = candidate('b', '3', '1', 2, 60);
     (higherTrain as SelectionCandidate & { test: Record<string, any> }).test = split({
       pnl: -999,
       trades: 60,
@@ -105,6 +105,23 @@ describe('new candidate pool parameter selection', () => {
     const selection = selectTrainRun([lowerTrain, higherTrain]);
     expect(selection.selected?.name).toBe('b');
     expect(selection.reason).toBe('MAX_TRAIN_LIQUIDATION_PNL_ONLY');
+  });
+
+  it('requires a sufficient, bidirectional and buy-hold-beating training sample', () => {
+    expect(selectTrainRun([candidate('small', '5', '0', 1, 49)]).selected).toBeNull();
+    const oneWay = candidate('one-way', '5', '0', 1, 60);
+    oneWay.train!.directions = {
+      'gateio->bitget': { actualTradeCount: 60 },
+    };
+    expect(selectTrainRun([oneWay]).selected).toBeNull();
+    const underperforms = candidate('underperforms', '5', '0', 0.1, 60);
+    underperforms.train!.buyHold!.liquidationPnlUsd = 0.2;
+    underperforms.train!.strategyVsBuyHoldLiquidationPnlUsd = -0.1;
+    expect(selectTrainRun([underperforms]).selected).toBeNull();
+    const eligible = candidate('eligible', '5', '0', 1, 60);
+    eligible.train!.buyHold!.liquidationPnlUsd = -0.1;
+    eligible.train!.strategyVsBuyHoldLiquidationPnlUsd = 1.1;
+    expect(selectTrainRun([eligible]).selected?.name).toBe('eligible');
   });
 
   it('rejects unknown or negative train runs before selection', () => {
@@ -118,6 +135,12 @@ describe('new candidate pool parameter selection', () => {
       eligibleCount: 0,
       reason: 'NO_ELIGIBLE_TRAIN_RUN',
     });
+    const empty = candidate('empty-balances', '3', '0', 10, 60);
+    empty.train!.minimumBalances = {};
+    expect(selectTrainRun([empty]).selected).toBeNull();
+    const partial = candidate('partial', '3', '0', 10, 60);
+    partial.train!.trades = partial.train!.trades!.map(() => ({ partial: true }));
+    expect(selectTrainRun([partial]).selected).toBeNull();
   });
 });
 

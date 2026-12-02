@@ -8,6 +8,7 @@ import {
   takerFeeUsd,
   takerNetPassesThreshold,
   takerTradeActivityAtOrBefore,
+  takerTradeVolumeAtOrBefore,
   walkBuyBaseWithinTakerBudget,
 } from '../lib/taker-fill-budget.js';
 
@@ -105,6 +106,46 @@ describe('actual taker execution validation', () => {
 });
 
 describe('execution book deduplication', () => {
+  it('requires both-side public volume to replenish prior simulated consumption', () => {
+    const seen = new Map<string, any>();
+    const original = takerExecutionOpportunityKey({
+      buyBook: book('100'),
+      sellBook: {
+        venueId: 'bitget',
+        unifiedSymbol: 'BTW/USDT',
+        bids: levels([['2.33', '100']]),
+        asks: levels([['2.34', '100']]),
+      },
+    });
+    const activity = {
+      buyVenueBuyAggressorCount: 1,
+      sellVenueSellAggressorCount: 1,
+      buyVenueBuyAggressorBaseQty: new Decimal(0),
+      sellVenueSellAggressorBaseQty: new Decimal(0),
+      requiredBuyVenueBuyBaseQty: new Decimal(2),
+      requiredSellVenueSellBaseQty: new Decimal(2),
+    };
+    expect(claimTakerExecutionOpportunity(seen, original, activity)).toBe(true);
+    expect(
+      claimTakerExecutionOpportunity(seen, original, {
+        ...activity,
+        buyVenueBuyAggressorCount: 2,
+        sellVenueSellAggressorCount: 2,
+        buyVenueBuyAggressorBaseQty: new Decimal('0.1'),
+        sellVenueSellAggressorBaseQty: new Decimal(3),
+      }),
+    ).toBe(false);
+    expect(
+      claimTakerExecutionOpportunity(seen, original, {
+        ...activity,
+        buyVenueBuyAggressorCount: 3,
+        sellVenueSellAggressorCount: 3,
+        buyVenueBuyAggressorBaseQty: new Decimal(2),
+        sellVenueSellAggressorBaseQty: new Decimal(3),
+      }),
+    ).toBe(true);
+  });
+
   it('uses content, not row timestamps, as snapshot identity', () => {
     const first = takerExecutionOpportunityKey({
       buyBook: book('100'),
@@ -157,7 +198,13 @@ describe('execution book deduplication', () => {
 
     expect(claimTakerExecutionOpportunity(seen, first, noNewTrades)).toBe(true);
     expect(claimTakerExecutionOpportunity(seen, first, noNewTrades)).toBe(false);
-    expect(claimTakerExecutionOpportunity(seen, first, newPublicTrade)).toBe(true);
+    expect(claimTakerExecutionOpportunity(seen, first, newPublicTrade)).toBe(false);
+    expect(
+      claimTakerExecutionOpportunity(seen, first, {
+        buyVenueBuyAggressorCount: 5,
+        sellVenueSellAggressorCount: 8,
+      }),
+    ).toBe(true);
     expect(claimTakerExecutionOpportunity(seen, changed, newPublicTrade)).toBe(true);
   });
 
@@ -255,5 +302,18 @@ describe('execution book deduplication', () => {
     );
 
     expect(activity).toEqual({ buyAggressorCount: 1, sellAggressorCount: 1 });
+    expect(
+      takerTradeVolumeAtOrBefore(
+        [
+          { availableAt: 100, aggressorSide: 'buy', quantity: new Decimal('0.25') },
+          { availableAt: 200, aggressorSide: 'sell', quantity: new Decimal('0.5') },
+          { availableAt: 300, aggressorSide: 'buy', quantity: new Decimal(100) },
+        ],
+        250,
+      ),
+    ).toEqual({
+      buyAggressorBaseQty: new Decimal('0.25'),
+      sellAggressorBaseQty: new Decimal('0.5'),
+    });
   });
 });
