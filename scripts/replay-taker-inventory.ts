@@ -10,6 +10,16 @@ import {
   type BookLevel,
   type TickBook,
 } from './lib/tick-backtest.js';
+import {
+  claimTakerExecutionOpportunity,
+  takerBuyQuoteBudget,
+  takerExecutionNetBps,
+  takerExecutionOpportunityKey,
+  takerNetPassesThreshold,
+  takerTradeActivityAtOrBefore,
+  walkBuyBaseWithinTakerBudget,
+  type TakerExecutionTradeActivity,
+} from './lib/taker-fill-budget.js';
 
 type SplitName = 'train' | 'test' | 'continuous';
 
@@ -32,6 +42,7 @@ interface TradePoint {
   sellVenueId: string;
   signalGrossBps: Decimal;
   executableNetBps: Decimal;
+  actualNetBps: Decimal;
   baseAmount: Decimal;
   buyQuoteUsd: Decimal;
   buyFeeUsd: Decimal;
@@ -107,6 +118,8 @@ const REJECTION_REASONS = [
   'sell_venue_no_depth',
   'insufficient_executable_depth',
   'below_executable_net',
+  'actual_below_executable_net',
+  'duplicate_execution_opportunity',
   'matched_zero',
 ] as const;
 
@@ -180,34 +193,6 @@ function medianDecimal(values: readonly Decimal[]): Decimal | null {
 
 function midPrice(book: TickBook): Decimal {
   return book.bids[0]!.price.plus(book.asks[0]!.price).div(2);
-}
-
-function walkBuyBaseWithinQuote(
-  asks: readonly BookLevel[],
-  requestedBase: Decimal,
-  maxQuote: Decimal,
-): { baseAmount: Decimal; quoteSpent: Decimal; levelsConsumed: number; filled: boolean } {
-  let remainingBase = requestedBase;
-  let remainingQuote = maxQuote;
-  let baseAmount = new Decimal(0);
-  let quoteSpent = new Decimal(0);
-  let levelsConsumed = 0;
-  for (const level of asks) {
-    if (remainingBase.lte(0) || remainingQuote.lte(0)) break;
-    let take = remainingBase.lt(level.amount) ? remainingBase : level.amount;
-    let cost = take.mul(level.price);
-    if (cost.gt(remainingQuote)) {
-      take = remainingQuote.div(level.price);
-      cost = take.mul(level.price);
-    }
-    if (take.lte(0)) break;
-    baseAmount = baseAmount.plus(take);
-    quoteSpent = quoteSpent.plus(cost);
-    remainingBase = remainingBase.minus(take);
-    remainingQuote = remainingQuote.minus(cost);
-    levelsConsumed += 1;
-  }
-  return { baseAmount, quoteSpent, levelsConsumed, filled: remainingBase.lte(0) };
 }
 
 function evaluateExecutableEdge(input: {
@@ -340,6 +325,10 @@ function runSplit(input: {
   endAt?: number;
   labelCutoffAt?: number;
   booksByVenue: ReadonlyMap<string, readonly TickBook[]>;
+  publicTradesByVenue: ReadonlyMap<
+    string,
+    readonly { availableAt: number; aggressorSide: 'buy' | 'sell' }[]
+  >;
   venues: readonly string[];
   latencyMs: number;
   maxBookAgeMs: number;
@@ -405,6 +394,7 @@ function runSplit(input: {
   }
 
   const trades: TradePoint[] = [];
+  const claimedExecutionBooks = new Map<string, TakerExecutionTradeActivity>();
   let cumulativeCashFlow = new Decimal(0);
   let signals = 0;
   const directionAudit = new Map<string, DirectionAudit>();
@@ -529,7 +519,7 @@ function runSplit(input: {
         unknown.push(`missing_initial_state:${buyVenueId}:${sellVenueId}`);
         continue;
       }
-      const spendableQuote = buyState.usdt.mul(TEN_THOUSAND).div(TEN_THOUSAND.plus(buyFeeBps));
+      const spendableQuote = takerBuyQuoteBudget(buyState.usdt, buyFeeBps);
       const buyBudget = spendableQuote.lt(input.tradeNotionalUsd)
         ? spendableQuote
         : input.tradeNotionalUsd;
@@ -554,7 +544,7 @@ function runSplit(input: {
       const targetBase = buyAtBudget.baseAmount.lt(sellAtInventory.baseAmount)
         ? buyAtBudget.baseAmount
         : sellAtInventory.baseAmount;
-      const buy = walkBuyBaseWithinQuote(buyBook.asks, targetBase, buyBudget);
+      const buy = walkBuyBaseWithinTakerBudget(buyBook.asks, targetBase, buyBudget);
       if (buy.baseAmount.lte(0)) {
         increment(rejections, 'matched_zero');
         continue;
@@ -571,6 +561,34 @@ function runSplit(input: {
       const buyFee = buy.quoteSpent.mul(buyFeeBps).div(TEN_THOUSAND);
       const sellFee = sell.quoteReceived.mul(sellFeeBps).div(TEN_THOUSAND);
       const cashFlow = sell.quoteReceived.minus(sellFee).minus(buy.quoteSpent).minus(buyFee);
+      const actualNetBps = takerExecutionNetBps({
+        buyQuoteUsd: buy.quoteSpent,
+        buyFeeUsd: buyFee,
+        sellQuoteUsd: sell.quoteReceived,
+        sellFeeUsd: sellFee,
+      });
+      if (!takerNetPassesThreshold(actualNetBps, input.minExecutableNetBps)) {
+        increment(rejections, 'actual_below_executable_net');
+        continue;
+      }
+      const executionOpportunityKey = takerExecutionOpportunityKey({ buyBook, sellBook });
+      const buyVenueActivity = takerTradeActivityAtOrBefore(
+        input.publicTradesByVenue.get(buyVenueId) ?? [],
+        executionAt,
+      );
+      const sellVenueActivity = takerTradeActivityAtOrBefore(
+        input.publicTradesByVenue.get(sellVenueId) ?? [],
+        executionAt,
+      );
+      if (
+        !claimTakerExecutionOpportunity(claimedExecutionBooks, executionOpportunityKey, {
+          buyVenueBuyAggressorCount: buyVenueActivity.buyAggressorCount,
+          sellVenueSellAggressorCount: sellVenueActivity.sellAggressorCount,
+        })
+      ) {
+        increment(rejections, 'duplicate_execution_opportunity');
+        continue;
+      }
       const partialReasons: string[] = [];
       if (spendableQuote.lt(input.tradeNotionalUsd)) partialReasons.push('buy_cash');
       if (sellState.base.lt(buyAtBudget.baseAmount)) partialReasons.push('sell_inventory');
@@ -587,7 +605,24 @@ function runSplit(input: {
         buyState.base.lt(0) ||
         sellState.base.lt(0)
       ) {
-        throw new Error('inventory invariant violated: negative balance');
+        throw new Error(
+          [
+            'inventory invariant violated: negative balance',
+            `triggerAt=${trigger.fetchedAt}`,
+            `executionAt=${executionAt}`,
+            `direction=${buyVenueId}->${sellVenueId}`,
+            `buyUsdt=${buyState.usdt.toFixed()}`,
+            `sellUsdt=${sellState.usdt.toFixed()}`,
+            `buyBase=${buyState.base.toFixed()}`,
+            `sellBase=${sellState.base.toFixed()}`,
+            `buyBudget=${buyBudget.toFixed()}`,
+            `buyQuote=${buy.quoteSpent.toFixed()}`,
+            `buyFee=${buyFee.toFixed()}`,
+            `sellBase=${sell.baseAmount.toFixed()}`,
+            `sellQuote=${sell.quoteReceived.toFixed()}`,
+            `sellFee=${sellFee.toFixed()}`,
+          ].join(' '),
+        );
       }
       if (buyState.usdt.lt(buyState.minUsdt)) buyState.minUsdt = buyState.usdt;
       if (buyState.base.lt(buyState.minBase)) buyState.minBase = buyState.base;
@@ -614,6 +649,7 @@ function runSplit(input: {
         sellVenueId,
         signalGrossBps,
         executableNetBps: probe.netBps,
+        actualNetBps,
         baseAmount: buy.baseAmount,
         buyQuoteUsd: buy.quoteSpent,
         buyFeeUsd: buyFee,
@@ -945,6 +981,7 @@ function tradeCsvRow(trade: TradePoint): string {
     trade.sellVenueId,
     trade.signalGrossBps.toFixed(6),
     trade.executableNetBps.toFixed(6),
+    trade.actualNetBps.toFixed(6),
     trade.baseAmount.toFixed(10),
     trade.buyQuoteUsd.toFixed(10),
     trade.buyFeeUsd.toFixed(10),
@@ -953,6 +990,24 @@ function tradeCsvRow(trade: TradePoint): string {
     trade.cashFlowUsd.toFixed(10),
     trade.cumulativeCashFlowUsd.toFixed(10),
     trade.equityPnlUsd.toFixed(10),
+  ].join(',');
+}
+
+function terminalCsvRow(split: SplitResult): string {
+  const liquidation = split.liquidation as Record<string, unknown>;
+  return [
+    split.name,
+    'terminal_liquidation',
+    split.endAt,
+    ...Array.from({ length: 11 }, () => ''),
+    String(liquidation.totalBaseBefore),
+    '',
+    String(liquidation.totalFeesUsd),
+    String(liquidation.totalGrossProceedsUsd),
+    '',
+    '',
+    '',
+    liquidation.strategyPnlUsd === null ? 'UNKNOWN' : String(liquidation.strategyPnlUsd),
   ].join(',');
 }
 
@@ -1001,6 +1056,12 @@ function main(): void {
     const list = booksByVenue.get(book.venueId);
     if (list !== undefined) list.push(book);
   }
+  const publicTradesByVenue = new Map<string, Array<(typeof data.trades)[number]>>();
+  for (const venueId of venues) publicTradesByVenue.set(venueId, []);
+  for (const trade of data.trades) {
+    const list = publicTradesByVenue.get(trade.venueId);
+    if (list !== undefined) list.push(trade);
+  }
   const firstAt = allBooks[0]!.fetchedAt;
   const lastAt = allBooks[allBooks.length - 1]!.fetchedAt;
   const cutoffAt = firstAt + Math.floor((lastAt - firstAt) * trainFraction);
@@ -1015,6 +1076,7 @@ function main(): void {
 
   const common = {
     booksByVenue,
+    publicTradesByVenue,
     venues,
     latencyMs,
     maxBookAgeMs,
@@ -1124,69 +1186,15 @@ function main(): void {
   writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   const csvPath = outPath.replace(/\.json$/i, '.csv');
   const header =
-    'split,event,at,buy_book_received_at,sell_book_received_at,buy_book_age_ms,sell_book_age_ms,book_gap_ms,trigger_venue,buy_venue,sell_venue,gross_signal_bps,executable_net_bps,base_amount,buy_quote_usd,buy_fee_usd,sell_quote_usd,sell_fee_usd,cash_flow_usd,cumulative_cash_flow_usd,equity_pnl_usd';
+    'split,event,at,buy_book_received_at,sell_book_received_at,buy_book_age_ms,sell_book_age_ms,book_gap_ms,trigger_venue,buy_venue,sell_venue,gross_signal_bps,executable_net_bps,actual_net_bps,base_amount,buy_quote_usd,buy_fee_usd,sell_quote_usd,sell_fee_usd,cash_flow_usd,cumulative_cash_flow_usd,equity_pnl_usd';
   const rows: string[] = [header];
   for (const trade of curve) rows.push(tradeCsvRow(trade));
-  for (const split of [train, test]) {
-    const liquidation = split.liquidation as Record<string, unknown>;
-    rows.push(
-      [
-        split.name,
-        'terminal_liquidation',
-        split.endAt,
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        String(liquidation.totalBaseBefore),
-        '',
-        String(liquidation.totalFeesUsd),
-        String(liquidation.totalGrossProceedsUsd),
-        '',
-        '',
-        '',
-        liquidation.strategyPnlUsd === null ? 'UNKNOWN' : String(liquidation.strategyPnlUsd),
-      ].join(','),
-    );
-  }
+  for (const split of [train, test]) rows.push(terminalCsvRow(split));
   writeFileSync(csvPath, `${rows.join('\n')}\n`, 'utf8');
   const continuousCsvPath = outPath.replace(/\.json$/i, '.continuous.csv');
   const continuousRows: string[] = [header];
   for (const trade of continuous.trades) continuousRows.push(tradeCsvRow(trade));
-  const continuousLiquidation = continuous.liquidation as Record<string, unknown>;
-  continuousRows.push(
-    [
-      'continuous',
-      'terminal_liquidation',
-      continuous.endAt,
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
-      String(continuousLiquidation.totalBaseBefore),
-      '',
-      '',
-      String(continuousLiquidation.totalGrossProceedsUsd),
-      String(continuousLiquidation.totalFeesUsd),
-      '',
-      '',
-      continuousLiquidation.strategyPnlUsd === null
-        ? 'UNKNOWN'
-        : String(continuousLiquidation.strategyPnlUsd),
-    ].join(','),
-  );
+  continuousRows.push(terminalCsvRow(continuous));
   writeFileSync(continuousCsvPath, `${continuousRows.join('\n')}\n`, 'utf8');
   console.log(
     JSON.stringify({

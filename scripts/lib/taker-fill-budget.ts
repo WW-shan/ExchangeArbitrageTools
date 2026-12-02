@@ -1,0 +1,196 @@
+import { createHash } from 'node:crypto';
+import { Decimal, TEN_THOUSAND } from '@arb/core';
+import type { BookLevel, TickBook } from './tick-backtest.js';
+
+export interface TakerBuyWalk {
+  baseAmount: Decimal;
+  quoteSpent: Decimal;
+  levelsConsumed: number;
+  filled: boolean;
+}
+
+export interface TakerActualExecutionInput {
+  buyQuoteUsd: Decimal;
+  buyFeeUsd: Decimal;
+  sellQuoteUsd: Decimal;
+  sellFeeUsd: Decimal;
+}
+
+export interface VenueTradeLike {
+  availableAt: number;
+  aggressorSide: 'buy' | 'sell';
+}
+
+export interface TakerBookTradeActivity {
+  buyAggressorCount: number;
+  sellAggressorCount: number;
+}
+
+export interface TakerExecutionTradeActivity {
+  buyVenueBuyAggressorCount: number;
+  sellVenueSellAggressorCount: number;
+}
+
+type ExecutionBook = Pick<TickBook, 'venueId' | 'unifiedSymbol' | 'bids' | 'asks'>;
+
+function requireNonNegative(value: Decimal, label: string): void {
+  if (!value.isFinite() || value.lt(0)) {
+    throw new Error(`${label} must be a non-negative finite Decimal`);
+  }
+}
+
+function requirePositive(value: Decimal, label: string): void {
+  if (!value.isFinite() || value.lte(0)) {
+    throw new Error(`${label} must be a positive finite Decimal`);
+  }
+}
+
+/**
+ * Maximum gross quote that can be spent while paying a proportional taker fee
+ * from the same cash balance.
+ */
+export function takerBuyQuoteBudget(cashUsd: Decimal, feeBps: Decimal): Decimal {
+  requireNonNegative(cashUsd, 'cashUsd');
+  requireNonNegative(feeBps, 'feeBps');
+  return cashUsd
+    .mul(TEN_THOUSAND)
+    .div(TEN_THOUSAND.plus(feeBps))
+    .toDecimalPlaces(30, Decimal.ROUND_DOWN);
+}
+
+export function takerFeeUsd(quoteUsd: Decimal, feeBps: Decimal): Decimal {
+  requireNonNegative(quoteUsd, 'quoteUsd');
+  requireNonNegative(feeBps, 'feeBps');
+  return quoteUsd.mul(feeBps).div(TEN_THOUSAND);
+}
+
+export function takerExecutionNetBps(input: TakerActualExecutionInput): Decimal {
+  requirePositive(input.buyQuoteUsd, 'buyQuoteUsd');
+  requireNonNegative(input.buyFeeUsd, 'buyFeeUsd');
+  requireNonNegative(input.sellQuoteUsd, 'sellQuoteUsd');
+  requireNonNegative(input.sellFeeUsd, 'sellFeeUsd');
+  const netQuote = input.sellQuoteUsd
+    .minus(input.sellFeeUsd)
+    .minus(input.buyQuoteUsd)
+    .minus(input.buyFeeUsd);
+  return netQuote.div(input.buyQuoteUsd).mul(TEN_THOUSAND);
+}
+
+export function takerNetPassesThreshold(netBps: Decimal, minNetBps: Decimal): boolean {
+  if (!netBps.isFinite() || !minNetBps.isFinite()) {
+    throw new Error('netBps and minNetBps must be finite');
+  }
+  return netBps.gt(minNetBps);
+}
+
+/**
+ * Walks asks for a base quantity under a hard quote budget. When the budget
+ * cuts through a level, quoteSpent is capped exactly at the remaining budget;
+ * Decimal division must never make the simulated cash debit exceed it by a
+ * rounding ulp.
+ */
+export function walkBuyBaseWithinTakerBudget(
+  asks: readonly BookLevel[],
+  requestedBase: Decimal,
+  maxQuoteUsd: Decimal,
+): TakerBuyWalk {
+  requirePositive(requestedBase, 'requestedBase');
+  requireNonNegative(maxQuoteUsd, 'maxQuoteUsd');
+  let remainingBase = requestedBase;
+  let remainingQuote = maxQuoteUsd;
+  let baseAmount = new Decimal(0);
+  let levelsConsumed = 0;
+  for (const level of asks) {
+    if (remainingBase.lte(0) || remainingQuote.lte(0)) break;
+    let take = remainingBase.lt(level.amount) ? remainingBase : level.amount;
+    let cost = take.mul(level.price);
+    if (cost.gte(remainingQuote)) {
+      cost = remainingQuote;
+      take = cost.div(level.price);
+      if (take.gt(remainingBase)) take = remainingBase;
+    }
+    if (take.lte(0)) break;
+    baseAmount = baseAmount.plus(take);
+    remainingBase = remainingBase.minus(take);
+    remainingQuote = remainingQuote.minus(cost);
+    levelsConsumed += 1;
+  }
+  const quoteSpent = maxQuoteUsd.minus(remainingQuote);
+  return {
+    baseAmount,
+    quoteSpent: quoteSpent.lt(0) ? new Decimal(0) : quoteSpent,
+    levelsConsumed,
+    filled: remainingBase.lte(0),
+  };
+}
+
+function canonicalLevels(levels: readonly BookLevel[]): string {
+  return levels.map((level) => `${level.price.toFixed()}:${level.amount.toFixed()}`).join(',');
+}
+
+/**
+ * Content identity for a displayed L2 snapshot. Timestamps and row ids are
+ * deliberately excluded: a new row that repeats identical depth is not proof
+ * of replenished liquidity.
+ */
+export function takerBookContentFingerprint(book: ExecutionBook): string {
+  const payload = [
+    book.venueId.trim().toLowerCase(),
+    book.unifiedSymbol.trim().toUpperCase(),
+    canonicalLevels(book.bids),
+    canonicalLevels(book.asks),
+  ].join('|');
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+export function takerExecutionOpportunityKey(input: {
+  buyBook: ExecutionBook;
+  sellBook: ExecutionBook;
+}): string {
+  const buyVenue = input.buyBook.venueId.trim().toLowerCase();
+  const sellVenue = input.sellBook.venueId.trim().toLowerCase();
+  return [
+    buyVenue,
+    takerBookContentFingerprint(input.buyBook),
+    sellVenue,
+    takerBookContentFingerprint(input.sellBook),
+  ].join('>');
+}
+
+export function takerTradeActivityAtOrBefore(
+  trades: readonly VenueTradeLike[],
+  at: number,
+): TakerBookTradeActivity {
+  if (!Number.isFinite(at)) throw new Error('activity cutoff must be finite');
+  let buyAggressorCount = 0;
+  let sellAggressorCount = 0;
+  for (const trade of trades) {
+    if (trade.availableAt > at) break;
+    if (trade.aggressorSide === 'buy') buyAggressorCount += 1;
+    else if (trade.aggressorSide === 'sell') sellAggressorCount += 1;
+  }
+  return { buyAggressorCount, sellAggressorCount };
+}
+
+/**
+ * Blocks reuse of an unchanged two-book content pair until at least one new
+ * relevant public trade proves that the displayed market moved. A changed book
+ * content already produces a different key.
+ */
+export function claimTakerExecutionOpportunity(
+  seen: Map<string, TakerExecutionTradeActivity>,
+  key: string,
+  activity: TakerExecutionTradeActivity,
+): boolean {
+  if (!key) throw new Error('execution opportunity key must not be empty');
+  const previous = seen.get(key);
+  if (previous !== undefined) {
+    const hasNewBuySideTrade =
+      activity.buyVenueBuyAggressorCount > previous.buyVenueBuyAggressorCount;
+    const hasNewSellSideTrade =
+      activity.sellVenueSellAggressorCount > previous.sellVenueSellAggressorCount;
+    if (!hasNewBuySideTrade && !hasNewSellSideTrade) return false;
+  }
+  seen.set(key, activity);
+  return true;
+}
