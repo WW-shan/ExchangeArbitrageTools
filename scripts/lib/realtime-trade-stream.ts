@@ -13,7 +13,13 @@ export const TRADE_STREAM_VENUE_ALIASES: Readonly<Record<string, string>> = {
 
 export type TradeEvidenceClass = 'BOTH_SIDES' | 'ONE_SIDE' | 'NONE' | 'UNKNOWN';
 export type TradeStreamMarketState =
-  'STARTING' | 'ACTIVE' | 'MISSING_TRADE_EVIDENCE' | 'UNSUPPORTED' | 'UNKNOWN' | 'STOPPED';
+  | 'STARTING'
+  | 'ACTIVE'
+  | 'ACTIVE_QUIET'
+  | 'MISSING_TRADE_EVIDENCE'
+  | 'UNSUPPORTED'
+  | 'UNKNOWN'
+  | 'STOPPED';
 
 export interface TradeStreamMarket extends PublicTradeMarket {}
 

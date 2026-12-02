@@ -33,6 +33,7 @@
     "capture:ws-ticks": "tsx scripts/capture-ws-ticks.ts",
     "capture:public-trades": "tsx scripts/capture-public-trades.ts",
     "capture:candidate-pool": "tsx scripts/capture-candidate-pool.ts",
+    "capture:two-way": "tsx scripts/capture-two-way-candidates.ts",
     "discover:multivenue": "tsx scripts/discover-multivenue-live.ts",
     "discover:carry": "tsx scripts/discover-perp-spot-live.ts",
     "backtest:transfer-window": "tsx scripts/estimate-transfer-window.ts",
