@@ -255,8 +255,14 @@ describe('cross-market shared-cash portfolio replay', () => {
       minNetBps: D('0'),
     });
     expect(result.train.entryFills).toHaveLength(4);
-    expect(result.train.initialBalances.cashByVenue.gateio!.eq('4.9')).toBe(true);
-    expect(result.train.initialBalances.baseByVenueSymbol.gateio!['AAA/USDT']!.eq('5')).toBe(true);
+    expect(result.train.initialBalances.cashByVenue.gateio!.eq('5')).toBe(true);
+    expect(result.train.initialBalances.baseByVenueSymbol.gateio!['AAA/USDT']!.eq('4.95')).toBe(
+      true,
+    );
+    expect(result.train.entryFills[0]!.grossBaseQty.eq('5')).toBe(true);
+    expect(result.train.entryFills[0]!.buyFeeBaseQty.eq('0.05')).toBe(true);
+    expect(result.train.entryFills[0]!.netBaseQty.eq('4.95')).toBe(true);
+    expect(result.train.entryFills[0]!.feeUsd.eq('0.05')).toBe(true);
     expect(result.train.initialNavUsd!.eq('30')).toBe(true);
     expect(result.train.buyHold.initialNavUsd!.eq('30')).toBe(true);
     expect(result.train.cashConservation.holds).toBe(true);
@@ -419,5 +425,244 @@ describe('cross-market shared-cash portfolio replay', () => {
     expect(csv).toContain('continuous,split_summary');
     expect(csv).toContain('continuous,fill');
     expect(csv).toContain('continuous,terminal_liquidation');
+  });
+
+  it('does not reuse seed liquidity for a later pair at the same displayed price', () => {
+    const venues = ['gateio', 'bitget'];
+    const symbols = ['AAA/USDT'];
+    const result = runCrossMarketPortfolioReplay({
+      books: [
+        book({
+          id: 1,
+          venueId: 'gateio',
+          symbol: 'AAA/USDT',
+          at: 900,
+          bid: '0.99',
+          ask: '1',
+          amount: '5',
+        }),
+        book({
+          id: 2,
+          venueId: 'bitget',
+          symbol: 'AAA/USDT',
+          at: 900,
+          bid: '1.50',
+          ask: '1.60',
+          amount: '5',
+        }),
+        book({
+          id: 3,
+          venueId: 'gateio',
+          symbol: 'AAA/USDT',
+          at: 1_500,
+          bid: '0.99',
+          ask: '1',
+          amount: '5',
+        }),
+        book({
+          id: 4,
+          venueId: 'bitget',
+          symbol: 'AAA/USDT',
+          at: 1_500,
+          bid: '1.50',
+          ask: '1.60',
+          amount: '5',
+        }),
+      ],
+      trades: NO_TRADES,
+      markets: marketsFor(venues, symbols),
+      venues,
+      symbols,
+      startAt: 1_000,
+      cutoffAt: 2_000,
+      endAt: 3_000,
+      maxBookAgeMs: 100_000,
+      latencyMs: 250,
+      feesBps: { gateio: D('0'), bitget: D('0') },
+      initialUsdtByVenue: { gateio: D('10'), bitget: D('10') },
+      initialBaseByVenueSymbol: {},
+      initialBaseBudgetUsd: D('5'),
+      clipQuoteUsd: D('5'),
+      minNetBps: D('0'),
+    });
+
+    expect(result.continuous.entryFills).toHaveLength(2);
+    expect(result.continuous.fills).toHaveLength(0);
+    expect(result.continuous.completeTwoLegFillCount).toBe(0);
+  });
+
+  it('shares consumed ask and bid levels across all pair directions', () => {
+    const venues = ['a', 'b', 'c'];
+    const symbol = 'AAA/USDT';
+    const result = runCrossMarketPortfolioReplay({
+      books: [
+        book({ id: 1, venueId: 'a', symbol, at: 900, bid: '0.99', ask: '1', amount: '1' }),
+        book({ id: 2, venueId: 'b', symbol, at: 900, bid: '1.20', ask: '1.30' }),
+        book({ id: 3, venueId: 'c', symbol, at: 900, bid: '1.50', ask: '1.60' }),
+        book({ id: 4, venueId: 'a', symbol, at: 1_500, bid: '0.99', ask: '1', amount: '1' }),
+        book({ id: 5, venueId: 'b', symbol, at: 1_500, bid: '1.20', ask: '1.30' }),
+        book({ id: 6, venueId: 'c', symbol, at: 1_500, bid: '1.50', ask: '1.60' }),
+        book({ id: 7, venueId: 'a', symbol, at: 3_000, bid: '0.99', ask: '1', amount: '1' }),
+        book({ id: 8, venueId: 'b', symbol, at: 3_000, bid: '1.20', ask: '1.30' }),
+        book({ id: 9, venueId: 'c', symbol, at: 3_000, bid: '1.50', ask: '1.60' }),
+      ],
+      trades: NO_TRADES,
+      markets: marketsFor(venues, [symbol]),
+      venues,
+      symbols: [symbol],
+      startAt: 1_000,
+      cutoffAt: 2_000,
+      endAt: 4_000,
+      maxBookAgeMs: 100_000,
+      latencyMs: 250,
+      feesBps: { a: D('0'), b: D('0'), c: D('0') },
+      initialUsdtByVenue: { a: D('100'), b: D('100'), c: D('100') },
+      initialBaseByVenueSymbol: {
+        a: { [symbol]: D('0') },
+        b: { [symbol]: D('10') },
+        c: { [symbol]: D('10') },
+      },
+      clipQuoteUsd: D('1'),
+      minNetBps: D('0'),
+    });
+
+    expect(result.continuous.fills).toHaveLength(1);
+    expect(result.continuous.completeTwoLegFillCount).toBe(1);
+    expect(result.continuous.fills[0]!.buyVenueId).toBe('a');
+  });
+
+  it('marks cash-truncated fills partial and excludes them from complete counts', () => {
+    const venues = ['gateio', 'bitget'];
+    const symbols = ['AAA/USDT'];
+    const result = runCrossMarketPortfolioReplay({
+      books: [
+        ...flatBooks({ idStart: 1, at: 900, venues, symbols }),
+        book({
+          id: 10,
+          venueId: 'gateio',
+          symbol: 'AAA/USDT',
+          at: 1_500,
+          bid: '0.99',
+          ask: '1',
+          amount: '1000',
+        }),
+        book({
+          id: 11,
+          venueId: 'bitget',
+          symbol: 'AAA/USDT',
+          at: 1_500,
+          bid: '1.20',
+          ask: '1.30',
+          amount: '1000',
+        }),
+      ],
+      trades: NO_TRADES,
+      markets: marketsFor(venues, symbols),
+      venues,
+      symbols,
+      startAt: 1_000,
+      cutoffAt: 2_000,
+      endAt: 3_000,
+      maxBookAgeMs: 100_000,
+      latencyMs: 250,
+      feesBps: { gateio: D('0'), bitget: D('0') },
+      initialUsdtByVenue: { gateio: D('0.01'), bitget: D('100') },
+      initialBaseByVenueSymbol: baseConfig(venues, symbols, {
+        'bitget|AAA/USDT': '10',
+      }),
+      clipQuoteUsd: D('5'),
+      minNetBps: D('0'),
+    });
+
+    expect(result.continuous.fills).toHaveLength(1);
+    const fill = result.continuous.fills[0]!;
+    expect(fill.partial).toBe(true);
+    expect(fill.partialReasons).toContain('buy_cash');
+    expect(result.continuous.completeTwoLegFillCount).toBe(0);
+    expect(result.continuous.directionKeys).toEqual([]);
+    expect(fill.buyQuoteUsd.lt(D('5'))).toBe(true);
+    expect(result.continuous.minimumBalances.cashByVenue.gateio!.gte(0)).toBe(true);
+    expect(result.continuous.minimumBalances.baseByVenueSymbol.bitget![symbols[0]!]!.gte(0)).toBe(
+      true,
+    );
+  });
+
+  it('deducts buy fee from base inventory, sell fee from quote cash, and caps sells at inventory', () => {
+    const venues = ['gateio', 'bitget'];
+    const symbol = 'AAA/USDT';
+    const result = runCrossMarketPortfolioReplay({
+      books: [
+        ...flatBooks({ idStart: 1, at: 900, venues, symbols: [symbol] }),
+        book({
+          id: 10,
+          venueId: 'gateio',
+          symbol,
+          at: 1_500,
+          bid: '0.99',
+          ask: '1',
+          amount: '1000',
+        }),
+        book({
+          id: 11,
+          venueId: 'bitget',
+          symbol,
+          at: 1_500,
+          bid: '1.20',
+          ask: '1.30',
+          amount: '1000',
+        }),
+        ...flatBooks({
+          idStart: 20,
+          at: 3_000,
+          venues,
+          symbols: [symbol],
+          bid: '0.90',
+          ask: '0.91',
+        }),
+      ],
+      trades: NO_TRADES,
+      markets: marketsFor(venues, [symbol]),
+      venues,
+      symbols: [symbol],
+      startAt: 1_000,
+      cutoffAt: 2_000,
+      endAt: 3_000,
+      maxBookAgeMs: 100_000,
+      latencyMs: 250,
+      feesBps: { gateio: D('100'), bitget: D('50') },
+      initialUsdtByVenue: { gateio: D('100'), bitget: D('0') },
+      initialBaseByVenueSymbol: baseConfig(venues, [symbol], {
+        'bitget|AAA/USDT': '2',
+      }),
+      clipQuoteUsd: D('10'),
+      minNetBps: D('0'),
+    });
+
+    expect(result.train.fills).toHaveLength(1);
+    const fill = result.train.fills[0]!;
+    expect(fill.soldQuantity.eq(2)).toBe(true);
+    expect(fill.grossBuyQuantity.gt(fill.soldQuantity)).toBe(true);
+    expect(fill.netBuyQuantity.gte(fill.soldQuantity)).toBe(true);
+    expect(fill.buyQuoteUsd.eq(fill.grossBuyQuantity)).toBe(true);
+    expect(fill.buyFeeUsd.eq(fill.buyQuoteUsd.mul(D('0.01')))).toBe(true);
+    expect(
+      fill.cashFlowUsd.eq(fill.sellQuoteUsd.minus(fill.sellFeeUsd).minus(fill.buyQuoteUsd)),
+    ).toBe(true);
+    expect(fill.actualNetBps.eq(fill.cashFlowUsd.div(fill.buyQuoteUsd).mul(D('10000')))).toBe(true);
+    expect(fill.partialReasons).toContain('sell_inventory');
+    expect(fill.postCashByVenue.gateio!.eq(D('100').minus(fill.buyQuoteUsd))).toBe(true);
+    expect(fill.postBaseByVenueSymbol.gateio![symbol]!.eq(fill.netBuyQuantity)).toBe(true);
+    expect(fill.postBaseByVenueSymbol.bitget![symbol]!.eq(0)).toBe(true);
+    expect(result.train.fees.byVenue.gateio!.tradeBuyFeeUsd.eq(fill.buyFeeUsd)).toBe(true);
+    expect(
+      result.train.fees.buyFeeBaseQuantityByVenueSymbol.gateio![symbol]!.eq(
+        fill.buyFeeBaseQuantity,
+      ),
+    ).toBe(true);
+    expect(result.train.cashConservation.holds).toBe(true);
+    expect(result.feeModel).toMatchObject({
+      feeCurrencyPolicy: 'received_asset',
+      verified: true,
+    });
   });
 });

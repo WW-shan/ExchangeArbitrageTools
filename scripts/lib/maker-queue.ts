@@ -551,6 +551,7 @@ export function parseMarketMetadataBundle(
       unifiedSymbol: symbol,
       priceStep: decimalField(row.priceStep),
       amountStep: decimalField(row.amountStep),
+      baseMultiplier: decimalField(row.baseMultiplier),
       minAmount: decimalField(row.minAmount),
       minNotional: decimalField(row.minNotional),
       feeTakerBps: decimalField(row.feeTakerBps),

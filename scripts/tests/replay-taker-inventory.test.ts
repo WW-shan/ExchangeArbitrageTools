@@ -1,0 +1,933 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, expect, it } from 'vitest';
+
+const SCRIPT = resolve('scripts/replay-taker-inventory.ts');
+const TSX = resolve('node_modules/tsx/dist/cli.mjs');
+
+interface FixtureMarket {
+  venueId: string;
+  exchangeSymbol: string;
+  unifiedSymbol: string;
+  base: string;
+  exchangeBase?: string;
+  baseMultiplier?: string;
+  quote: string;
+  priceStep: string;
+  amountStep: string;
+  minAmount: string;
+  minNotional: string;
+}
+
+interface FixtureBook {
+  id: number;
+  venueId: string;
+  exchangeSymbol: string;
+  unifiedSymbol: string;
+  receivedAt: number;
+  bid: string;
+  ask: string;
+  bidAmount: string;
+  askAmount: string;
+}
+
+function runFixture(input: {
+  markets: FixtureMarket[];
+  books: FixtureBook[];
+  snapshotEndAt: number;
+  cutoffAt: number;
+  maxBookAgeMs?: number;
+  fees?: Readonly<Record<string, string>>;
+  initialUsdt?: string;
+  initialBaseUsd?: string;
+  tradeNotionalUsd?: string;
+  feeCurrencyPolicy?: 'received_asset' | 'unknown';
+}): { payload: Record<string, any>; raw: string; csv: string } {
+  const directory = mkdtempSync(join(tmpdir(), 'replay-taker-regression-'));
+  const dbPath = join(directory, 'ticks.sqlite');
+  const metadataPath = join(directory, 'metadata.json');
+  const outPath = join(directory, 'out.json');
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE tick_books (
+        id INTEGER PRIMARY KEY,
+        venue_id TEXT NOT NULL,
+        exchange_symbol TEXT NOT NULL,
+        unified_symbol TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        exchange_timestamp INTEGER,
+        source TEXT,
+        bids_json TEXT NOT NULL,
+        asks_json TEXT NOT NULL,
+        error TEXT
+      )
+    `);
+    const insert = db.prepare(`
+      INSERT INTO tick_books(
+        id, venue_id, exchange_symbol, unified_symbol, received_at,
+        exchange_timestamp, source, bids_json, asks_json, error
+      ) VALUES (?, ?, ?, ?, ?, ?, 'websocket', ?, ?, NULL)
+    `);
+    for (const book of input.books) {
+      insert.run(
+        book.id,
+        book.venueId,
+        book.exchangeSymbol,
+        book.unifiedSymbol,
+        book.receivedAt,
+        book.receivedAt,
+        JSON.stringify([[book.bid, book.bidAmount]]),
+        JSON.stringify([[book.ask, book.askAmount]]),
+      );
+    }
+    db.close();
+    writeFileSync(metadataPath, `${JSON.stringify({ markets: input.markets })}\n`, 'utf8');
+
+    const venues = [...new Set(input.markets.map((market) => market.venueId))];
+    const symbol = input.markets[0]!.unifiedSymbol;
+    const args = [
+      TSX,
+      SCRIPT,
+      '--db',
+      dbPath,
+      '--trades-db',
+      dbPath,
+      '--venues',
+      venues.join(','),
+      '--symbol',
+      symbol,
+      '--latency-ms',
+      '250',
+      '--max-book-age-ms',
+      String(input.maxBookAgeMs ?? 1_000),
+      '--snapshot-start',
+      '1000',
+      '--snapshot-end',
+      String(input.snapshotEndAt),
+      '--cutoff-at',
+      String(input.cutoffAt),
+      '--initial-usdt',
+      input.initialUsdt ?? '5',
+      '--initial-base-usd',
+      input.initialBaseUsd ?? '5',
+      '--trade-notional-usd',
+      input.tradeNotionalUsd ?? '5',
+      '--min-executable-net-bps',
+      '0',
+      '--fees',
+      venues.map((venueId) => `${venueId}=${input.fees?.[venueId] ?? '0'}`).join(','),
+      '--fee-currency-policy',
+      input.feeCurrencyPolicy ?? 'received_asset',
+      '--depth',
+      '20',
+      '--market-metadata',
+      metadataPath,
+      '--out',
+      outPath,
+    ];
+    const result = spawnSync(process.execPath, args, {
+      cwd: resolve('.'),
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 20_000,
+    });
+    expect(result.status, `${result.stderr}\n${result.stdout}`).toBe(0);
+    const raw = readFileSync(outPath, 'utf8');
+    const csv = readFileSync(outPath.replace(/\.json$/i, '.csv'), 'utf8');
+    return { payload: JSON.parse(raw) as Record<string, any>, raw, csv };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function flatMarket(venueId: string, symbol: string): FixtureMarket {
+  return {
+    venueId,
+    exchangeSymbol: symbol.replace('/', ''),
+    unifiedSymbol: symbol,
+    base: symbol.split('/')[0]!,
+    quote: 'USDT',
+    priceStep: '0.00000000001',
+    amountStep: '1',
+    minAmount: '1',
+    minNotional: '0.000001',
+  };
+}
+
+function fineMarket(venueId: string, symbol: string): FixtureMarket {
+  return {
+    venueId,
+    exchangeSymbol: symbol.replace('/', ''),
+    unifiedSymbol: symbol,
+    base: symbol.split('/')[0]!,
+    quote: 'USDT',
+    priceStep: '0.00000000001',
+    amountStep: '0.001',
+    minAmount: '0.001',
+    minNotional: '0.000001',
+  };
+}
+
+function flatBook(input: {
+  id: number;
+  venueId: string;
+  exchangeSymbol: string;
+  symbol: string;
+  at: number;
+  bid: string;
+  ask: string;
+  bidAmount?: string;
+  askAmount?: string;
+}): FixtureBook {
+  return {
+    id: input.id,
+    venueId: input.venueId,
+    exchangeSymbol: input.exchangeSymbol,
+    unifiedSymbol: input.symbol,
+    receivedAt: input.at,
+    bid: input.bid,
+    ask: input.ask,
+    bidAmount: input.bidAmount ?? '1000000',
+    askAmount: input.askAmount ?? '1000000',
+  };
+}
+
+describe('replay-taker regression boundaries', () => {
+  it('normalizes 1000-style alias books with raw metadata before computing the edge', () => {
+    const symbol = 'PEPE/USDT';
+    const gateio = flatMarket('gateio', symbol);
+    const bitget: FixtureMarket = {
+      venueId: 'bitget',
+      exchangeSymbol: '1000PEPEUSDT',
+      unifiedSymbol: symbol,
+      base: 'PEPE',
+      exchangeBase: '1000PEPE',
+      baseMultiplier: '1000',
+      quote: 'USDT',
+      priceStep: '0.00000001',
+      amountStep: '0.001',
+      minAmount: '0.001',
+      minNotional: '0.000001',
+    };
+    const { payload, raw } = runFixture({
+      markets: [gateio, bitget],
+      books: [
+        flatBook({
+          id: 1,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.0000098',
+          ask: '0.0000099',
+        }),
+        flatBook({
+          id: 2,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.0101',
+          ask: '0.01',
+          bidAmount: '1000',
+          askAmount: '1000',
+        }),
+        flatBook({
+          id: 3,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_500,
+          bid: '0.0000099',
+          ask: '0.00001',
+        }),
+        flatBook({
+          id: 4,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_500,
+          bid: '0.0101',
+          ask: '0.01',
+          bidAmount: '1000',
+          askAmount: '1000',
+        }),
+        flatBook({
+          id: 5,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 2_900,
+          bid: '0.0000099',
+          ask: '0.00001',
+        }),
+        flatBook({
+          id: 6,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 2_900,
+          bid: '0.0101',
+          ask: '0.01',
+          bidAmount: '1000',
+          askAmount: '1000',
+        }),
+      ],
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+    });
+
+    const trades = payload.splits.train.trades as Array<Record<string, unknown>>;
+    expect(trades).toHaveLength(1);
+    expect(Number(trades[0]!.actualNetBps)).toBeGreaterThan(0);
+    expect(Number(trades[0]!.actualNetBps)).toBeLessThan(1_000);
+    expect(raw.includes('NaN')).toBe(false);
+  });
+
+  it('writes null equity and UNKNOWN when a held venue mark is missing at execution', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = flatMarket('gateio', symbol);
+    const bitget = flatMarket('bitget', symbol);
+    const okx = flatMarket('okx', symbol);
+    const { payload, raw } = runFixture({
+      markets: [gateio, bitget, okx],
+      books: [
+        flatBook({
+          id: 1,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 2,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 3,
+          venueId: 'okx',
+          exchangeSymbol: okx.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 4,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 2_500,
+          bid: '0.999',
+          ask: '1.0001',
+        }),
+        flatBook({
+          id: 5,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 2_500,
+          bid: '1.20',
+          ask: '1.30',
+        }),
+      ],
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_900,
+    });
+
+    const trades = payload.splits.train.trades as Array<Record<string, unknown>>;
+    expect(trades).toHaveLength(1);
+    expect(trades[0]!.equityPnlUsd).toBeNull();
+    expect((payload.splits.train.unknown as string[]).join('|')).toContain('unknown_equity_pnl');
+    expect(raw.includes('NaN')).toBe(false);
+  });
+
+  it('returns terminal UNKNOWN instead of rejecting a snapshot whose tail has no fresh books', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = flatMarket('gateio', symbol);
+    const bitget = flatMarket('bitget', symbol);
+    const { payload, raw } = runFixture({
+      markets: [gateio, bitget],
+      books: [
+        flatBook({
+          id: 1,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 2,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 3,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_500,
+          bid: '0.995',
+          ask: '1.005',
+        }),
+        flatBook({
+          id: 4,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_500,
+          bid: '0.995',
+          ask: '1.005',
+        }),
+      ],
+      snapshotEndAt: 10_000,
+      cutoffAt: 5_000,
+      maxBookAgeMs: 1_000,
+    });
+
+    expect(payload.data.snapshotEndAt).toBe(10_000);
+    expect(payload.data.lastAt).toBe(1_500);
+    expect(payload.splits.train.unknown.join('|')).toContain('missing_final_mark:gateio');
+    expect(payload.splits.train.unknown.join('|')).toContain('missing_final_book:gateio');
+    expect(payload.splits.train.liquidation.complete).toBe(false);
+    expect(payload.splits.train.liquidation.strategyPnlUsd).toBeNull();
+    expect(payload.splits.train.liquidation.terminalMarkStatus).toBe('MISSING_OR_STALE');
+    expect(payload.splits.train.finalBeforeLiquidation.gateio).toMatchObject({
+      lastMidPrice: null,
+      baseValueUsd: null,
+      markKnown: false,
+    });
+    expect(raw.includes('NaN')).toBe(false);
+  });
+
+  it('keeps a fixed snapshot start and returns UNKNOWN when the train half has no ticks', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = flatMarket('gateio', symbol);
+    const bitget = flatMarket('bitget', symbol);
+    const { payload, raw } = runFixture({
+      markets: [gateio, bitget],
+      books: [
+        flatBook({
+          id: 1,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 6_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 2,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 6_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+      ],
+      snapshotEndAt: 8_000,
+      cutoffAt: 5_000,
+      maxBookAgeMs: 1_000,
+    });
+
+    expect(payload.splits.train.startAt).toBe(1_000);
+    expect(payload.splits.train.endAt).toBe(5_000);
+    expect(payload.splits.train.triggerCount).toBe(0);
+    expect(payload.splits.train.unknown.join('|')).toContain('missing_initial_book:gateio');
+    expect(payload.splits.train.liquidation.complete).toBe(false);
+    expect(raw.includes('NaN')).toBe(false);
+  });
+
+  it('keeps the registered train start while using the first fresh tick for initial inventory', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = flatMarket('gateio', symbol);
+    const bitget = flatMarket('bitget', symbol);
+    const { payload } = runFixture({
+      markets: [gateio, bitget],
+      books: [
+        flatBook({
+          id: 1,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_200,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 2,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_200,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 3,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_500,
+          bid: '0.995',
+          ask: '1.005',
+        }),
+        flatBook({
+          id: 4,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_500,
+          bid: '0.995',
+          ask: '1.005',
+        }),
+      ],
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+      maxBookAgeMs: 1_000,
+    });
+
+    expect(payload.splits.train.startAt).toBe(1_000);
+    expect(payload.splits.train.endAt).toBe(2_000);
+    expect(payload.splits.train.initial.gateio.buildBookReceivedAt).toBe(1_200);
+    expect(payload.splits.train.unknown.join('|')).not.toContain('missing_initial_book');
+  });
+
+  it('verifies ordinary-spot fees for non-zero rates and deducts the seed buy fee from base only', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = fineMarket('gateio', symbol);
+    const bitget = fineMarket('bitget', symbol);
+    const { payload, raw, csv } = runFixture({
+      markets: [gateio, bitget],
+      books: [
+        flatBook({
+          id: 1,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 2,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 3,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 2_900,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 4,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 2_900,
+          bid: '0.99',
+          ask: '1',
+        }),
+      ],
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+      fees: { gateio: '100', bitget: '100' },
+    });
+
+    expect(payload.feeModel).toMatchObject({
+      feeCurrencyPolicy: 'received_asset',
+      accounting: 'base_buy_fee_plus_quote_sell_fee',
+      buyFeeCurrency: 'base',
+      sellFeeCurrency: 'quote',
+      verified: true,
+      strictEligible: true,
+    });
+    expect(payload.strict.checks.feeCurrencyVerified).toBe(true);
+    expect(payload.splits.train.initial.gateio).toMatchObject({
+      buildGrossBaseQty: '5',
+      buildBuyFeeBaseQty: '0.05',
+      buildNetBaseQty: '4.95',
+      buildQuoteSpentUsd: 5,
+      buildFeeValueUsd: 0.05,
+      usdtUsd: 5,
+      baseQty: '4.95',
+    });
+    expect(payload.splits.train.fees.byVenue.gateio).toMatchObject({
+      seedBuyFeeUsd: 0.05,
+      seedBuyFeeBaseQty: '0.05',
+      buyFeeUsd: 0.05,
+      liquidationFeeUsd: 0.049005,
+    });
+    expect(payload.splits.train.liquidation.totalGrossProceedsUsd).toBe(9.801);
+    expect(payload.splits.train.liquidation.totalFeesUsd).toBe(0.09801);
+    expect(payload.splits.train.cashConservation.balanced).toBe(true);
+    expect(raw.includes('NaN')).toBe(false);
+    const csvLines = csv.trim().split(/\r?\n/);
+    const csvColumnCount = csvLines[0]!.split(',').length;
+    expect(csvLines.every((line) => line.split(',').length === csvColumnCount)).toBe(true);
+  });
+
+  it('builds a sellable Gate seed with amountStep=1 after deducting a base buy fee', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = flatMarket('gateio', symbol);
+    const bitget = fineMarket('bitget', symbol);
+    const books = [
+      flatBook({
+        id: 1,
+        venueId: 'gateio',
+        exchangeSymbol: gateio.exchangeSymbol,
+        symbol,
+        at: 1_000,
+        bid: '0.049',
+        ask: '0.0505',
+      }),
+      flatBook({
+        id: 2,
+        venueId: 'bitget',
+        exchangeSymbol: bitget.exchangeSymbol,
+        symbol,
+        at: 1_000,
+        bid: '0.0495',
+        ask: '0.05',
+      }),
+      flatBook({
+        id: 3,
+        venueId: 'gateio',
+        exchangeSymbol: gateio.exchangeSymbol,
+        symbol,
+        at: 1_900,
+        bid: '0.049',
+        ask: '0.0505',
+      }),
+      flatBook({
+        id: 4,
+        venueId: 'bitget',
+        exchangeSymbol: bitget.exchangeSymbol,
+        symbol,
+        at: 1_900,
+        bid: '0.0495',
+        ask: '0.05',
+      }),
+      flatBook({
+        id: 5,
+        venueId: 'gateio',
+        exchangeSymbol: gateio.exchangeSymbol,
+        symbol,
+        at: 2_900,
+        bid: '0.049',
+        ask: '0.0505',
+      }),
+      flatBook({
+        id: 6,
+        venueId: 'bitget',
+        exchangeSymbol: bitget.exchangeSymbol,
+        symbol,
+        at: 2_900,
+        bid: '0.0495',
+        ask: '0.05',
+      }),
+    ];
+    const { payload, raw, csv } = runFixture({
+      markets: [gateio, bitget],
+      books,
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+      fees: { gateio: '100', bitget: '100' },
+    });
+
+    expect(payload.splits.train.initial.gateio).toMatchObject({
+      startingCashUsd: 10.05,
+      availableSeedCashUsd: 10,
+      buildActualSeedSpendUsd: 5.05,
+      buildGrossBaseQty: '100',
+      buildBuyFeeBaseQty: '1',
+      buildNetBaseQty: '99',
+      buildSellableBaseQty: '99',
+      buildUnsellableBaseQty: '0',
+      buildQuoteSpentUsd: 5.05,
+      buildBudgetDifferenceUsd: 0.05,
+      buildBudgetOverrunUsd: 0.05,
+      buildInitialSellNetQuoteUsd: 4.80249,
+      seedPartial: false,
+      baseQty: '99',
+      usdtUsd: 5,
+    });
+    expect(payload.splits.train.initial.bitget).toMatchObject({
+      startingCashUsd: 10,
+      buildActualSeedSpendUsd: 5,
+      buildGrossBaseQty: '100',
+      buildNetBaseQty: '99',
+      buildSellableBaseQty: '99',
+      buildQuoteSpentUsd: 5,
+      baseQty: '99',
+      usdtUsd: 5,
+    });
+    expect(payload.splits.train.unknown.join('|')).not.toContain('initial_inventory');
+    expect(payload.splits.train.unknown.join('|')).not.toContain('insufficient_initial');
+    expect(payload.splits.train.liquidation.complete).toBe(true);
+    expect(payload.splits.train.liquidation.strategyPnlUsd).not.toBeNull();
+    expect(payload.splits.train.initialNavUsd).toBe(20.05);
+    expect(payload.splits.train.cashConservation).toMatchObject({
+      startingCashUsd: '20.05',
+      actualSeedSpendUsd: '10.05',
+      cashAfterInitialBuildUsd: '10',
+      initialNavUsd: '20.05',
+    });
+    expect(payload.splits.train.buyHold.venues.gateio).toMatchObject({
+      initialCashUsd: 5,
+      initialBaseQty: '99',
+      actualSeedSpendUsd: 5.05,
+      seedBudgetUsd: 5,
+    });
+    expect(payload.initialBalances).toMatchObject({
+      seedBudgetIsActualInvestment: false,
+      actualInitialNavBySplit: {
+        train: 20.05,
+        continuous: 20.05,
+      },
+      actualSeedSpendBySplit: {
+        train: 10.05,
+        continuous: 10.05,
+      },
+    });
+    expect(payload.combined.continuousInitialNavUsd).toBe(20.05);
+    const csvLines = csv.trim().split(/\r?\n/);
+    const header = csvLines[0]!.split(',');
+    const terminalColumns = csvLines
+      .find(
+        (line) => line.split(',')[0] === 'train' && line.split(',')[1] === 'terminal_liquidation',
+      )!
+      .split(',');
+    expect(Number(terminalColumns[header.indexOf('initial_nav_usd')])).toBe(20.05);
+    expect(Number(terminalColumns[header.indexOf('buyhold_liquidation_pnl_usd')])).toBe(
+      payload.splits.train.buyHold.liquidationPnlUsd,
+    );
+    expect(raw.includes('NaN')).toBe(false);
+  });
+
+  it('uses actual seed spend for NAV when initial depth only partially fills the budget', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = flatMarket('gateio', symbol);
+    const bitget = fineMarket('bitget', symbol);
+    const { payload, raw } = runFixture({
+      markets: [gateio, bitget],
+      books: [
+        flatBook({
+          id: 1,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.049',
+          ask: '0.0505',
+          askAmount: '80',
+        }),
+        flatBook({
+          id: 2,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.0495',
+          ask: '0.05',
+        }),
+        flatBook({
+          id: 3,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_900,
+          bid: '0.049',
+          ask: '0.0505',
+          askAmount: '80',
+        }),
+        flatBook({
+          id: 4,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_900,
+          bid: '0.0495',
+          ask: '0.05',
+        }),
+        flatBook({
+          id: 5,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 2_900,
+          bid: '0.049',
+          ask: '0.0505',
+        }),
+        flatBook({
+          id: 6,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 2_900,
+          bid: '0.0495',
+          ask: '0.05',
+        }),
+      ],
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+      fees: { gateio: '100', bitget: '100' },
+    });
+
+    expect(payload.splits.train.initial.gateio).toMatchObject({
+      startingCashUsd: 9.04,
+      buildActualSeedSpendUsd: 4.04,
+      buildTargetBudgetUsd: 5,
+      buildBudgetDifferenceUsd: -0.96,
+      buildGrossBaseQty: '80',
+      buildNetBaseQty: '79.2',
+      buildSellableBaseQty: '79',
+      buildUnsellableBaseQty: '0.2',
+      seedPartial: true,
+      usdtUsd: 5,
+      baseQty: '79.2',
+    });
+    expect(payload.splits.train.initial.gateio.seedPartialReasons).toContain('budget_underfill');
+    expect(payload.splits.train.initial.gateio.seedPartialReasons).toContain('buy_depth');
+    expect(payload.splits.train.initialNavUsd).toBe(19.04);
+    expect(payload.splits.train.cashConservation).toMatchObject({
+      startingCashUsd: '19.04',
+      actualSeedSpendUsd: '9.04',
+      cashAfterInitialBuildUsd: '10',
+      initialNavUsd: '19.04',
+      balanced: true,
+    });
+    expect(payload.splits.train.buyHold.venues.gateio).toMatchObject({
+      initialCashUsd: 5,
+      initialBaseQty: '79.2',
+      actualSeedSpendUsd: 4.04,
+      seedBudgetUsd: 5,
+    });
+    expect(payload.splits.train.unknown).toContain('residual_liquidation_rounding:gateio');
+    expect(payload.splits.train.liquidation.residualBaseQty).toBe('0.2');
+    expect(payload.splits.train.liquidation.complete).toBe(false);
+    expect(payload.initialBalances.actualInitialNavBySplit.train).toBe(19.04);
+    expect(payload.initialBalances.actualSeedSpendBySplit.train).toBe(9.04);
+    expect(payload.combined.continuousInitialNavUsd).toBe(19.04);
+    expect(raw.includes('NaN')).toBe(false);
+  });
+
+  it('uses different buy fees and the sell venue post-fee inventory to cap the sold quantity', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = fineMarket('gateio', symbol);
+    const bitget = fineMarket('bitget', symbol);
+    const { payload } = runFixture({
+      markets: [gateio, bitget],
+      books: [
+        flatBook({
+          id: 1,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 2,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_000,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 3,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 1_500,
+          bid: '0.99',
+          ask: '0.999',
+        }),
+        flatBook({
+          id: 4,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 1_500,
+          bid: '1.10',
+          ask: '1.20',
+        }),
+        flatBook({
+          id: 5,
+          venueId: 'gateio',
+          exchangeSymbol: gateio.exchangeSymbol,
+          symbol,
+          at: 2_900,
+          bid: '0.99',
+          ask: '1',
+        }),
+        flatBook({
+          id: 6,
+          venueId: 'bitget',
+          exchangeSymbol: bitget.exchangeSymbol,
+          symbol,
+          at: 2_900,
+          bid: '0.99',
+          ask: '1',
+        }),
+      ],
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+      fees: { gateio: '100', bitget: '0' },
+      initialUsdt: '5',
+      initialBaseUsd: '1',
+      tradeNotionalUsd: '2',
+    });
+
+    expect(payload.splits.train.initial.gateio.baseQty).toBe('0.99');
+    expect(payload.splits.train.initial.bitget.baseQty).toBe('1');
+    const trades = payload.splits.train.trades as Array<Record<string, any>>;
+    expect(trades).toHaveLength(1);
+    const trade = trades[0]!;
+    expect(Number(trade.soldBaseAmount)).toBe(1);
+    expect(Number(trade.grossBuyBaseAmount)).toBe(1.011);
+    expect(Number(trade.buyFeeBaseAmount)).toBe(0.01011);
+    expect(Number(trade.netBuyBaseAmount)).toBe(1.00089);
+    expect(Number(trade.buyQuoteUsd)).toBe(1.009989);
+    expect(Number(trade.buyFeeUsd)).toBe(0.01009989);
+    expect(Number(trade.sellQuoteUsd)).toBe(1.1);
+    expect(Number(trade.sellFeeUsd)).toBe(0);
+    expect(Number(trade.cashFlowUsd)).toBe(0.090011);
+    expect(trade.partial).toBe(true);
+    expect(trade.partialReasons).toContain('sell_inventory');
+    expect(Number(trade.actualNetBps)).toBeCloseTo((0.090011 / 1.009989) * 10_000, 6);
+    expect(payload.splits.train.fees.byVenue.gateio.tradeBuyFeeUsd).toBe(0.01009989);
+    expect(payload.splits.train.fees.byVenue.bitget.sellFeeUsd).toBe(0);
+    expect(payload.feeModel.verified).toBe(true);
+    expect(payload.strict.checks.feeCurrencyVerified).toBe(true);
+  });
+});

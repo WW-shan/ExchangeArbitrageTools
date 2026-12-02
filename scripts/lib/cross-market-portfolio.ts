@@ -1,6 +1,5 @@
 import {
   Decimal,
-  TEN_THOUSAND,
   canonicalMarketForEvaluation,
   normalizeBookForMarket,
   type MarketMetadata,
@@ -8,24 +7,26 @@ import {
 import { makerMarketKey, type MakerQueueBook, type MakerQueueTrade } from './maker-queue.js';
 import {
   buildTakerNetValueCurve,
-  commonTakerOrderConstraint,
   fitTakerQuantity,
   liquidateTakerTerminalInventory,
   requireTakerOrderConstraint,
   type TakerOrderConstraint,
 } from './taker-replay-audit.js';
-import { latestBookAtOrBefore, walkBuyAsks, walkSellBids, type TickBook } from './tick-backtest.js';
 import {
-  claimTakerExecutionOpportunity,
-  takerBuyQuoteBudget,
-  takerExecutionNetBps,
-  takerExecutionOpportunityKey,
-  takerNetPassesThreshold,
-  takerTradeActivityAtOrBefore,
-  takerTradeVolumeAtOrBefore,
-  walkBuyBaseWithinTakerBudget,
-  type TakerExecutionTradeActivity,
-} from './taker-fill-budget.js';
+  latestBookAtOrBefore,
+  walkBuyAsks,
+  type BookLevel,
+  type TickBook,
+} from './tick-backtest.js';
+import { takerNetPassesThreshold, walkBuyBaseWithinTakerBudget } from './taker-fill-budget.js';
+import {
+  buildOrdinarySpotFeeModelPayload,
+  ordinarySpotBuyAccounting,
+  planOrdinarySpotMatchedFill,
+  verifyOrdinarySpotReceivedAssetFeeModel,
+  type OrdinarySpotFeeModelPayload,
+  type SpotFeeCurrencyPolicy,
+} from './spot-fee-model.js';
 
 export const CROSS_MARKET_MIN_COMPLETE_TWO_LEG_FILLS = 50;
 export const CROSS_MARKET_MIN_SPLIT_DURATION_MS = 30 * 60 * 1_000;
@@ -44,6 +45,7 @@ export interface CrossMarketPortfolioInput {
   maxBookAgeMs: number;
   latencyMs?: number;
   feesBps: Readonly<Record<string, Decimal>>;
+  feeCurrencyPolicy?: SpotFeeCurrencyPolicy;
   initialUsdtByVenue: Readonly<Record<string, Decimal>>;
   initialBaseByVenueSymbol: Readonly<Record<string, Readonly<Record<string, Decimal>>>>;
   initialBaseBudgetUsd?: Decimal;
@@ -65,6 +67,12 @@ export interface CrossMarketFill {
   buyVenueId: string;
   sellVenueId: string;
   quantity: Decimal;
+  soldQuantity: Decimal;
+  grossBuyQuantity: Decimal;
+  buyFeeBaseQuantity: Decimal;
+  netBuyQuantity: Decimal;
+  buyFeeBps: Decimal;
+  sellFeeBps: Decimal;
   buyQuoteUsd: Decimal;
   buyFeeUsd: Decimal;
   sellQuoteUsd: Decimal;
@@ -80,6 +88,8 @@ export interface CrossMarketFill {
   bookGapMs: number;
   buyLevelsConsumed: number;
   sellLevelsConsumed: number;
+  partial: boolean;
+  partialReasons: string[];
   postCashByVenue: Record<string, Decimal>;
   postBaseByVenueSymbol: Record<string, Record<string, Decimal>>;
 }
@@ -150,6 +160,10 @@ export interface CrossMarketSplitReport {
     symbol: string;
     requestedQuoteUsd: Decimal;
     baseQty: Decimal;
+    grossBaseQty: Decimal;
+    buyFeeBaseQty: Decimal;
+    netBaseQty: Decimal;
+    feeBps: Decimal;
     quoteSpentUsd: Decimal;
     feeUsd: Decimal;
     cashAfterUsd: Decimal;
@@ -158,6 +172,20 @@ export interface CrossMarketSplitReport {
   finalBeforeLiquidation: CrossMarketBalances;
   minimumBalances: CrossMarketBalances;
   finalBalances: CrossMarketBalances;
+  fees: {
+    byVenue: Record<
+      string,
+      {
+        seedBuyFeeUsd: Decimal;
+        tradeBuyFeeUsd: Decimal;
+        sellFeeUsd: Decimal;
+        liquidationFeeUsd: Decimal;
+        totalFeeUsd: Decimal;
+      }
+    >;
+    buyFeeBaseQuantityByVenueSymbol: Record<string, Record<string, Decimal>>;
+    totalFeeUsd: Decimal;
+  };
   initialNavUsd: Decimal | null;
   finalCashUsd: Decimal;
   liquidation: {
@@ -212,6 +240,7 @@ export interface CrossMarketStrictChecks {
   continuousCashConservation: boolean;
   nonNegativeBalances: boolean;
   frozenParametersReused: boolean;
+  feeCurrencyVerified: boolean;
 }
 
 export interface CrossMarketPortfolioResult {
@@ -248,6 +277,7 @@ export interface CrossMarketPortfolioResult {
     checks: CrossMarketStrictChecks;
     reasons: string[];
   };
+  feeModel: OrdinarySpotFeeModelPayload;
   unknown: string[];
 }
 
@@ -271,6 +301,12 @@ interface CandidateFill {
   buyBook: PreparedBook;
   sellBook: PreparedBook;
   quantity: Decimal;
+  soldQuantity: Decimal;
+  grossBuyQuantity: Decimal;
+  buyFeeBaseQuantity: Decimal;
+  netBuyQuantity: Decimal;
+  buyFeeBps: Decimal;
+  sellFeeBps: Decimal;
   buyQuoteUsd: Decimal;
   buyFeeUsd: Decimal;
   sellQuoteUsd: Decimal;
@@ -281,8 +317,10 @@ interface CandidateFill {
   executionAt: number;
   buyLevelsConsumed: number;
   sellLevelsConsumed: number;
-  opportunityKey: string;
-  activity: TakerExecutionTradeActivity;
+  buyConsumedByPrice: Map<string, Decimal>;
+  sellConsumedByPrice: Map<string, Decimal>;
+  partial: boolean;
+  partialReasons: string[];
 }
 
 interface MutableVenueState {
@@ -472,21 +510,6 @@ function buildBooksByKey(
   return result;
 }
 
-function buildTradesByKey(
-  trades: readonly MakerQueueTrade[],
-  venues: readonly string[],
-  symbols: readonly string[],
-): Map<string, MakerQueueTrade[]> {
-  const result = new Map<string, MakerQueueTrade[]>();
-  for (const venueId of venues)
-    for (const symbol of symbols) result.set(keyFor(venueId, symbol), []);
-  for (const trade of trades) result.get(keyFor(trade.venueId, trade.symbol))?.push(trade);
-  for (const list of result.values()) {
-    list.sort((left, right) => left.availableAt - right.availableAt || left.id - right.id);
-  }
-  return result;
-}
-
 function initialStates(
   venues: readonly string[],
   symbols: readonly string[],
@@ -494,6 +517,7 @@ function initialStates(
   markets: ReadonlyMap<string, PreparedMarket>,
   booksByKey: ReadonlyMap<string, readonly PreparedBook[]>,
   startAt: number,
+  sideConsumption: Map<string, Decimal>,
 ): {
   states: Map<string, MutableVenueState>;
   entryFills: CrossMarketSplitReport['entryFills'];
@@ -533,12 +557,12 @@ function initialStates(
         throw new Error(`missing fresh initial book: ${venueId} ${symbol}`);
       const market = markets.get(keyFor(venueId, symbol));
       if (market === undefined) throw new Error(`missing initial market: ${venueId} ${symbol}`);
+      if (state.cashUsd.lt(budget)) {
+        throw new Error(`insufficient shared initial cash: ${venueId} ${symbol}`);
+      }
       const available = walkBuyAsks(book.asks, budget);
       if (!available.filled)
         throw new Error(`insufficient initial buy depth: ${venueId} ${symbol}`);
-      const spendable = takerBuyQuoteBudget(state.cashUsd, market.feeBps);
-      if (spendable.lt(budget))
-        throw new Error(`insufficient shared initial cash: ${venueId} ${symbol}`);
       const quantity = fitTakerQuantity(
         available.baseAmount,
         available.baseAmount,
@@ -547,21 +571,37 @@ function initialStates(
       );
       if (quantity === null)
         throw new Error(`initial buy below order constraints: ${venueId} ${symbol}`);
-      const buy = walkBuyBaseWithinTakerBudget(book.asks, quantity, spendable);
+      const buy = walkBuyBaseWithinTakerBudget(book.asks, quantity, budget);
       if (!buy.filled || buy.baseAmount.lt(quantity))
         throw new Error(`incomplete initial buy after rounding: ${venueId} ${symbol}`);
-      const fee = buy.quoteSpent.mul(market.feeBps).div(TEN_THOUSAND);
-      state.cashUsd = state.cashUsd.minus(buy.quoteSpent).minus(fee);
-      state.baseBySymbol.set(symbol, buy.baseAmount);
+      const buyAccounting = ordinarySpotBuyAccounting({
+        grossBaseQty: buy.baseAmount,
+        quoteSpentUsd: buy.quoteSpent,
+        feeBps: market.feeBps,
+      });
+      recordSideConsumption({
+        ledger: sideConsumption,
+        venueId,
+        symbol,
+        side: 'asks',
+        levels: book.asks,
+        consumedByPrice: allocateAskConsumption(book.asks, buy.baseAmount, buy.quoteSpent),
+      });
+      state.cashUsd = state.cashUsd.minus(buy.quoteSpent);
+      state.baseBySymbol.set(symbol, buyAccounting.netBaseQty);
       state.minCashUsd = Decimal.min(state.minCashUsd, state.cashUsd);
-      state.minBaseBySymbol.set(symbol, buy.baseAmount);
+      state.minBaseBySymbol.set(symbol, buyAccounting.netBaseQty);
       entryFills.push({
         venueId,
         symbol,
         requestedQuoteUsd: budget,
-        baseQty: buy.baseAmount,
+        baseQty: buyAccounting.netBaseQty,
+        grossBaseQty: buyAccounting.grossBaseQty,
+        buyFeeBaseQty: buyAccounting.buyFeeBaseQty,
+        netBaseQty: buyAccounting.netBaseQty,
+        feeBps: market.feeBps,
         quoteSpentUsd: buy.quoteSpent,
-        feeUsd: fee,
+        feeUsd: buyAccounting.buyFeeValueUsd,
         cashAfterUsd: state.cashUsd,
         bookAt: book.fetchedAt,
       });
@@ -660,35 +700,90 @@ function bookFresh(book: PreparedBook, at: number, maxBookAgeMs: number): boolea
   return at >= book.fetchedAt && at - book.fetchedAt <= maxBookAgeMs;
 }
 
-function activityForCandidate(input: {
-  buyBook: PreparedBook;
-  sellBook: PreparedBook;
-  quantity: Decimal;
-  at: number;
-  tradesByKey: ReadonlyMap<string, readonly MakerQueueTrade[]>;
-}): { opportunityKey: string; activity: TakerExecutionTradeActivity } {
-  const buyTrades =
-    input.tradesByKey.get(keyFor(input.buyBook.venueId, input.buyBook.unifiedSymbol)) ?? [];
-  const sellTrades =
-    input.tradesByKey.get(keyFor(input.sellBook.venueId, input.sellBook.unifiedSymbol)) ?? [];
-  const buyActivity = takerTradeActivityAtOrBefore(buyTrades, input.at);
-  const sellActivity = takerTradeActivityAtOrBefore(sellTrades, input.at);
-  const buyVolume = takerTradeVolumeAtOrBefore(buyTrades, input.at).buyAggressorBaseQty;
-  const sellVolume = takerTradeVolumeAtOrBefore(sellTrades, input.at).sellAggressorBaseQty;
-  return {
-    opportunityKey: takerExecutionOpportunityKey({
-      buyBook: input.buyBook,
-      sellBook: input.sellBook,
-    }),
-    activity: {
-      buyVenueBuyAggressorCount: buyActivity.buyAggressorCount,
-      sellVenueSellAggressorCount: sellActivity.sellAggressorCount,
-      buyVenueBuyAggressorBaseQty: buyVolume,
-      sellVenueSellAggressorBaseQty: sellVolume,
-      requiredBuyVenueBuyBaseQty: input.quantity,
-      requiredSellVenueSellBaseQty: input.quantity,
-    },
-  };
+type BookSide = 'asks' | 'bids';
+
+function sideLevelKey(venueId: string, symbol: string, side: BookSide, price: Decimal): string {
+  return `${venueId.toLowerCase()}|${symbol.toUpperCase()}|${side}|${price.toFixed()}`;
+}
+
+function allocateAskConsumption(
+  asks: readonly BookLevel[],
+  requestedBase: Decimal,
+  maxQuote: Decimal,
+): Map<string, Decimal> {
+  const result = new Map<string, Decimal>();
+  let remainingBase = requestedBase;
+  let remainingQuote = maxQuote;
+  for (const level of asks) {
+    if (remainingBase.lte(0) || remainingQuote.lte(0)) break;
+    let take = Decimal.min(remainingBase, level.amount);
+    let cost = take.mul(level.price);
+    if (cost.gte(remainingQuote)) {
+      cost = remainingQuote;
+      take = cost.div(level.price);
+      if (take.gt(remainingBase)) take = remainingBase;
+    }
+    if (take.lte(0)) break;
+    const price = level.price.toFixed();
+    result.set(price, (result.get(price) ?? new Decimal(0)).plus(take));
+    remainingBase = remainingBase.minus(take);
+    remainingQuote = remainingQuote.minus(cost);
+  }
+  return result;
+}
+
+function allocateBidConsumption(
+  bids: readonly BookLevel[],
+  requestedBase: Decimal,
+): Map<string, Decimal> {
+  const result = new Map<string, Decimal>();
+  let remaining = requestedBase;
+  for (const level of bids) {
+    if (remaining.lte(0)) break;
+    const take = Decimal.min(remaining, level.amount);
+    if (take.lte(0)) break;
+    const price = level.price.toFixed();
+    result.set(price, (result.get(price) ?? new Decimal(0)).plus(take));
+    remaining = remaining.minus(take);
+  }
+  return result;
+}
+
+function sideHasAvailableDepth(input: {
+  ledger: ReadonlyMap<string, Decimal>;
+  venueId: string;
+  symbol: string;
+  side: BookSide;
+  levels: readonly BookLevel[];
+  requiredByPrice: ReadonlyMap<string, Decimal>;
+}): boolean {
+  for (const [price, required] of input.requiredByPrice) {
+    const level = input.levels.find((entry) => entry.price.toFixed() === price);
+    if (level === undefined) return false;
+    const highWater = input.ledger.get(
+      sideLevelKey(input.venueId, input.symbol, input.side, level.price),
+    );
+    const fresh = level.amount.minus(highWater ?? new Decimal(0));
+    if (fresh.lt(required)) return false;
+  }
+  return true;
+}
+
+function recordSideConsumption(input: {
+  ledger: Map<string, Decimal>;
+  venueId: string;
+  symbol: string;
+  side: BookSide;
+  levels: readonly BookLevel[];
+  consumedByPrice: ReadonlyMap<string, Decimal>;
+}): void {
+  for (const price of input.consumedByPrice.keys()) {
+    const level = input.levels.find((entry) => entry.price.toFixed() === price);
+    if (level === undefined) continue;
+    const key = sideLevelKey(input.venueId, input.symbol, input.side, level.price);
+    const previous = input.ledger.get(key);
+    if (previous === undefined || level.amount.gt(previous)) input.ledger.set(key, level.amount);
+  }
 }
 
 function candidateForDirection(input: {
@@ -705,86 +800,56 @@ function candidateForDirection(input: {
   sellInventoryQty: Decimal;
   clipQuoteUsd: Decimal;
   at: number;
-  tradesByKey: ReadonlyMap<string, readonly MakerQueueTrade[]>;
 }): CandidateFill | null {
   if (input.buyBook.bids.length === 0 || input.buyBook.asks.length === 0) return null;
   if (input.sellBook.bids.length === 0 || input.sellBook.asks.length === 0) return null;
   if (input.buyCashUsd.lte(0) || input.sellInventoryQty.lte(0)) return null;
   if (input.sellBook.bids[0]!.price.lte(input.buyBook.asks[0]!.price)) return null;
 
-  const spendable = takerBuyQuoteBudget(input.buyCashUsd, input.buyFeeBps);
-  const buyBudget = spendable.lt(input.clipQuoteUsd) ? spendable : input.clipQuoteUsd;
-  if (buyBudget.lte(0)) return null;
-
-  const maxBuy = walkBuyAsks(input.buyBook.asks, buyBudget);
-  if (maxBuy.baseAmount.lte(0)) return null;
-  const maxSell = walkSellBids(input.sellBook.bids, input.sellInventoryQty);
-  if (maxSell.baseAmount.lte(0)) return null;
-
-  const targetBase = Decimal.min(maxBuy.baseAmount, maxSell.baseAmount);
-  if (targetBase.lte(0)) return null;
-  const commonConstraint = commonTakerOrderConstraint(input.buyConstraint, input.sellConstraint);
-  const quantity = fitTakerQuantity(
-    targetBase,
-    targetBase,
-    commonConstraint,
-    input.buyBook.asks[0]!.price,
-  );
-  if (quantity === null) return null;
-  if (
-    commonConstraint.minNotional !== null &&
-    quantity.mul(input.sellBook.bids[0]!.price).lt(commonConstraint.minNotional)
-  ) {
-    return null;
-  }
-
-  const buy = walkBuyBaseWithinTakerBudget(input.buyBook.asks, quantity, buyBudget);
-  const sell = walkSellBids(input.sellBook.bids, quantity);
-  if (
-    !buy.baseAmount.eq(quantity) ||
-    !sell.baseAmount.eq(quantity) ||
-    !buy.filled ||
-    !sell.filled
-  ) {
-    return null;
-  }
-  const buyFee = buy.quoteSpent.mul(input.buyFeeBps).div(TEN_THOUSAND);
-  const sellFee = sell.quoteReceived.mul(input.sellFeeBps).div(TEN_THOUSAND);
-  if (buy.quoteSpent.plus(buyFee).gt(input.buyCashUsd)) return null;
-  if (sell.baseAmount.gt(input.sellInventoryQty)) return null;
-  const cashFlow = sell.quoteReceived.minus(sellFee).minus(buy.quoteSpent).minus(buyFee);
-  const actualNetBps = takerExecutionNetBps({
-    buyQuoteUsd: buy.quoteSpent,
-    buyFeeUsd: buyFee,
-    sellQuoteUsd: sell.quoteReceived,
-    sellFeeUsd: sellFee,
+  const planned = planOrdinarySpotMatchedFill({
+    buyAsks: input.buyBook.asks,
+    sellBids: input.sellBook.bids,
+    buyConstraint: input.buyConstraint,
+    sellConstraint: input.sellConstraint,
+    buyFeeBps: input.buyFeeBps,
+    sellFeeBps: input.sellFeeBps,
+    buyCashUsd: input.buyCashUsd,
+    sellInventoryBase: input.sellInventoryQty,
+    clipQuoteUsd: input.clipQuoteUsd,
   });
-  const execution = activityForCandidate({
-    buyBook: input.buyBook,
-    sellBook: input.sellBook,
-    quantity,
-    at: input.at,
-    tradesByKey: input.tradesByKey,
-  });
+  if (!planned.ok) return null;
+  const fill = planned.fill;
   return {
     symbol: input.symbol,
     buyVenueId: input.buyVenueId,
     sellVenueId: input.sellVenueId,
     buyBook: input.buyBook,
     sellBook: input.sellBook,
-    quantity,
-    buyQuoteUsd: buy.quoteSpent,
-    buyFeeUsd: buyFee,
-    sellQuoteUsd: sell.quoteReceived,
-    sellFeeUsd: sellFee,
-    cashFlowUsd: cashFlow,
-    actualNetBps,
+    quantity: fill.soldBaseQty,
+    soldQuantity: fill.soldBaseQty,
+    grossBuyQuantity: fill.grossBuyBaseQty,
+    buyFeeBaseQuantity: fill.buyFeeBaseQty,
+    netBuyQuantity: fill.netBuyBaseQty,
+    buyFeeBps: input.buyFeeBps,
+    sellFeeBps: input.sellFeeBps,
+    buyQuoteUsd: fill.buyQuoteUsd,
+    buyFeeUsd: fill.buyFeeValueUsd,
+    sellQuoteUsd: fill.sellGrossQuoteUsd,
+    sellFeeUsd: fill.sellFeeQuoteUsd,
+    cashFlowUsd: fill.cashFlowUsd,
+    actualNetBps: fill.netBps,
     triggerAt: input.at,
     executionAt: input.at,
-    buyLevelsConsumed: buy.levelsConsumed,
-    sellLevelsConsumed: sell.levelsConsumed,
-    opportunityKey: execution.opportunityKey,
-    activity: execution.activity,
+    buyLevelsConsumed: fill.buyLevelsConsumed,
+    sellLevelsConsumed: fill.sellLevelsConsumed,
+    buyConsumedByPrice: allocateAskConsumption(
+      input.buyBook.asks,
+      fill.grossBuyBaseQty,
+      fill.buyQuoteUsd,
+    ),
+    sellConsumedByPrice: allocateBidConsumption(input.sellBook.bids, fill.soldBaseQty),
+    partial: fill.partial,
+    partialReasons: fill.partialReasons,
   };
 }
 
@@ -796,14 +861,13 @@ function evaluateEventCandidates(input: {
   latest: ReadonlyMap<string, PreparedBook>;
   states: ReadonlyMap<string, MutableVenueState>;
   markets: ReadonlyMap<string, PreparedMarket>;
-  tradesByKey: ReadonlyMap<string, readonly MakerQueueTrade[]>;
   booksByKey: ReadonlyMap<string, readonly PreparedBook[]>;
   maxBookAgeMs: number;
   latencyMs: number;
   endAt: number;
   clipQuoteUsd: Decimal;
   minNetBps: Decimal;
-  claimed: Map<string, TakerExecutionTradeActivity>;
+  sideConsumption: ReadonlyMap<string, Decimal>;
 }): CandidateFill | null {
   const signalDirections = new Map<
     string,
@@ -908,7 +972,6 @@ function evaluateEventCandidates(input: {
       sellInventoryQty: sellState.baseBySymbol.get(signal.symbol) ?? new Decimal(0),
       clipQuoteUsd: input.clipQuoteUsd,
       at: executionAt,
-      tradesByKey: input.tradesByKey,
     });
     if (candidate === null) continue;
     if (!takerNetPassesThreshold(candidate.actualNetBps, input.minNetBps)) continue;
@@ -916,38 +979,53 @@ function evaluateEventCandidates(input: {
     candidate.executionAt = executionAt;
     candidates.push(candidate);
   }
-  candidates.sort(
+  const eligible = candidates.filter(
+    (candidate) =>
+      sideHasAvailableDepth({
+        ledger: input.sideConsumption,
+        venueId: candidate.buyVenueId,
+        symbol: candidate.symbol,
+        side: 'asks',
+        levels: candidate.buyBook.asks,
+        requiredByPrice: candidate.buyConsumedByPrice,
+      }) &&
+      sideHasAvailableDepth({
+        ledger: input.sideConsumption,
+        venueId: candidate.sellVenueId,
+        symbol: candidate.symbol,
+        side: 'bids',
+        levels: candidate.sellBook.bids,
+        requiredByPrice: candidate.sellConsumedByPrice,
+      }),
+  );
+  eligible.sort(
     (left, right) =>
       right.actualNetBps.comparedTo(left.actualNetBps) ||
       left.symbol.localeCompare(right.symbol) ||
       left.buyVenueId.localeCompare(right.buyVenueId) ||
       left.sellVenueId.localeCompare(right.sellVenueId),
   );
-  for (const candidate of candidates) {
-    if (
-      claimTakerExecutionOpportunity(input.claimed, candidate.opportunityKey, candidate.activity)
-    ) {
-      return candidate;
-    }
-  }
-  return null;
+  return eligible[0] ?? null;
 }
 
 function applyCandidate(candidate: CandidateFill, states: Map<string, MutableVenueState>): void {
   const buyState = states.get(candidate.buyVenueId)!;
   const sellState = states.get(candidate.sellVenueId)!;
   const sellInventory = sellState.baseBySymbol.get(candidate.symbol) ?? new Decimal(0);
-  const buyDebit = candidate.buyQuoteUsd.plus(candidate.buyFeeUsd);
+  const buyDebit = candidate.buyQuoteUsd;
   const sellCredit = candidate.sellQuoteUsd.minus(candidate.sellFeeUsd);
   if (buyDebit.gt(buyState.cashUsd)) throw new Error('atomic fill blocked by shared venue cash');
-  if (candidate.quantity.gt(sellInventory))
+  if (candidate.soldQuantity.gt(sellInventory))
     throw new Error('atomic fill blocked by coin inventory');
+  if (candidate.netBuyQuantity.lt(candidate.soldQuantity)) {
+    throw new Error('atomic fill sold more base than was received after the buy fee');
+  }
   const nextBuyCash = buyState.cashUsd.minus(buyDebit);
   const nextSellCash = sellState.cashUsd.plus(sellCredit);
   const nextBuyBase = (buyState.baseBySymbol.get(candidate.symbol) ?? new Decimal(0)).plus(
-    candidate.quantity,
+    candidate.netBuyQuantity,
   );
-  const nextSellBase = sellInventory.minus(candidate.quantity);
+  const nextSellBase = sellInventory.minus(candidate.soldQuantity);
   if (nextBuyCash.lt(0) || nextSellCash.lt(0) || nextBuyBase.lt(0) || nextSellBase.lt(0)) {
     throw new Error('inventory invariant violated: negative balance');
   }
@@ -1236,11 +1314,11 @@ function runSplit(input: {
   markets: ReadonlyMap<string, PreparedMarket>;
   books: readonly PreparedBook[];
   booksByKey: ReadonlyMap<string, readonly PreparedBook[]>;
-  tradesByKey: ReadonlyMap<string, readonly MakerQueueTrade[]>;
   startAt: number;
   endAt: number;
   latencyMs: number;
 }): CrossMarketSplitReport {
+  const sideConsumption = new Map<string, Decimal>();
   const { states, entryFills } = initialStates(
     input.venues,
     input.symbols,
@@ -1248,6 +1326,7 @@ function runSplit(input: {
     input.markets,
     input.booksByKey,
     input.startAt,
+    sideConsumption,
   );
   const initialRaw = balancesFromState(input.venues, input.symbols, states);
   const initialLatest = latestMapAt(input.booksByKey, input.venues, input.symbols, input.startAt);
@@ -1267,8 +1346,6 @@ function runSplit(input: {
       )
     : totalNavUsd(initialRaw.cashByVenue, initialRaw.baseByVenueSymbol, initialMarks.prices);
   const latest = new Map(initialLatest);
-  const claimed = new Map<string, TakerExecutionTradeActivity>();
-  const claimedSides = new Map<string, TakerExecutionTradeActivity>();
   const fills: CrossMarketFill[] = [];
   const curvePoints: Array<{ at: number; equityPnlUsd: Decimal }> = [];
   let cumulativeCashFlow = new Decimal(0);
@@ -1288,43 +1365,33 @@ function runSplit(input: {
       latest,
       states,
       markets: input.markets,
-      tradesByKey: input.tradesByKey,
       booksByKey: input.booksByKey,
       maxBookAgeMs: input.config.maxBookAgeMs,
       latencyMs: input.latencyMs,
       endAt: input.endAt,
       clipQuoteUsd: input.config.clipQuoteUsd,
       minNetBps: input.config.minNetBps,
-      claimed,
+      sideConsumption,
     });
     if (candidate === null) continue;
-    const sideClaims = [
-      {
-        key: `${candidate.buyVenueId}|${candidate.symbol}|${candidate.buyBook.id}|asks`,
-        count: candidate.activity.buyVenueBuyAggressorCount,
-        quantity: candidate.activity.buyVenueBuyAggressorBaseQty,
-      },
-      {
-        key: `${candidate.sellVenueId}|${candidate.symbol}|${candidate.sellBook.id}|bids`,
-        count: candidate.activity.sellVenueSellAggressorCount,
-        quantity: candidate.activity.sellVenueSellAggressorBaseQty,
-      },
-    ];
-    if (
-      !sideClaims.every((claim) =>
-        claimTakerExecutionOpportunity(claimedSides, claim.key, {
-          buyVenueBuyAggressorCount: claim.count,
-          sellVenueSellAggressorCount: claim.count,
-          buyVenueBuyAggressorBaseQty: claim.quantity,
-          sellVenueSellAggressorBaseQty: claim.quantity,
-          requiredBuyVenueBuyBaseQty: candidate.quantity,
-          requiredSellVenueSellBaseQty: candidate.quantity,
-        }),
-      )
-    )
-      continue;
     candidatesEvaluated += 1;
     applyCandidate(candidate, states);
+    recordSideConsumption({
+      ledger: sideConsumption,
+      venueId: candidate.buyVenueId,
+      symbol: candidate.symbol,
+      side: 'asks',
+      levels: candidate.buyBook.asks,
+      consumedByPrice: candidate.buyConsumedByPrice,
+    });
+    recordSideConsumption({
+      ledger: sideConsumption,
+      venueId: candidate.sellVenueId,
+      symbol: candidate.symbol,
+      side: 'bids',
+      levels: candidate.sellBook.bids,
+      consumedByPrice: candidate.sellConsumedByPrice,
+    });
     cumulativeCashFlow = cumulativeCashFlow.plus(candidate.cashFlowUsd);
     const executionLatest = latestMapAt(
       input.booksByKey,
@@ -1354,6 +1421,12 @@ function runSplit(input: {
       buyVenueId: candidate.buyVenueId,
       sellVenueId: candidate.sellVenueId,
       quantity: candidate.quantity,
+      soldQuantity: candidate.soldQuantity,
+      grossBuyQuantity: candidate.grossBuyQuantity,
+      buyFeeBaseQuantity: candidate.buyFeeBaseQuantity,
+      netBuyQuantity: candidate.netBuyQuantity,
+      buyFeeBps: candidate.buyFeeBps,
+      sellFeeBps: candidate.sellFeeBps,
       buyQuoteUsd: candidate.buyQuoteUsd,
       buyFeeUsd: candidate.buyFeeUsd,
       sellQuoteUsd: candidate.sellQuoteUsd,
@@ -1369,6 +1442,8 @@ function runSplit(input: {
       bookGapMs: Math.abs(candidate.buyBook.fetchedAt - candidate.sellBook.fetchedAt),
       buyLevelsConsumed: candidate.buyLevelsConsumed,
       sellLevelsConsumed: candidate.sellLevelsConsumed,
+      partial: candidate.partial,
+      partialReasons: candidate.partialReasons,
       postCashByVenue: copyBalances(postRaw).cashByVenue,
       postBaseByVenueSymbol: copyBalances(postRaw).baseByVenueSymbol,
     });
@@ -1432,7 +1507,11 @@ function runSplit(input: {
   const curve = buildTakerNetValueCurve(curvePoints);
   const minRaw = minBalancesFromState(input.venues, input.symbols, states);
   const directionKeys = [
-    ...new Set(fills.map((fill) => `${fill.buyVenueId}->${fill.sellVenueId}`)),
+    ...new Set(
+      fills
+        .filter((fill) => fill.partial === false)
+        .map((fill) => `${fill.buyVenueId}->${fill.sellVenueId}`),
+    ),
   ].sort();
   const buyHold = computeBuyHold({
     endAt: input.endAt,
@@ -1448,6 +1527,55 @@ function runSplit(input: {
   for (const reason of buyHold.unknown) if (!unknown.includes(reason)) unknown.push(reason);
   const complete =
     initialNav !== null && liquidation.complete && buyHold.complete && unknown.length === 0;
+  const feeByVenue = new Map<
+    string,
+    {
+      seedBuyFeeUsd: Decimal;
+      tradeBuyFeeUsd: Decimal;
+      sellFeeUsd: Decimal;
+      liquidationFeeUsd: Decimal;
+      totalFeeUsd: Decimal;
+    }
+  >();
+  const buyFeeBaseQuantityByVenueSymbol: Record<string, Record<string, Decimal>> = {};
+  for (const venueId of input.venues) {
+    feeByVenue.set(venueId, {
+      seedBuyFeeUsd: new Decimal(0),
+      tradeBuyFeeUsd: new Decimal(0),
+      sellFeeUsd: new Decimal(0),
+      liquidationFeeUsd: new Decimal(0),
+      totalFeeUsd: new Decimal(0),
+    });
+    buyFeeBaseQuantityByVenueSymbol[venueId] = Object.fromEntries(
+      input.symbols.map((symbol) => [symbol, new Decimal(0)]),
+    );
+  }
+  for (const entry of entryFills) {
+    const stats = feeByVenue.get(entry.venueId)!;
+    stats.seedBuyFeeUsd = stats.seedBuyFeeUsd.plus(entry.feeUsd);
+    buyFeeBaseQuantityByVenueSymbol[entry.venueId]![entry.symbol] = buyFeeBaseQuantityByVenueSymbol[
+      entry.venueId
+    ]![entry.symbol]!.plus(entry.buyFeeBaseQty);
+  }
+  for (const fill of fills) {
+    const stats = feeByVenue.get(fill.buyVenueId)!;
+    stats.tradeBuyFeeUsd = stats.tradeBuyFeeUsd.plus(fill.buyFeeUsd);
+    buyFeeBaseQuantityByVenueSymbol[fill.buyVenueId]![fill.symbol] =
+      buyFeeBaseQuantityByVenueSymbol[fill.buyVenueId]![fill.symbol]!.plus(fill.buyFeeBaseQuantity);
+    feeByVenue.get(fill.sellVenueId)!.sellFeeUsd = feeByVenue
+      .get(fill.sellVenueId)!
+      .sellFeeUsd.plus(fill.sellFeeUsd);
+  }
+  for (const row of liquidation.rows) {
+    const stats = feeByVenue.get(row.venueId)!;
+    stats.liquidationFeeUsd = stats.liquidationFeeUsd.plus(row.feeUsd);
+  }
+  for (const stats of feeByVenue.values()) {
+    stats.totalFeeUsd = stats.seedBuyFeeUsd
+      .plus(stats.tradeBuyFeeUsd)
+      .plus(stats.sellFeeUsd)
+      .plus(stats.liquidationFeeUsd);
+  }
   return {
     name: input.name,
     startAt: input.startAt,
@@ -1455,7 +1583,7 @@ function runSplit(input: {
     eventsEvaluated,
     candidatesEvaluated,
     fills,
-    completeTwoLegFillCount: fills.length,
+    completeTwoLegFillCount: fills.filter((fill) => fill.partial === false).length,
     directionKeys,
     bidirectional: directionKeys.length >= 2,
     initialBalances: copyBalances(initialRaw),
@@ -1463,6 +1591,14 @@ function runSplit(input: {
     finalBeforeLiquidation: copyBalances(finalBeforeRaw),
     minimumBalances: copyBalances(minRaw),
     finalBalances: copyBalances(finalRaw),
+    fees: {
+      byVenue: Object.fromEntries(feeByVenue.entries()),
+      buyFeeBaseQuantityByVenueSymbol,
+      totalFeeUsd: [...feeByVenue.values()].reduce(
+        (sum, stats) => sum.plus(stats.totalFeeUsd),
+        new Decimal(0),
+      ),
+    },
     initialNavUsd: initialNav,
     finalCashUsd: finalCash,
     liquidation: {
@@ -1493,6 +1629,7 @@ function buildStrictResult(
   train: CrossMarketSplitReport,
   test: CrossMarketSplitReport,
   continuous: CrossMarketSplitReport,
+  feeCurrencyVerified: boolean,
 ): CrossMarketPortfolioResult['strict'] {
   const trainPnl = train.pnlUsd;
   const testPnl = test.pnlUsd;
@@ -1535,6 +1672,7 @@ function buildStrictResult(
           Object.values(bySymbol).every((value) => value.gte(0)),
         ),
     ),
+    feeCurrencyVerified,
     frozenParametersReused: true,
   };
   const reasons: string[] = [];
@@ -1563,6 +1701,7 @@ function buildStrictResult(
   if (!checks.testCashConservation) reasons.push('test_cash_conservation_failed');
   if (!checks.continuousCashConservation) reasons.push('continuous_cash_conservation_failed');
   if (!checks.nonNegativeBalances) reasons.push('negative_balance_present');
+  if (!checks.feeCurrencyVerified) reasons.push('fee_currency_unverified');
   return {
     strictPositiveReturn: Object.values(checks).every(Boolean),
     checks,
@@ -1602,6 +1741,7 @@ export function runCrossMarketPortfolioReplay(
     input.initialBaseBudgetUsd ?? new Decimal(0),
     'initialBaseBudgetUsd',
   );
+  const feeCurrencyPolicy = input.feeCurrencyPolicy ?? 'received_asset';
   for (const venueId of venues) {
     initialBaseByVenueSymbol[venueId] = {};
     for (const symbol of symbols) {
@@ -1617,15 +1757,21 @@ export function runCrossMarketPortfolioReplay(
     venues,
     symbols,
     feesBps,
+    feeCurrencyPolicy,
     initialUsdtByVenue,
     initialBaseByVenueSymbol,
     initialBaseBudgetUsd,
     latencyMs,
   };
+  const feeVerification = verifyOrdinarySpotReceivedAssetFeeModel({
+    venues,
+    feesBps,
+    feeCurrencyPolicy,
+  });
+  const feeCurrencyVerified = feeVerification.verified;
   const markets = buildPreparedMarkets(input.markets, venues, symbols, feesBps);
   const books = prepareBooks(input.books, markets);
   const booksByKey = buildBooksByKey(books, venues, symbols);
-  const tradesByKey = buildTradesByKey(input.trades, venues, symbols);
   const train = runSplit({
     name: 'train',
     config: normalizedInput,
@@ -1634,7 +1780,6 @@ export function runCrossMarketPortfolioReplay(
     markets,
     books,
     booksByKey,
-    tradesByKey,
     startAt,
     endAt: cutoffAt,
     latencyMs,
@@ -1647,7 +1792,6 @@ export function runCrossMarketPortfolioReplay(
     markets,
     books,
     booksByKey,
-    tradesByKey,
     startAt: cutoffAt,
     endAt,
     latencyMs,
@@ -1660,12 +1804,11 @@ export function runCrossMarketPortfolioReplay(
     markets,
     books,
     booksByKey,
-    tradesByKey,
     startAt,
     endAt,
     latencyMs,
   });
-  const strict = buildStrictResult(train, test, continuous);
+  const strict = buildStrictResult(train, test, continuous, feeCurrencyVerified);
   const unknown = [...new Set([...train.unknown, ...test.unknown, ...continuous.unknown])];
   return {
     venues,
@@ -1697,11 +1840,18 @@ export function runCrossMarketPortfolioReplay(
       points: continuous.curve.points,
     },
     strict,
+    feeModel: buildOrdinarySpotFeeModelPayload({
+      venues,
+      feesBps,
+      feeCurrencyPolicy,
+    }),
     unknown,
   };
 }
 function decimalJson(value: Decimal | null): string | null {
-  return value === null ? null : value.toFixed();
+  if (value === null) return null;
+  if (!value.isFinite()) throw new Error('cannot serialize a non-finite Decimal');
+  return value.toFixed();
 }
 
 function serializeBalances(balances: CrossMarketBalances): {
@@ -1724,7 +1874,12 @@ function serializeBalances(balances: CrossMarketBalances): {
 }
 
 function decimalRecord(values: Readonly<Record<string, Decimal>>): Record<string, string> {
-  return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.toFixed()]));
+  return Object.fromEntries(
+    Object.entries(values).map(([key, value]) => {
+      if (!value.isFinite()) throw new Error('cannot serialize a non-finite Decimal');
+      return [key, value.toFixed()];
+    }),
+  );
 }
 
 function decimalNestedRecord(
@@ -1751,6 +1906,10 @@ function serializeSplit(report: CrossMarketSplitReport): Record<string, unknown>
       symbol: fill.symbol,
       requestedQuoteUsd: fill.requestedQuoteUsd.toFixed(),
       baseQty: fill.baseQty.toFixed(),
+      grossBaseQty: fill.grossBaseQty.toFixed(),
+      buyFeeBaseQty: fill.buyFeeBaseQty.toFixed(),
+      netBaseQty: fill.netBaseQty.toFixed(),
+      feeBps: fill.feeBps.toFixed(),
       quoteSpentUsd: fill.quoteSpentUsd.toFixed(),
       feeUsd: fill.feeUsd.toFixed(),
       cashAfterUsd: fill.cashAfterUsd.toFixed(),
@@ -1759,6 +1918,24 @@ function serializeSplit(report: CrossMarketSplitReport): Record<string, unknown>
     finalBeforeLiquidation: serializeBalances(report.finalBeforeLiquidation),
     minimumBalances: serializeBalances(report.minimumBalances),
     finalBalances: serializeBalances(report.finalBalances),
+    fees: {
+      byVenue: Object.fromEntries(
+        Object.entries(report.fees.byVenue).map(([venueId, stats]) => [
+          venueId,
+          {
+            seedBuyFeeUsd: stats.seedBuyFeeUsd.toFixed(),
+            tradeBuyFeeUsd: stats.tradeBuyFeeUsd.toFixed(),
+            sellFeeUsd: stats.sellFeeUsd.toFixed(),
+            liquidationFeeUsd: stats.liquidationFeeUsd.toFixed(),
+            totalFeeUsd: stats.totalFeeUsd.toFixed(),
+          },
+        ]),
+      ),
+      buyFeeBaseQuantityByVenueSymbol: decimalNestedRecord(
+        report.fees.buyFeeBaseQuantityByVenueSymbol,
+      ),
+      totalFeeUsd: report.fees.totalFeeUsd.toFixed(),
+    },
     initialNavUsd: decimalJson(report.initialNavUsd),
     finalCashUsd: report.finalCashUsd.toFixed(),
     fills: report.fills.map((fill) => ({
@@ -1769,6 +1946,12 @@ function serializeSplit(report: CrossMarketSplitReport): Record<string, unknown>
       buyVenueId: fill.buyVenueId,
       sellVenueId: fill.sellVenueId,
       quantity: fill.quantity.toFixed(),
+      soldQuantity: fill.soldQuantity.toFixed(),
+      grossBuyQuantity: fill.grossBuyQuantity.toFixed(),
+      buyFeeBaseQuantity: fill.buyFeeBaseQuantity.toFixed(),
+      netBuyQuantity: fill.netBuyQuantity.toFixed(),
+      buyFeeBps: fill.buyFeeBps.toFixed(),
+      sellFeeBps: fill.sellFeeBps.toFixed(),
       buyQuoteUsd: fill.buyQuoteUsd.toFixed(),
       buyFeeUsd: fill.buyFeeUsd.toFixed(),
       sellQuoteUsd: fill.sellQuoteUsd.toFixed(),
@@ -1784,6 +1967,8 @@ function serializeSplit(report: CrossMarketSplitReport): Record<string, unknown>
       bookGapMs: fill.bookGapMs,
       buyLevelsConsumed: fill.buyLevelsConsumed,
       sellLevelsConsumed: fill.sellLevelsConsumed,
+      partial: fill.partial,
+      partialReasons: fill.partialReasons,
       postCashByVenue: decimalRecord(fill.postCashByVenue),
       postBaseByVenueSymbol: decimalNestedRecord(fill.postBaseByVenueSymbol),
     })),
@@ -1896,6 +2081,7 @@ export function serializeCrossMarketPortfolioResult(
       checks: result.strict.checks,
       reasons: result.strict.reasons,
     },
+    feeModel: result.feeModel,
     unknown: result.unknown,
   };
 }

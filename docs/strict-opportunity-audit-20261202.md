@@ -203,3 +203,220 @@ WebSocket errors. A full 70-minute pre-registered replay is required before
 claiming any result; public minute gaps are only discovery evidence.
 
 There is still no qualifying positive frozen-test or continuous return curve.
+
+## DeepSeek Research Tooling Review And Strict-L Boundary Lock - 17:20 UTC+8
+
+### Tooling and safety review
+
+The three DeepSeek research CLIs were reviewed as public-data research tools:
+
+- `scripts/ds-k-historical-scan.ts` discovers captured SQLite sources, selects a
+  fixed chronological window, walks delayed L2 depth, and emits replay commands.
+- `scripts/ds-k-next-pool.ts` enumerates contract-verified Gate/Bitget groups and
+  ranks public activity, public trades, depth and long-tail volume for a future
+  capture.
+- `scripts/ds-l-signal-funnel.ts` replays public L2 books and public trades
+  through a delayed two-leg depth, inventory, deduplication and terminal
+  liquidation funnel.
+
+None of the three tools places an order, loads private credentials, changes an
+executor setting, or authorizes a production allowlist. Public order books,
+public trades and public metadata are the only inputs. `ds-k-next-pool` uses
+read-only public adapters for discovery, and its generated capture commands are
+public-data collectors followed by simulation replay, not live trading.
+
+The review fixed three reproducibility defects:
+
+- Historical discovery now skips databases whose WAL/journal/shared-memory
+  sidecars were modified within the active-write window, and records every
+  skipped path in the manifest. A source that changes during a read fails
+  instead of silently mixing samples.
+- `ds-k-next-pool` and `ds-l-signal-funnel` now use SQLite `VACUUM INTO` to
+  freeze a singleton snapshot before reading activity/replay data. Concurrent
+  capture writes cannot create cross-query sampling drift because all analysis
+  queries run against the frozen copy, whose SHA-256 is recorded.
+- `ds-l-signal-funnel` accepts `--snapshot-start` and `--snapshot-end`. A
+  requested window is rejected unless both venue coverages fully contain it;
+  the tool no longer silently substitutes a later or shorter observed window.
+
+Minute-level public price gaps remain discovery evidence only. They are not
+private fills, are not executable L2 events, and are never counted as completed
+two-leg fills. A fill still requires a delayed executable book, common quantity
+constraints, sufficient inventory/cash, both sides, and terminal liquidation.
+
+### DeepSeek historical scan result
+
+The latest timestamped output is
+`data/backtests/ds-k-historical/replay-summary.json` and its sibling coverage,
+screening and replay files, generated at `2026-12-02T08:53:08.889Z`. This run
+covered 35 source pairs, 209 market/venue coverage rows, 2,326,510 valid
+WebSocket books and 150,891 usable public-trade rows. It scanned 71 markets.
+
+Four markets passed the training-only screening stage:
+
+| Symbol         | Source              | Accepted probes | Bidirectional ceiling |
+| -------------- | ------------------- | --------------: | --------------------: |
+| BARD/USDT      | `strict-j/ws-ticks` |             824 |                   431 |
+| DGAI/USDT      | `strict-i/ws-ticks` |             278 |                   233 |
+| BABYSHARK/USDT | `strict-h/ws-ticks` |             446 |                    97 |
+| EGL1/USDT      | `strict-e/ws-ticks` |             142 |                    61 |
+
+All four replay attempts returned `strictPositive=false` with status `UNKNOWN`:
+
+| Symbol         | Train / test / continuous fills | Diagnostic                                                  | Rejection basis                                                          |
+| -------------- | ------------------------------: | ----------------------------------------------------------- | ------------------------------------------------------------------------ |
+| BARD/USDT      |                    27 / 11 / 39 | complete-liquidation PnL unavailable                        | incomplete liquidation, below 50 fills per split, does not beat buy-hold |
+| DGAI/USDT      |                    11 / 13 / 23 | train `-0.0434649793 USDT`; continuous `+0.0645091837 USDT` | incomplete liquidation, test PnL unavailable, below 50 fills per split   |
+| BABYSHARK/USDT |                      5 / 7 / 11 | train `+0.1519299044 USDT`; test unavailable                | incomplete liquidation, test/buy-hold unknown, below 50 fills per split  |
+| EGL1/USDT      |                       3 / 1 / 3 | test `0` complete directions                                | one-way-only, incomplete liquidation, below 50 fills per split           |
+
+These are diagnostics, not a positive-return curve. The BABYSHARK train number is
+an inventory/liquidation diagnostic without a complete test and cannot be
+promoted. DGAI's small continuous number is paired with incomplete liquidation
+and is not an accepted strategy return.
+
+This historical run is also **not final evidence**: its coverage includes the
+then-active `strict-l-capture` source (32 coverage rows and 46,417 WebSocket
+books). The old discovery behaviour could therefore sample a database while it
+was still being written. The result remains a historical fact, but it must be
+rerun with the new active-writer exclusion or the singleton `VACUUM INTO`
+snapshot before being used for selection.
+
+### Fixed-window boundary semantics
+
+All timestamps are Unix milliseconds. The outer snapshot bounds are inclusive at
+the source-data filter: rows at `startAt` and `endAt` are admitted. With a
+positive `trainFraction < 1`:
+
+```text
+cutoffAt = startAt + floor((endAt - startAt) * trainFraction)
+train    = [startAt, cutoffAt)
+test     = [cutoffAt, endAt]
+```
+
+The default fraction is `0.5`. The training trigger filter is strict at the
+cutoff (`fetchedAt < cutoffAt`); the first test-eligible timestamp is exactly
+`cutoffAt`. Terminal liquidation uses the latest book received by `endAt`.
+Boundaries are frozen before test evaluation and may not be shifted after seeing
+test results.
+
+For a 70-minute split, the inferred half is `cutoffAt = startAt + 2,100,000 ms`.
+The exact integer used in a report is the recorded `cutoffAt`, not a rounded
+minute mark.
+
+### Strict-K completed window
+
+`data/backtests/strict-k/final-fixed-70m-v8/replay-new-candidate-pool.json`
+evaluates ARIA, BR, BTC, DTEC, ETH, FHE, FLOCK, IRYS, JUP, PROMPT, RAVE, RE, SKY,
+SOPH, VELVET and ZBCN over the pre-registered window
+`1796193531772..1796197731772` (70 minutes), with train-only selection and no
+test-set retuning.
+
+All 16 markets are rejected in training. The aggregate is `16 FAIL`, `0
+STRICT_POSITIVE_CANDIDATE`, `0 UNKNOWN`, verdict
+`NO_STRICT_POSITIVE_RETURN`. Every row reports `NO_ELIGIBLE_TRAIN_RUN`; no frozen
+test is used for selection.
+
+The highest observed train fill count is only 3, for IRYS and VELVET. JUP has a
+one-fill `+0.0519119716 USDT` diagnostic, but it is one-way and far below 50
+complete fills. RAVE has one one-way 5-USDT probe at approximately `857.98 bps`,
+but its training PnL is `null` because final Gate books/marks are missing; its
+test has no eligible run. None is a return curve.
+
+### Strict-L locked capture
+
+The running `strict-l-capture` collection is locked to 16 quote-currency bases
+and 32 Gate/Bitget markets: 10SET, XTER, GWEI, TCOM, GAME2, 2Z, PROPS, KAIO, AWE,
+WAI, BGSC, RWA, ERA, POWER, CGN and HTX. The capture command started at
+`16:03:06 UTC+8`, runs for `10,800,000 ms` (three hours), uses `250 ms`
+coalescing, 20 book levels and two requests per second. Both venue loads report
+16 subscriptions with no missing markets, and the current capture log reports
+zero WebSocket errors.
+
+The locked 70-minute audit window is:
+
+```text
+startAt  = 1796198594109  # 2026-12-02T16:03:14.109+08:00
+cutoffAt = 1796200694109  # 2026-12-02T16:38:14.109+08:00
+endAt    = 1796202794109  # 2026-12-02T17:13:14.109+08:00
+train    = [1796198594109, 1796200694109)
+test     = [1796200694109, 1796202794109]
+```
+
+The start is anchored to the first frozen early-diagnostic snapshot, not chosen
+after observing replay results. At 17:18 UTC+8 the 70-minute wall-clock interval
+was complete, but the three-hour capture was still writing (last observed book
+`1796203107660`). Therefore the live database must not be read directly for
+this audit: use the snapshot path produced by `ds-l-signal-funnel`, or wait
+until the writer closes. No strict-l replay or positive-return claim has been
+made from this window.
+
+The `16:10 UTC+8` early diagnostic covered only about 6.6 minutes and marked all
+16 coins `FAIL`/diagnostic-only. It is useful as a provenance anchor for the
+start bound, never as the full-window result.
+
+### Number reconciliation and old-engine status
+
+Historical numbers are retained rather than erased, with their basis or
+supersession noted:
+
+- The older `247 contract-verified` scan mentioned in `### Current collection`
+  is superseded by the later next-pool enumeration: 261 contract-verified
+  groups, 105 unknown identities, 19 identity conflicts and 216 ambiguous pairs.
+  Basis: `data/backtests/strict-k-next-pool/next-pool.json`, generated
+  `2026-12-02T15:58:03 UTC+8`.
+- That enumeration produced 24 recommended bases and 8 reserves. The first 16
+  recommended bases are the `strict-l-capture` target set above; TNSR, DBR, CYS,
+  ZK, IN, SWELL, TWT and WIN remain reserve and are not part of the locked
+  capture window.
+- The `37 WS databases / 955,035 books / 45 replay runs` row in `## Completed
+Checks` is a separate earlier shared-coin sweep. It is preserved as history,
+  not merged with the new 35-source / 2,326,510-book / 71-market DS-K run.
+  The scopes and engine revisions differ, so the numbers must not be compared as
+  if they came from one dataset.
+- The strict-k v8 result above is the current fixed-window evidence. The older
+  `final-fixed-70m` and earlier grid outputs remain historical and must not
+  override v8.
+
+All replays created before the current cash-conservation, common-quantity,
+fixed-boundary and complete-liquidation engine need rechecking with the current
+engine. This includes historical rows in `## Completed Checks`, the earlier
+BARD/DGAI/BTW diagnostics and any one-leg cash-flow or inventory-mark number.
+Those old results are not erased; they are downgraded to historical evidence
+until rerun under the current engine. A positive one-leg cash flow, an
+unliquidated inventory mark or a public minute-gap reversal is not profit.
+
+### Audit key risks
+
+- Active-writer sampling: replaying a WAL database while capture continues can
+  change coverage, terminal books and trade availability between queries. Use a
+  singleton snapshot and record its hash.
+- Discovery versus execution: minute price gaps, public trade counts and BBO
+  snapshots are ranking evidence. They are not fills; only delayed executable
+  L2 depth with constraints, inventory and liquidation can count.
+- One-way dislocation: a large executable probe on one side is not a completed
+  round trip. Residual inventory can invalidate otherwise positive marks.
+- Public-data limits: there is no private fill, queue position, latency
+  distribution or exchange FOK response in these studies.
+- Fee provenance: Gate `2.97 bps` and Bitget `2 bps` are research assumptions,
+  not fresh private fee receipts. Precision and minimum notionals come from
+  public metadata.
+- Identity and coverage: unresolved contracts, missing aliases, stale metadata
+  and partial capture windows fail closed; they are not silently repaired.
+- Pre-registration: boundaries and selection rules must be frozen before test
+  inspection. Post-hoc window shrinking or grid retuning invalidates the test.
+- Status semantics: `STRUCTURAL_PASS`, `SCREEN_PASS` and other funnel-stage
+  labels, plus diagnostic PnL, are not positive-return claims. The current claim
+  remains `NO_STRICT_POSITIVE_RETURN`.
+
+### Reproduce the corrected checks
+
+```powershell
+npx vitest run scripts/tests/ds-k-historical-scan.test.ts scripts/tests/ds-k-next-pool.test.ts scripts/tests/ds-l-signal-funnel.test.ts
+npx tsx scripts/ds-l-signal-funnel.ts --datasets strict-l-capture --snapshot-start 1796198594109 --snapshot-end 1796202794109 --out data/backtests/strict-l-capture/fixed-70m-v1
+```
+
+The DS-L command above is the corrected fixed-window invocation pattern. It
+creates a `VACUUM INTO` snapshot under the configured snapshot directory and
+will not count minute gaps as fills. It is not a claim that the command has
+already produced a qualifying result.

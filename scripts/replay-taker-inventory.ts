@@ -4,7 +4,7 @@ import {
   Decimal,
   TEN_THOUSAND,
   canonicalMarketForEvaluation,
-  floorToStep,
+  type MarketMetadata,
   normalizeBookForMarket,
 } from '@arb/core';
 import {
@@ -14,8 +14,6 @@ import {
 } from './lib/maker-queue.js';
 import {
   buildTakerNetValueCurve,
-  commonTakerOrderConstraint,
-  fitTakerQuantity,
   liquidateTakerTerminalInventory,
   requireTakerOrderConstraint,
   type TakerOrderConstraint,
@@ -28,23 +26,25 @@ import {
   type BookLevel,
   type TickBook,
 } from './lib/tick-backtest.js';
+import { takerNetPassesThreshold } from './lib/taker-fill-budget.js';
 import {
-  claimTakerExecutionOpportunity,
-  takerBuyQuoteBudget,
-  takerExecutionNetBps,
-  takerExecutionOpportunityKey,
-  takerNetPassesThreshold,
-  takerTradeActivityAtOrBefore,
-  takerTradeVolumeAtOrBefore,
-  walkBuyBaseWithinTakerBudget,
-  type TakerExecutionTradeActivity,
-} from './lib/taker-fill-budget.js';
+  buildOrdinarySpotFeeModelPayload,
+  ordinarySpotBuyAccounting,
+  ordinarySpotNetBps,
+  ordinarySpotSellAccounting,
+  planOrdinarySpotSeed,
+  planOrdinarySpotMatchedFill,
+  verifyOrdinarySpotReceivedAssetFeeModel,
+  type SpotFeeCurrencyPolicy,
+} from './lib/spot-fee-model.js';
 
 type SplitName = 'train' | 'test' | 'continuous';
 
 interface VenueState {
   usdt: Decimal;
   initialUsdtAfterBuild: Decimal;
+  seedActualSpendUsd: Decimal;
+  seedTargetBudgetUsd: Decimal;
   base: Decimal;
   initialBaseQty: Decimal;
   initialMarkPrice: Decimal;
@@ -64,13 +64,19 @@ interface TradePoint {
   executableNetBps: Decimal;
   actualNetBps: Decimal;
   baseAmount: Decimal;
+  soldBaseAmount: Decimal;
+  grossBuyBaseAmount: Decimal;
+  buyFeeBaseAmount: Decimal;
+  netBuyBaseAmount: Decimal;
+  buyFeeBps: Decimal;
+  sellFeeBps: Decimal;
   buyQuoteUsd: Decimal;
   buyFeeUsd: Decimal;
   sellQuoteUsd: Decimal;
   sellFeeUsd: Decimal;
   cashFlowUsd: Decimal;
   cumulativeCashFlowUsd: Decimal;
-  equityPnlUsd: Decimal;
+  equityPnlUsd: Decimal | null;
   buyBookReceivedAt: number;
   sellBookReceivedAt: number;
   buyBookAgeMs: number;
@@ -111,7 +117,8 @@ interface SplitResult {
   trades: TradePoint[];
   rejections: RejectionCounter;
   unknown: string[];
-  initial: Record<string, Record<string, number | string>>;
+  terminalMarksComplete: boolean;
+  initial: Record<string, Record<string, number | string | boolean>>;
   initialNavUsd: number;
   minimumBalances: Record<string, Record<string, number | string>>;
   fees: Record<string, unknown>;
@@ -119,8 +126,12 @@ interface SplitResult {
   validity: Record<string, unknown>;
   strategyVsBuyHoldLiquidationPnlUsd: number | null;
   strategyVsBuyHoldMarkPnlUsd: number | null;
-  finalBeforeLiquidation: Record<string, Record<string, number | string>>;
+  finalBeforeLiquidation: Record<string, Record<string, number | string | boolean | null>>;
   cashConservation: {
+    startingCashUsd: string;
+    actualSeedSpendUsd: string;
+    cashAfterInitialBuildUsd: string;
+    initialNavUsd: string;
     expectedFinalCashUsd: string;
     actualFinalCashUsd: string;
     differenceUsd: string;
@@ -196,6 +207,7 @@ function parseFees(raw: string): Record<string, Decimal> {
 }
 
 function numberJson(value: Decimal, digits = 10): number {
+  if (!value.isFinite()) throw new Error('cannot serialize a non-finite Decimal');
   const parsed = Number(value.toFixed(digits));
   return Object.is(parsed, -0) ? 0 : parsed;
 }
@@ -237,23 +249,70 @@ function evaluateExecutableEdge(input: {
   buyFeeBps: Decimal;
   sellFeeBps: Decimal;
 }):
-  | { ok: true; grossBps: Decimal; netBps: Decimal; baseAmount: Decimal; quoteSpent: Decimal }
+  | {
+      ok: true;
+      grossBps: Decimal;
+      netBps: Decimal;
+      grossBaseAmount: Decimal;
+      netBaseAmount: Decimal;
+      buyFeeBaseAmount: Decimal;
+      quoteSpent: Decimal;
+    }
   | { ok: false; reason: 'insufficient_buy_depth' | 'insufficient_sell_depth' } {
   const buy = walkBuyAsks(input.buyBook.asks, input.requestedQuoteUsd);
   if (!buy.filled) return { ok: false, reason: 'insufficient_buy_depth' };
-  const sell = walkSellBids(input.sellBook.bids, buy.baseAmount);
+  const buyAccounting = ordinarySpotBuyAccounting({
+    grossBaseQty: buy.baseAmount,
+    quoteSpentUsd: buy.quoteSpent,
+    feeBps: input.buyFeeBps,
+  });
+  const sell = walkSellBids(input.sellBook.bids, buyAccounting.netBaseQty);
   if (!sell.filled) return { ok: false, reason: 'insufficient_sell_depth' };
-  const buyFee = buy.quoteSpent.mul(input.buyFeeBps).div(TEN_THOUSAND);
-  const sellFee = sell.quoteReceived.mul(input.sellFeeBps).div(TEN_THOUSAND);
+  const sellAccounting = ordinarySpotSellAccounting({
+    grossQuoteUsd: sell.quoteReceived,
+    feeBps: input.sellFeeBps,
+  });
   const grossProfit = sell.quoteReceived.minus(buy.quoteSpent);
-  const netProfit = grossProfit.minus(buyFee).minus(sellFee);
+  const netBps = ordinarySpotNetBps({
+    buyQuoteUsd: buy.quoteSpent,
+    sellNetQuoteUsd: sellAccounting.netQuoteUsd,
+  });
   return {
     ok: true,
     grossBps: grossProfit.div(buy.quoteSpent).mul(TEN_THOUSAND),
-    netBps: netProfit.div(buy.quoteSpent).mul(TEN_THOUSAND),
-    baseAmount: buy.baseAmount,
+    netBps,
+    grossBaseAmount: buyAccounting.grossBaseQty,
+    netBaseAmount: buyAccounting.netBaseQty,
+    buyFeeBaseAmount: buyAccounting.buyFeeBaseQty,
     quoteSpent: buy.quoteSpent,
   };
+}
+
+function rejectionReasonForMatchFailure(
+  reason:
+    | 'no_buy_cash'
+    | 'no_buy_depth'
+    | 'no_sell_inventory'
+    | 'no_sell_depth'
+    | 'below_order_constraints'
+    | 'buy_rounding_exceeded'
+    | 'matched_zero',
+): (typeof REJECTION_REASONS)[number] {
+  switch (reason) {
+    case 'no_buy_cash':
+      return 'buy_venue_no_usdt';
+    case 'no_buy_depth':
+      return 'buy_venue_no_depth';
+    case 'no_sell_inventory':
+      return 'sell_venue_no_base';
+    case 'no_sell_depth':
+      return 'sell_venue_no_depth';
+    case 'below_order_constraints':
+      return 'below_order_constraints';
+    case 'buy_rounding_exceeded':
+    case 'matched_zero':
+      return 'matched_zero';
+  }
 }
 
 function asTickBooks(
@@ -264,24 +323,130 @@ function asTickBooks(
     availableAt: number;
     bids: BookLevel[];
     asks: BookLevel[];
+    exchangeSymbol?: string;
   }[],
 ): TickBook[] {
   return books.map((book) => ({
     id: book.id,
     venueId: book.venueId,
     unifiedSymbol: book.symbol,
+    ...(book.exchangeSymbol !== undefined ? { exchangeSymbol: book.exchangeSymbol } : {}),
     fetchedAt: book.availableAt,
     bids: book.bids,
     asks: book.asks,
   }));
 }
 
-function serializeVenueState(state: VenueState): Record<string, number | string> {
+type BookFreshness = 'fresh' | 'missing' | 'stale';
+
+function freshBookAtOrBefore(
+  books: readonly TickBook[],
+  at: number,
+  maxBookAgeMs: number,
+): { status: BookFreshness; book: TickBook | null; ageMs: number | null } {
+  const book = latestBookAtOrBefore(books, at);
+  if (book === undefined) return { status: 'missing', book: null, ageMs: null };
+  const ageMs = at - book.fetchedAt;
+  if (ageMs > maxBookAgeMs) return { status: 'stale', book: null, ageMs };
+  return { status: 'fresh', book, ageMs };
+}
+
+type BookSide = 'asks' | 'bids';
+
+function sideLevelKey(venueId: string, symbol: string, side: BookSide, price: Decimal): string {
+  return `${venueId.toLowerCase()}|${symbol.toUpperCase()}|${side}|${price.toFixed()}`;
+}
+
+function allocateAskConsumption(
+  asks: readonly BookLevel[],
+  requestedBase: Decimal,
+  maxQuote: Decimal,
+): Map<string, Decimal> {
+  const result = new Map<string, Decimal>();
+  let remainingBase = requestedBase;
+  let remainingQuote = maxQuote;
+  for (const level of asks) {
+    if (remainingBase.lte(0) || remainingQuote.lte(0)) break;
+    let take = Decimal.min(remainingBase, level.amount);
+    let cost = take.mul(level.price);
+    if (cost.gte(remainingQuote)) {
+      cost = remainingQuote;
+      take = cost.div(level.price);
+      if (take.gt(remainingBase)) take = remainingBase;
+    }
+    if (take.lte(0)) break;
+    const price = level.price.toFixed();
+    result.set(price, (result.get(price) ?? new Decimal(0)).plus(take));
+    remainingBase = remainingBase.minus(take);
+    remainingQuote = remainingQuote.minus(cost);
+  }
+  return result;
+}
+
+function allocateBidConsumption(
+  bids: readonly BookLevel[],
+  requestedBase: Decimal,
+): Map<string, Decimal> {
+  const result = new Map<string, Decimal>();
+  let remaining = requestedBase;
+  for (const level of bids) {
+    if (remaining.lte(0)) break;
+    const take = Decimal.min(remaining, level.amount);
+    if (take.lte(0)) break;
+    const price = level.price.toFixed();
+    result.set(price, (result.get(price) ?? new Decimal(0)).plus(take));
+    remaining = remaining.minus(take);
+  }
+  return result;
+}
+
+function sideHasAvailableDepth(input: {
+  ledger: ReadonlyMap<string, Decimal>;
+  venueId: string;
+  symbol: string;
+  side: BookSide;
+  levels: readonly BookLevel[];
+  requiredByPrice: ReadonlyMap<string, Decimal>;
+}): boolean {
+  for (const [price, required] of input.requiredByPrice) {
+    const level = input.levels.find((entry) => entry.price.toFixed() === price);
+    if (level === undefined) return false;
+    const highWater = input.ledger.get(
+      sideLevelKey(input.venueId, input.symbol, input.side, level.price),
+    );
+    const fresh = level.amount.minus(highWater ?? new Decimal(0));
+    if (fresh.lt(required)) return false;
+  }
+  return true;
+}
+
+function recordSideConsumption(input: {
+  ledger: Map<string, Decimal>;
+  venueId: string;
+  symbol: string;
+  side: BookSide;
+  levels: readonly BookLevel[];
+  consumedByPrice: ReadonlyMap<string, Decimal>;
+}): void {
+  for (const price of input.consumedByPrice.keys()) {
+    const level = input.levels.find((entry) => entry.price.toFixed() === price);
+    if (level === undefined) continue;
+    const key = sideLevelKey(input.venueId, input.symbol, input.side, level.price);
+    const previous = input.ledger.get(key);
+    if (previous === undefined || level.amount.gt(previous)) input.ledger.set(key, level.amount);
+  }
+}
+
+function serializeVenueState(
+  state: VenueState,
+  markPrice: Decimal | null,
+): Record<string, number | string | boolean | null> {
   return {
     usdtUsd: numberJson(state.usdt),
     baseQty: decimalJson(state.base),
-    lastMidPrice: numberJson(state.lastMid),
-    baseValueUsd: numberJson(state.base.mul(state.lastMid)),
+    lastMidPrice: markPrice === null ? null : numberJson(markPrice),
+    baseValueUsd: markPrice === null ? null : numberJson(state.base.mul(markPrice)),
+    markKnown: markPrice !== null,
   };
 }
 
@@ -289,19 +454,17 @@ function asNumberOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-function countActualDirections(result: SplitResult): number {
-  return Object.values(result.directions).filter(
-    (value) =>
-      typeof value === 'object' &&
-      value !== null &&
-      Number((value as Record<string, unknown>).actualTradeCount) > 0,
-  ).length;
-}
-
-function evaluateStrictReadiness(train: SplitResult, test: SplitResult): Record<string, unknown> {
+function evaluateStrictReadiness(
+  train: SplitResult,
+  test: SplitResult,
+  feeCurrencyVerified: boolean,
+): Record<string, unknown> {
   const trainPnl = asNumberOrNull(train.liquidation.strategyPnlUsd);
   const testPnl = asNumberOrNull(test.liquidation.strategyPnlUsd);
   const testBuyHold = asNumberOrNull(test.buyHold.liquidationPnlUsd);
+  const trainBuyHold = asNumberOrNull(train.buyHold.liquidationPnlUsd);
+  const trainPositive =
+    trainPnl !== null && trainBuyHold !== null && trainPnl > 0 && trainPnl > trainBuyHold;
   const unknownFree =
     train.unknown.length === 0 &&
     test.unknown.length === 0 &&
@@ -309,7 +472,8 @@ function evaluateStrictReadiness(train: SplitResult, test: SplitResult): Record<
     testPnl !== null &&
     testBuyHold !== null &&
     train.buyHold.complete === true &&
-    test.buyHold.complete === true;
+    test.buyHold.complete === true &&
+    trainPositive;
   const nonNegativeBalances = [train, test].every(
     (result) =>
       Object.keys(result.minimumBalances).length > 0 &&
@@ -339,12 +503,14 @@ function evaluateStrictReadiness(train: SplitResult, test: SplitResult): Record<
   const reasons: string[] = [];
   if (!sampleReady) reasons.push('trade_count_below_min_per_split');
   if (!twoWayTrain || !twoWayTest) reasons.push('two_way_direction_evidence_missing');
+  if (!trainPositive) reasons.push('train_not_positive_or_below_buyhold');
   if (!durationsReady) reasons.push('split_duration_below_min');
   if (!unknownFree) reasons.push('unknown_present');
   if (!nonNegativeBalances) reasons.push('negative_balance_present');
-  const strictReady = reasons.length === 0;
+  if (!feeCurrencyVerified) reasons.push('fee_currency_unverified');
   if (!testPnlPositive) reasons.push('test_pnl_not_positive');
   if (!testBeatsBuyHold) reasons.push('test_not_better_than_buyhold_liquidation');
+  const strictReady = reasons.length === 0;
   const strictPositiveReturn = strictReady && testPnlPositive && testBeatsBuyHold;
   return {
     strictReady,
@@ -353,13 +519,16 @@ function evaluateStrictReadiness(train: SplitResult, test: SplitResult): Record<
       sampleReady,
       twoWayTrain,
       twoWayTest,
+      trainPositive,
       durationsReady,
       unknownFree,
       nonNegativeBalances,
+      feeCurrencyVerified,
       testPnlPositive,
       testBeatsBuyHold,
       trainPnlUsd: trainPnl,
       testPnlUsd: testPnl,
+      trainBuyHoldLiquidationPnlUsd: trainBuyHold,
       testBuyHoldLiquidationPnlUsd: testBuyHold,
     },
     reasons,
@@ -369,6 +538,7 @@ function evaluateStrictReadiness(train: SplitResult, test: SplitResult): Record<
 function runSplit(input: {
   name: SplitName;
   triggerBooks: readonly TickBook[];
+  windowStartAt?: number;
   initialAt?: number;
   endAt?: number;
   labelCutoffAt?: number;
@@ -387,70 +557,95 @@ function runSplit(input: {
   minExecutableNetBps: Decimal;
   constraints: ReadonlyMap<string, TakerOrderConstraint>;
 }): SplitResult {
-  const startAt = input.initialAt ?? input.triggerBooks[0]?.fetchedAt ?? 0;
+  const initialAt = input.initialAt ?? input.triggerBooks[0]?.fetchedAt ?? 0;
+  const startAt = input.windowStartAt ?? initialAt;
   const endAt =
     input.endAt ?? input.triggerBooks[input.triggerBooks.length - 1]?.fetchedAt ?? startAt;
   const rejections = emptyRejections();
   const unknown: string[] = [];
   const states = new Map<string, VenueState>();
-  const initial: Record<string, Record<string, number | string>> = {};
+  const sideConsumption = new Map<string, Decimal>();
+  const initial: Record<string, Record<string, number | string | boolean>> = {};
   let initialNav = new Decimal(0);
+  let actualSeedSpendTotal = new Decimal(0);
+  const seedFeeStats = new Map<
+    string,
+    { buyFeeUsd: Decimal; buyFeeBase: Decimal; buyVolumeUsd: Decimal }
+  >();
+  for (const venueId of input.venues) {
+    seedFeeStats.set(venueId, {
+      buyFeeUsd: new Decimal(0),
+      buyFeeBase: new Decimal(0),
+      buyVolumeUsd: new Decimal(0),
+    });
+  }
 
   for (const venueId of input.venues) {
     const venueBooks = input.booksByVenue.get(venueId) ?? [];
-    const markBook = latestBookAtOrBefore(venueBooks, startAt);
-    if (markBook === undefined || startAt - markBook.fetchedAt > input.maxBookAgeMs) {
+    const initialBook = freshBookAtOrBefore(venueBooks, initialAt, input.maxBookAgeMs);
+    if (initialBook.status !== 'fresh' || initialBook.book === null) {
       unknown.push(`missing_initial_book:${venueId}`);
       continue;
     }
+    const markBook = initialBook.book;
     const mark = midPrice(markBook);
     if (mark.lte(0)) {
       unknown.push(`invalid_initial_mark:${venueId}`);
       continue;
     }
     const feeBps = input.fees[venueId] ?? new Decimal(0);
-    const startingCashUsd = input.initialUsdt.plus(input.initialBaseUsd);
-    const buildQuoteBudget = input.initialBaseUsd.mul(TEN_THOUSAND).div(TEN_THOUSAND.plus(feeBps));
+    const availableSeedCashUsd = input.initialUsdt.plus(input.initialBaseUsd);
+    const buildQuoteBudget = input.initialBaseUsd;
     const constraint = input.constraints.get(venueId)!;
-    const rawBuild = walkBuyAsks(markBook.asks, buildQuoteBudget);
-    const buildQuantity = fitTakerQuantity(
-      rawBuild.baseAmount,
-      rawBuild.baseAmount,
-      constraint,
-      markBook.asks[0]!.price,
+    const seedPlan = planOrdinarySpotSeed({
+      asks: markBook.asks,
+      bids: markBook.bids,
+      buyConstraint: constraint,
+      sellConstraint: constraint,
+      buyFeeBps: feeBps,
+      sellFeeBps: feeBps,
+      availableCashUsd: availableSeedCashUsd,
+      targetQuoteBudgetUsd: buildQuoteBudget,
+    });
+    if (!seedPlan.ok) {
+      if (seedPlan.reason === 'target_budget_below_minimum_legal_inventory') {
+        unknown.push(`initial_inventory_budget_below_legal_minimum:${venueId}`);
+      } else if (seedPlan.reason === 'insufficient_initial_cash') {
+        unknown.push(`insufficient_initial_cash:${venueId}`);
+      } else if (seedPlan.reason === 'insufficient_initial_buy_depth') {
+        unknown.push(`insufficient_initial_depth:${venueId}`);
+      } else {
+        unknown.push(`initial_inventory_not_liquidatable:${venueId}`);
+      }
+      continue;
+    }
+    const seed = seedPlan.seed;
+    const actualSeedSpendUsd = seed.quoteSpentUsd;
+    const startingCashUsd = input.initialUsdt.plus(actualSeedSpendUsd);
+    const baseQty = seed.netBaseQty;
+    const seedAskConsumption = allocateAskConsumption(
+      markBook.asks,
+      seed.grossBaseQty,
+      seed.quoteSpentUsd,
     );
-    const build =
-      buildQuantity === null
-        ? { ...rawBuild, baseAmount: new Decimal(0), quoteSpent: new Decimal(0), filled: false }
-        : walkBuyBaseWithinTakerBudget(markBook.asks, buildQuantity, buildQuoteBudget);
-    if (!build.filled || !buildQuantity || build.baseAmount.lt(buildQuantity)) {
-      unknown.push(`insufficient_initial_depth:${venueId}`);
-      continue;
-    }
-    const buildSellConstraint = input.constraints.get(venueId)!;
-    const buildSellQuantity = floorToStep(build.baseAmount, buildSellConstraint.amountStep);
-    if (
-      buildSellQuantity.lt(build.baseAmount) ||
-      (buildSellConstraint.minAmount !== null &&
-        buildSellQuantity.lt(buildSellConstraint.minAmount))
-    ) {
-      unknown.push(`initial_inventory_not_liquidatable:${venueId}`);
-      continue;
-    }
-    const buildNotional = walkSellBids(markBook.bids, build.baseAmount);
-    if (
-      !buildNotional.filled ||
-      buildNotional.quoteReceived.lt(buildSellConstraint.minNotional ?? new Decimal(0))
-    ) {
-      unknown.push(`initial_inventory_not_liquidatable:${venueId}`);
-      continue;
-    }
-    const buildFee = build.quoteSpent.mul(feeBps).div(TEN_THOUSAND);
-    const baseQty = build.baseAmount;
-    const cashAfterBuild = startingCashUsd.minus(build.quoteSpent).minus(buildFee);
+    recordSideConsumption({
+      ledger: sideConsumption,
+      venueId,
+      symbol: markBook.unifiedSymbol,
+      side: 'asks',
+      levels: markBook.asks,
+      consumedByPrice: seedAskConsumption,
+    });
+    const cashAfterBuild = startingCashUsd.minus(actualSeedSpendUsd);
+    const seedStats = seedFeeStats.get(venueId)!;
+    seedStats.buyFeeUsd = seedStats.buyFeeUsd.plus(seed.buyFeeValueUsd);
+    seedStats.buyFeeBase = seedStats.buyFeeBase.plus(seed.buyFeeBaseQty);
+    seedStats.buyVolumeUsd = seedStats.buyVolumeUsd.plus(seed.quoteSpentUsd);
     const state: VenueState = {
       usdt: cashAfterBuild,
       initialUsdtAfterBuild: cashAfterBuild,
+      seedActualSpendUsd: actualSeedSpendUsd,
+      seedTargetBudgetUsd: buildQuoteBudget,
       base: baseQty,
       initialBaseQty: baseQty,
       initialMarkPrice: mark,
@@ -459,26 +654,51 @@ function runSplit(input: {
       minBase: baseQty,
     };
     states.set(venueId, state);
-    initialNav = initialNav.plus(input.initialUsdt).plus(input.initialBaseUsd);
+    initialNav = initialNav.plus(startingCashUsd);
+    actualSeedSpendTotal = actualSeedSpendTotal.plus(actualSeedSpendUsd);
     initial[venueId] = {
       buildBookReceivedAt: markBook.fetchedAt,
       startingCashUsd: numberJson(startingCashUsd),
-      buildQuoteSpentUsd: numberJson(build.quoteSpent),
-      buildFeeUsd: numberJson(buildFee),
+      availableSeedCashUsd: numberJson(availableSeedCashUsd),
+      buildActualSeedSpendUsd: numberJson(actualSeedSpendUsd),
+      buildTargetBudgetUsd: numberJson(seed.targetQuoteBudgetUsd),
+      buildTargetBudgetBaseQty: decimalJson(seed.targetBudgetBaseQty),
+      buildBudgetDifferenceUsd: numberJson(seed.quoteBudgetDifferenceUsd),
+      buildBudgetOverrunUsd: numberJson(seed.quoteBudgetOverrunUsd),
+      buildBudgetUnderfillUsd: numberJson(seed.quoteBudgetUnderfillUsd),
+      buildGrossBaseQty: decimalJson(seed.grossBaseQty),
+      buildBuyFeeBaseQty: decimalJson(seed.buyFeeBaseQty),
+      buildNetBaseQty: decimalJson(seed.netBaseQty),
+      buildSellableBaseQty: decimalJson(seed.sellableBaseQty),
+      buildUnsellableBaseQty: decimalJson(seed.unsellableBaseQty),
+      buildMinimumSellableBaseQty: decimalJson(seed.minimumSellableBaseQty),
+      buildMinimumGrossBaseQty: decimalJson(seed.minimumGrossBaseQty),
+      buildMinimumQuoteUsd: numberJson(seed.minimumBuildQuoteUsd),
+      buildInitialSellGrossQuoteUsd: numberJson(seed.initialSellGrossQuoteUsd),
+      buildInitialSellNetQuoteUsd: numberJson(seed.initialSellNetQuoteUsd),
+      buildFeeValueUsd: numberJson(seed.buyFeeValueUsd),
+      buildFeeBps: numberJson(feeBps),
+      buildQuoteSpentUsd: numberJson(seed.quoteSpentUsd),
+      buildFeeUsd: numberJson(seed.buyFeeValueUsd),
+      seedPartial: seed.partial,
+      seedPartialReasons: seed.partialReasons.join('|'),
       usdtUsd: numberJson(cashAfterBuild),
       baseQty: decimalJson(baseQty),
       baseMarkPrice: numberJson(mark),
-      baseCostUsd: numberJson(build.quoteSpent.plus(buildFee)),
+      cashCostUsd: numberJson(seed.quoteSpentUsd),
+      baseCostBasisUsd: numberJson(seed.quoteSpentUsd.plus(seed.buyFeeValueUsd)),
+      baseCostUsd: numberJson(seed.quoteSpentUsd.plus(seed.buyFeeValueUsd)),
     };
   }
   const cashAfterInitialBuild = [...states.values()].reduce(
     (sum, state) => sum.plus(state.usdt),
     new Decimal(0),
   );
+  if (!cashAfterInitialBuild.plus(actualSeedSpendTotal).eq(initialNav)) {
+    throw new Error('initial NAV invariant violated: cash plus actual seed spend must equal NAV');
+  }
 
   const trades: TradePoint[] = [];
-  const claimedExecutionBooks = new Map<string, TakerExecutionTradeActivity>();
-  const claimedSides = new Map<string, TakerExecutionTradeActivity>();
   let cumulativeCashFlow = new Decimal(0);
   let signals = 0;
   const directionAudit = new Map<string, DirectionAudit>();
@@ -603,137 +823,59 @@ function runSplit(input: {
         unknown.push(`missing_initial_state:${buyVenueId}:${sellVenueId}`);
         continue;
       }
-      const spendableQuote = takerBuyQuoteBudget(buyState.usdt, buyFeeBps);
-      const buyBudget = spendableQuote.lt(input.tradeNotionalUsd)
-        ? spendableQuote
-        : input.tradeNotionalUsd;
-      if (buyBudget.lte(0)) {
-        increment(rejections, 'buy_venue_no_usdt');
-        continue;
-      }
-      const buyAtBudget = walkBuyAsks(buyBook.asks, buyBudget);
-      if (buyAtBudget.baseAmount.lte(0)) {
-        increment(rejections, 'buy_venue_no_depth');
-        continue;
-      }
-      if (sellState.base.lte(0)) {
-        increment(rejections, 'sell_venue_no_base');
-        continue;
-      }
-      const sellAtInventory = walkSellBids(sellBook.bids, sellState.base);
-      if (sellAtInventory.baseAmount.lte(0)) {
-        increment(rejections, 'sell_venue_no_depth');
-        continue;
-      }
-      const targetBase = buyAtBudget.baseAmount.lt(sellAtInventory.baseAmount)
-        ? buyAtBudget.baseAmount
-        : sellAtInventory.baseAmount;
       const buyConstraint = input.constraints.get(buyVenueId)!;
       const sellConstraint = input.constraints.get(sellVenueId)!;
-      const quantity = fitTakerQuantity(
-        targetBase,
-        sellState.base,
-        commonTakerOrderConstraint(buyConstraint, sellConstraint),
-        Decimal.min(buyBook.asks[0]!.price, sellBook.bids[0]!.price),
-      );
-      if (quantity === null) {
-        increment(rejections, 'below_order_constraints');
-        continue;
-      }
-      const buy = walkBuyBaseWithinTakerBudget(buyBook.asks, quantity, buyBudget);
-      if (buy.baseAmount.lte(0)) {
-        increment(rejections, 'matched_zero');
-        continue;
-      }
-      const sell = walkSellBids(sellBook.bids, buy.baseAmount);
-      if (sell.baseAmount.lte(0)) {
-        increment(rejections, 'sell_venue_no_depth');
-        continue;
-      }
-      if (sell.baseAmount.lt(quantity) || buy.baseAmount.lt(quantity)) {
-        increment(rejections, 'matched_zero');
-        continue;
-      }
-      const buyFee = buy.quoteSpent.mul(buyFeeBps).div(TEN_THOUSAND);
-      const sellFee = sell.quoteReceived.mul(sellFeeBps).div(TEN_THOUSAND);
-      const cashFlow = sell.quoteReceived.minus(sellFee).minus(buy.quoteSpent).minus(buyFee);
-      const actualNetBps = takerExecutionNetBps({
-        buyQuoteUsd: buy.quoteSpent,
-        buyFeeUsd: buyFee,
-        sellQuoteUsd: sell.quoteReceived,
-        sellFeeUsd: sellFee,
+      const planned = planOrdinarySpotMatchedFill({
+        buyAsks: buyBook.asks,
+        sellBids: sellBook.bids,
+        buyConstraint,
+        sellConstraint,
+        buyFeeBps,
+        sellFeeBps,
+        buyCashUsd: buyState.usdt,
+        sellInventoryBase: sellState.base,
+        clipQuoteUsd: input.tradeNotionalUsd,
       });
-      if (!takerNetPassesThreshold(actualNetBps, input.minExecutableNetBps)) {
+      if (!planned.ok) {
+        increment(rejections, rejectionReasonForMatchFailure(planned.reason));
+        continue;
+      }
+      const plannedFill = planned.fill;
+      if (!takerNetPassesThreshold(plannedFill.netBps, input.minExecutableNetBps)) {
         increment(rejections, 'actual_below_executable_net');
         continue;
       }
-      const executionOpportunityKey = `${buyVenueId}->${sellVenueId}:${takerExecutionOpportunityKey({ buyBook, sellBook })}`;
-      const buyVenueActivity = takerTradeActivityAtOrBefore(
-        input.publicTradesByVenue.get(buyVenueId) ?? [],
-        executionAt,
+      const buyConsumption = allocateAskConsumption(
+        buyBook.asks,
+        plannedFill.grossBuyBaseQty,
+        plannedFill.buyQuoteUsd,
       );
-      const sellVenueActivity = takerTradeActivityAtOrBefore(
-        input.publicTradesByVenue.get(sellVenueId) ?? [],
-        executionAt,
-      );
-      const buyVenueBuyAggressorBaseQty = takerTradeVolumeAtOrBefore(
-        input.publicTradesByVenue.get(buyVenueId) ?? [],
-        executionAt,
-      ).buyAggressorBaseQty;
-      const sellVenueSellAggressorBaseQty = takerTradeVolumeAtOrBefore(
-        input.publicTradesByVenue.get(sellVenueId) ?? [],
-        executionAt,
-      ).sellAggressorBaseQty;
+      const sellConsumption = allocateBidConsumption(sellBook.bids, plannedFill.soldBaseQty);
       if (
-        !claimTakerExecutionOpportunity(claimedExecutionBooks, executionOpportunityKey, {
-          buyVenueBuyAggressorCount: buyVenueActivity.buyAggressorCount,
-          sellVenueSellAggressorCount: sellVenueActivity.sellAggressorCount,
-          buyVenueBuyAggressorBaseQty,
-          sellVenueSellAggressorBaseQty,
-          requiredBuyVenueBuyBaseQty: buy.baseAmount,
-          requiredSellVenueSellBaseQty: sell.baseAmount,
+        !sideHasAvailableDepth({
+          ledger: sideConsumption,
+          venueId: buyVenueId,
+          symbol: buyBook.unifiedSymbol,
+          side: 'asks',
+          levels: buyBook.asks,
+          requiredByPrice: buyConsumption,
+        }) ||
+        !sideHasAvailableDepth({
+          ledger: sideConsumption,
+          venueId: sellVenueId,
+          symbol: sellBook.unifiedSymbol,
+          side: 'bids',
+          levels: sellBook.bids,
+          requiredByPrice: sellConsumption,
         })
       ) {
         increment(rejections, 'duplicate_execution_opportunity');
         continue;
       }
-      const sideClaims = [
-        {
-          key: `${buyVenueId}|${buyBook.unifiedSymbol}|${buyBook.id}|asks`,
-          count: buyVenueActivity.buyAggressorCount,
-          quantity: buyVenueBuyAggressorBaseQty,
-        },
-        {
-          key: `${sellVenueId}|${sellBook.unifiedSymbol}|${sellBook.id}|bids`,
-          count: sellVenueActivity.sellAggressorCount,
-          quantity: sellVenueSellAggressorBaseQty,
-        },
-      ];
-      if (
-        !sideClaims.every((claim) =>
-          claimTakerExecutionOpportunity(claimedSides, claim.key, {
-            buyVenueBuyAggressorCount: claim.count,
-            sellVenueSellAggressorCount: claim.count,
-            buyVenueBuyAggressorBaseQty: claim.quantity,
-            sellVenueSellAggressorBaseQty: claim.quantity,
-            requiredBuyVenueBuyBaseQty: quantity,
-            requiredSellVenueSellBaseQty: quantity,
-          }),
-        )
-      ) {
-        increment(rejections, 'duplicate_execution_opportunity');
-        continue;
-      }
-      const partialReasons: string[] = [];
-      if (spendableQuote.lt(input.tradeNotionalUsd)) partialReasons.push('buy_cash');
-      if (sellState.base.lt(buyAtBudget.baseAmount)) partialReasons.push('sell_inventory');
-      if (!buyAtBudget.filled) partialReasons.push('buy_depth');
-      if (!sellAtInventory.filled) partialReasons.push('sell_depth');
-
-      buyState.usdt = buyState.usdt.minus(buy.quoteSpent).minus(buyFee);
-      buyState.base = buyState.base.plus(buy.baseAmount);
-      sellState.usdt = sellState.usdt.plus(sell.quoteReceived).minus(sellFee);
-      sellState.base = sellState.base.minus(sell.baseAmount);
+      buyState.usdt = buyState.usdt.minus(plannedFill.buyQuoteUsd);
+      buyState.base = buyState.base.plus(plannedFill.netBuyBaseQty);
+      sellState.usdt = sellState.usdt.plus(plannedFill.sellNetQuoteUsd);
+      sellState.base = sellState.base.minus(plannedFill.soldBaseQty);
       if (
         buyState.usdt.lt(0) ||
         sellState.usdt.lt(0) ||
@@ -750,12 +892,13 @@ function runSplit(input: {
             `sellUsdt=${sellState.usdt.toFixed()}`,
             `buyBase=${buyState.base.toFixed()}`,
             `sellBase=${sellState.base.toFixed()}`,
-            `buyBudget=${buyBudget.toFixed()}`,
-            `buyQuote=${buy.quoteSpent.toFixed()}`,
-            `buyFee=${buyFee.toFixed()}`,
-            `sellBase=${sell.baseAmount.toFixed()}`,
-            `sellQuote=${sell.quoteReceived.toFixed()}`,
-            `sellFee=${sellFee.toFixed()}`,
+            `buyQuote=${plannedFill.buyQuoteUsd.toFixed()}`,
+            `buyGrossBase=${plannedFill.grossBuyBaseQty.toFixed()}`,
+            `buyFeeBase=${plannedFill.buyFeeBaseQty.toFixed()}`,
+            `buyNetBase=${plannedFill.netBuyBaseQty.toFixed()}`,
+            `sellBase=${plannedFill.soldBaseQty.toFixed()}`,
+            `sellQuote=${plannedFill.sellGrossQuoteUsd.toFixed()}`,
+            `sellFee=${plannedFill.sellFeeQuoteUsd.toFixed()}`,
           ].join(' '),
         );
       }
@@ -763,20 +906,43 @@ function runSplit(input: {
       if (buyState.base.lt(buyState.minBase)) buyState.minBase = buyState.base;
       if (sellState.usdt.lt(sellState.minUsdt)) sellState.minUsdt = sellState.usdt;
       if (sellState.base.lt(sellState.minBase)) sellState.minBase = sellState.base;
+      recordSideConsumption({
+        ledger: sideConsumption,
+        venueId: buyVenueId,
+        symbol: buyBook.unifiedSymbol,
+        side: 'asks',
+        levels: buyBook.asks,
+        consumedByPrice: buyConsumption,
+      });
+      recordSideConsumption({
+        ledger: sideConsumption,
+        venueId: sellVenueId,
+        symbol: sellBook.unifiedSymbol,
+        side: 'bids',
+        levels: sellBook.bids,
+        consumedByPrice: sellConsumption,
+      });
       buyState.lastMid = midPrice(buyBook);
       sellState.lastMid = midPrice(sellBook);
-      cumulativeCashFlow = cumulativeCashFlow.plus(cashFlow);
+      cumulativeCashFlow = cumulativeCashFlow.plus(plannedFill.cashFlowUsd);
       let equityPnl = new Decimal(0);
+      let equityKnown = true;
       for (const [venueId, state] of states) {
-        const mark = latestBookAtOrBefore(input.booksByVenue.get(venueId) ?? [], executionAt);
-        if (mark === undefined || executionAt - mark.fetchedAt > input.maxBookAgeMs) {
+        const mark = freshBookAtOrBefore(
+          input.booksByVenue.get(venueId) ?? [],
+          executionAt,
+          input.maxBookAgeMs,
+        );
+        if (mark.status !== 'fresh' || mark.book === null) {
           unknown.push(`missing_equity_mark:${venueId}:${executionAt}`);
+          equityKnown = false;
           continue;
         }
-        state.lastMid = midPrice(mark);
+        state.lastMid = midPrice(mark.book);
         equityPnl = equityPnl.plus(state.usdt).plus(state.base.mul(state.lastMid));
       }
       equityPnl = equityPnl.minus(initialNav);
+      if (!equityKnown) unknown.push(`unknown_equity_pnl:${executionAt}`);
       trades.push({
         split:
           input.name === 'continuous'
@@ -791,24 +957,30 @@ function runSplit(input: {
         sellVenueId,
         signalGrossBps,
         executableNetBps: probe.netBps,
-        actualNetBps,
-        baseAmount: buy.baseAmount,
-        buyQuoteUsd: buy.quoteSpent,
-        buyFeeUsd: buyFee,
-        sellQuoteUsd: sell.quoteReceived,
-        sellFeeUsd: sellFee,
-        cashFlowUsd: cashFlow,
+        actualNetBps: plannedFill.netBps,
+        baseAmount: plannedFill.soldBaseQty,
+        soldBaseAmount: plannedFill.soldBaseQty,
+        grossBuyBaseAmount: plannedFill.grossBuyBaseQty,
+        buyFeeBaseAmount: plannedFill.buyFeeBaseQty,
+        netBuyBaseAmount: plannedFill.netBuyBaseQty,
+        buyFeeBps,
+        sellFeeBps,
+        buyQuoteUsd: plannedFill.buyQuoteUsd,
+        buyFeeUsd: plannedFill.buyFeeValueUsd,
+        sellQuoteUsd: plannedFill.sellGrossQuoteUsd,
+        sellFeeUsd: plannedFill.sellFeeQuoteUsd,
+        cashFlowUsd: plannedFill.cashFlowUsd,
         cumulativeCashFlowUsd: cumulativeCashFlow,
-        equityPnlUsd: equityPnl,
+        equityPnlUsd: equityKnown ? equityPnl : null,
         buyBookReceivedAt: buyBook.fetchedAt,
         sellBookReceivedAt: sellBook.fetchedAt,
         buyBookAgeMs: selected.selection.buyBookAgeMs,
         sellBookAgeMs: selected.selection.sellBookAgeMs,
         bookGapMs: selected.selection.gapMs,
-        partial: partialReasons.length > 0,
-        partialReasons: [...new Set(partialReasons)],
-        buyLevelsConsumed: buy.levelsConsumed,
-        sellLevelsConsumed: sell.levelsConsumed,
+        partial: plannedFill.partial,
+        partialReasons: plannedFill.partialReasons,
+        buyLevelsConsumed: plannedFill.buyLevelsConsumed,
+        sellLevelsConsumed: plannedFill.sellLevelsConsumed,
       });
     }
   }
@@ -860,20 +1032,38 @@ function runSplit(input: {
       ]),
   );
 
-  const finalBeforeLiquidation: Record<string, Record<string, number | string>> = {};
+  const finalBeforeLiquidation: Record<
+    string,
+    Record<string, number | string | boolean | null>
+  > = {};
   let totalBaseBeforeLiquidation = new Decimal(0);
   let markPnl = new Decimal(0);
+  let terminalMarksComplete = true;
   for (const venueId of input.venues) {
     const state = states.get(venueId);
-    if (state === undefined) continue;
-    const finalBook = latestBookAtOrBefore(input.booksByVenue.get(venueId) ?? [], endAt);
-    if (finalBook !== undefined && endAt - finalBook.fetchedAt <= input.maxBookAgeMs)
-      state.lastMid = midPrice(finalBook);
-    if (finalBook === undefined || endAt - finalBook.fetchedAt > input.maxBookAgeMs)
+    if (state === undefined) {
+      terminalMarksComplete = false;
+      continue;
+    }
+    const terminalMark = freshBookAtOrBefore(
+      input.booksByVenue.get(venueId) ?? [],
+      endAt,
+      input.maxBookAgeMs,
+    );
+    const terminalMarkPrice =
+      terminalMark.status === 'fresh' && terminalMark.book !== null
+        ? midPrice(terminalMark.book)
+        : null;
+    if (terminalMarkPrice === null) {
+      terminalMarksComplete = false;
       unknown.push(`missing_final_mark:${venueId}`);
-    finalBeforeLiquidation[venueId] = serializeVenueState(state);
+    } else {
+      state.lastMid = terminalMarkPrice;
+    }
+    finalBeforeLiquidation[venueId] = serializeVenueState(state, terminalMarkPrice);
     totalBaseBeforeLiquidation = totalBaseBeforeLiquidation.plus(state.base);
-    markPnl = markPnl.plus(state.usdt).plus(state.base.mul(state.lastMid));
+    if (terminalMarkPrice !== null)
+      markPnl = markPnl.plus(state.usdt).plus(state.base.mul(terminalMarkPrice));
   }
   markPnl = markPnl.minus(initialNav);
 
@@ -882,6 +1072,9 @@ function runSplit(input: {
   let totalLiquidationProceeds = new Decimal(0);
   let totalLiquidationFees = new Decimal(0);
   let totalResidualBase = new Decimal(0);
+  const liquidationFeeByVenue = new Map<string, Decimal>(
+    input.venues.map((venueId) => [venueId, new Decimal(0)]),
+  );
   for (const venueId of input.venues) {
     const state = states.get(venueId);
     const stateRecord: Record<string, unknown> = {};
@@ -891,8 +1084,12 @@ function runSplit(input: {
       liquidationVenues[venueId] = stateRecord;
       continue;
     }
-    const finalBook = latestBookAtOrBefore(input.booksByVenue.get(venueId) ?? [], endAt);
-    if (finalBook === undefined || endAt - finalBook.fetchedAt > input.maxBookAgeMs) {
+    const terminalBook = freshBookAtOrBefore(
+      input.booksByVenue.get(venueId) ?? [],
+      endAt,
+      input.maxBookAgeMs,
+    );
+    if (terminalBook.status !== 'fresh' || terminalBook.book === null) {
       liquidationComplete = false;
       unknown.push(`missing_final_book:${venueId}`);
       stateRecord.unknown = 'missing_final_book';
@@ -900,6 +1097,7 @@ function runSplit(input: {
       totalResidualBase = totalResidualBase.plus(state.base);
       continue;
     }
+    const finalBook = terminalBook.book;
     const preBase = state.base;
     if (preBase.lt(0)) unknown.push(`negative_terminal_base:${venueId}`);
     const terminal = liquidateTakerTerminalInventory({
@@ -914,6 +1112,7 @@ function runSplit(input: {
     totalResidualBase = totalResidualBase.plus(terminal.residualBaseQty);
     totalLiquidationProceeds = totalLiquidationProceeds.plus(terminal.grossProceedsUsd);
     totalLiquidationFees = totalLiquidationFees.plus(terminal.feeUsd);
+    liquidationFeeByVenue.set(venueId, liquidationFeeByVenue.get(venueId)!.plus(terminal.feeUsd));
     if (!terminal.complete) liquidationComplete = false;
     for (const reason of terminal.reasons) {
       liquidationComplete = false;
@@ -935,6 +1134,10 @@ function runSplit(input: {
     .plus(totalLiquidationProceeds)
     .minus(totalLiquidationFees);
   const cashConservation = {
+    startingCashUsd: decimalJson(initialNav),
+    actualSeedSpendUsd: decimalJson(actualSeedSpendTotal),
+    cashAfterInitialBuildUsd: decimalJson(cashAfterInitialBuild),
+    initialNavUsd: decimalJson(initialNav),
     expectedFinalCashUsd: decimalJson(expectedFinalCash),
     actualFinalCashUsd: decimalJson(finalCash),
     differenceUsd: decimalJson(
@@ -963,8 +1166,12 @@ function runSplit(input: {
       buyHoldVenues[venueId] = venue;
       continue;
     }
-    const finalBook = latestBookAtOrBefore(input.booksByVenue.get(venueId) ?? [], endAt);
-    if (finalBook === undefined || endAt - finalBook.fetchedAt > input.maxBookAgeMs) {
+    const terminalBook = freshBookAtOrBefore(
+      input.booksByVenue.get(venueId) ?? [],
+      endAt,
+      input.maxBookAgeMs,
+    );
+    if (terminalBook.status !== 'fresh' || terminalBook.book === null) {
       buyHoldComplete = false;
       unknown.push(`missing_final_mark:${venueId}`);
       venue.unknown = 'missing_final_mark';
@@ -972,6 +1179,7 @@ function runSplit(input: {
       buyHoldVenues[venueId] = venue;
       continue;
     }
+    const finalBook = terminalBook.book;
     const finalMid = midPrice(finalBook);
     const markValue = state.initialUsdtAfterBuild.plus(state.initialBaseQty.mul(finalMid));
     buyHoldMarkValue = buyHoldMarkValue.plus(markValue);
@@ -997,6 +1205,13 @@ function runSplit(input: {
     venue.finalMidPrice = numberJson(finalMid);
     venue.finalBidPrice = numberJson(finalBook.bids[0]!.price);
     venue.initialBaseQty = decimalJson(state.initialBaseQty);
+    venue.initialCashUsd = numberJson(state.initialUsdtAfterBuild);
+    venue.actualSeedSpendUsd = numberJson(state.seedActualSpendUsd);
+    venue.seedBudgetUsd = numberJson(state.seedTargetBudgetUsd);
+    venue.initialBaseMarkValueUsd = numberJson(state.initialBaseQty.mul(state.initialMarkPrice));
+    venue.initialNavUsd = numberJson(
+      state.initialUsdtAfterBuild.plus(state.initialBaseQty.mul(state.initialMarkPrice)),
+    );
     venue.soldBaseQty = decimalJson(terminal.soldBaseQty);
     venue.grossProceedsUsd = numberJson(terminal.grossProceedsUsd);
     venue.feeUsd = numberJson(terminal.feeUsd);
@@ -1036,44 +1251,70 @@ function runSplit(input: {
   }
   const feeStats = new Map<
     string,
-    { buyFeeUsd: Decimal; sellFeeUsd: Decimal; buyVolumeUsd: Decimal; sellVolumeUsd: Decimal }
+    {
+      seedBuyFeeUsd: Decimal;
+      seedBuyFeeBase: Decimal;
+      seedBuyVolumeUsd: Decimal;
+      tradeBuyFeeUsd: Decimal;
+      tradeBuyVolumeUsd: Decimal;
+      sellFeeUsd: Decimal;
+      sellVolumeUsd: Decimal;
+      liquidationFeeUsd: Decimal;
+    }
   >();
   for (const venueId of input.venues) {
+    const seed = seedFeeStats.get(venueId)!;
     feeStats.set(venueId, {
-      buyFeeUsd: new Decimal(0),
+      seedBuyFeeUsd: seed.buyFeeUsd,
+      seedBuyFeeBase: seed.buyFeeBase,
+      seedBuyVolumeUsd: seed.buyVolumeUsd,
+      tradeBuyFeeUsd: new Decimal(0),
+      tradeBuyVolumeUsd: new Decimal(0),
       sellFeeUsd: new Decimal(0),
-      buyVolumeUsd: new Decimal(0),
       sellVolumeUsd: new Decimal(0),
+      liquidationFeeUsd: liquidationFeeByVenue.get(venueId) ?? new Decimal(0),
     });
   }
   for (const trade of trades) {
     const buy = feeStats.get(trade.buyVenueId)!;
-    buy.buyFeeUsd = buy.buyFeeUsd.plus(trade.buyFeeUsd);
-    buy.buyVolumeUsd = buy.buyVolumeUsd.plus(trade.buyQuoteUsd);
+    buy.tradeBuyFeeUsd = buy.tradeBuyFeeUsd.plus(trade.buyFeeUsd);
+    buy.tradeBuyVolumeUsd = buy.tradeBuyVolumeUsd.plus(trade.buyQuoteUsd);
     const sell = feeStats.get(trade.sellVenueId)!;
     sell.sellFeeUsd = sell.sellFeeUsd.plus(trade.sellFeeUsd);
     sell.sellVolumeUsd = sell.sellVolumeUsd.plus(trade.sellQuoteUsd);
   }
   const feeSummary = {
+    accounting: 'base_buy_fee_valued_at_actual_buy_price_plus_quote_sell_fee',
     byVenue: Object.fromEntries(
       input.venues.map((venueId) => {
         const stats = feeStats.get(venueId)!;
+        const buyFeeUsd = stats.seedBuyFeeUsd.plus(stats.tradeBuyFeeUsd);
+        const buyVolumeUsd = stats.seedBuyVolumeUsd.plus(stats.tradeBuyVolumeUsd);
         return [
           venueId,
           {
             takerBps: numberJson(input.fees[venueId] ?? new Decimal(0)),
-            buyVolumeUsd: numberJson(stats.buyVolumeUsd),
+            seedBuyFeeUsd: numberJson(stats.seedBuyFeeUsd),
+            seedBuyFeeBaseQty: decimalJson(stats.seedBuyFeeBase),
+            tradeBuyFeeUsd: numberJson(stats.tradeBuyFeeUsd),
+            buyVolumeUsd: numberJson(buyVolumeUsd),
             sellVolumeUsd: numberJson(stats.sellVolumeUsd),
-            buyFeeUsd: numberJson(stats.buyFeeUsd),
+            buyFeeUsd: numberJson(buyFeeUsd),
             sellFeeUsd: numberJson(stats.sellFeeUsd),
-            totalFeeUsd: numberJson(stats.buyFeeUsd.plus(stats.sellFeeUsd)),
+            liquidationFeeUsd: numberJson(stats.liquidationFeeUsd),
+            totalFeeUsd: numberJson(buyFeeUsd.plus(stats.sellFeeUsd).plus(stats.liquidationFeeUsd)),
           },
         ];
       }),
     ),
     totalFeeUsd: numberJson(
       [...feeStats.values()].reduce(
-        (sum, stats) => sum.plus(stats.buyFeeUsd).plus(stats.sellFeeUsd),
+        (sum, stats) =>
+          sum
+            .plus(stats.seedBuyFeeUsd)
+            .plus(stats.tradeBuyFeeUsd)
+            .plus(stats.sellFeeUsd)
+            .plus(stats.liquidationFeeUsd),
         new Decimal(0),
       ),
     ),
@@ -1094,7 +1335,7 @@ function runSplit(input: {
     reasons: validityReasons,
     criteria: STRICT_VALIDITY,
     observed: {
-      twoLegFilledOrders: trades.length,
+      twoLegFilledOrders: trades.filter((trade) => trade.partial === false).length,
       durationMs,
       distinctMarkets: 1,
       marketDiversityEvaluatedAtPortfolioLevel: true,
@@ -1110,6 +1351,7 @@ function runSplit(input: {
     trades,
     rejections,
     unknown,
+    terminalMarksComplete,
     initial,
     initialNavUsd: numberJson(initialNav),
     minimumBalances,
@@ -1130,21 +1372,17 @@ function runSplit(input: {
       totalFeesUsd: numberJson(totalLiquidationFees),
       residualBaseQty: decimalJson(totalResidualBase),
       finalCashUsd: numberJson(finalCash),
-      markToMarketPnlUsd: unknown.some(
-        (reason) =>
-          reason.startsWith('missing_initial') ||
-          reason.startsWith('missing_final_book') ||
-          reason.startsWith('missing_final_mark'),
-      )
-        ? null
-        : numberJson(markPnl),
+      terminalMarkStatus: terminalMarksComplete ? 'COMPLETE' : 'MISSING_OR_STALE',
+      markToMarketPnlUsd: terminalMarksComplete ? numberJson(markPnl) : null,
       strategyPnlUsd: strategyLiquidationPnl === null ? null : numberJson(strategyLiquidationPnl),
       complete: liquidationComplete,
     },
     curve: (() => {
       const curve = buildTakerNetValueCurve([
         { at: startAt, equityPnlUsd: new Decimal(0) },
-        ...trades.map((trade) => ({ at: trade.at, equityPnlUsd: trade.equityPnlUsd })),
+        ...trades.flatMap((trade) =>
+          trade.equityPnlUsd === null ? [] : [{ at: trade.at, equityPnlUsd: trade.equityPnlUsd }],
+        ),
         ...(strategyLiquidationPnl === null
           ? []
           : [{ at: endAt, equityPnlUsd: strategyLiquidationPnl }]),
@@ -1185,18 +1423,27 @@ function tradeCsvRow(trade: TradePoint): string {
     trade.executableNetBps.toFixed(6),
     trade.actualNetBps.toFixed(6),
     trade.baseAmount.toFixed(10),
+    trade.soldBaseAmount.toFixed(10),
+    trade.grossBuyBaseAmount.toFixed(10),
+    trade.buyFeeBaseAmount.toFixed(10),
+    trade.netBuyBaseAmount.toFixed(10),
+    trade.buyFeeBps.toFixed(6),
+    trade.sellFeeBps.toFixed(6),
     trade.buyQuoteUsd.toFixed(10),
     trade.buyFeeUsd.toFixed(10),
     trade.sellQuoteUsd.toFixed(10),
     trade.sellFeeUsd.toFixed(10),
     trade.cashFlowUsd.toFixed(10),
     trade.cumulativeCashFlowUsd.toFixed(10),
-    trade.equityPnlUsd.toFixed(10),
+    trade.equityPnlUsd === null ? 'UNKNOWN' : trade.equityPnlUsd.toFixed(10),
+    '',
+    '',
   ].join(',');
 }
 
 function terminalCsvRow(split: SplitResult): string {
   const liquidation = split.liquidation as Record<string, unknown>;
+  const buyHold = split.buyHold as Record<string, unknown>;
   return [
     split.name,
     'terminal_liquidation',
@@ -1204,12 +1451,20 @@ function terminalCsvRow(split: SplitResult): string {
     ...Array.from({ length: 11 }, () => ''),
     String(liquidation.totalBaseBefore),
     '',
-    String(liquidation.totalFeesUsd),
-    String(liquidation.totalGrossProceedsUsd),
     '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    String(liquidation.totalGrossProceedsUsd),
+    String(liquidation.totalFeesUsd),
     '',
     '',
     liquidation.strategyPnlUsd === null ? 'UNKNOWN' : String(liquidation.strategyPnlUsd),
+    String(split.initialNavUsd),
+    buyHold.liquidationPnlUsd === null ? 'UNKNOWN' : String(buyHold.liquidationPnlUsd),
   ].join(',');
 }
 
@@ -1243,6 +1498,11 @@ function main(): void {
   for (const venueId of venues) {
     if (fees[venueId] === undefined) throw new Error(`missing taker fee for venue ${venueId}`);
   }
+  const feeCurrencyPolicyRaw = arg('--fee-currency-policy', 'received_asset');
+  if (feeCurrencyPolicyRaw !== 'received_asset' && feeCurrencyPolicyRaw !== 'unknown') {
+    throw new Error('--fee-currency-policy must be received_asset or unknown');
+  }
+  const feeCurrencyPolicy: SpotFeeCurrencyPolicy = feeCurrencyPolicyRaw;
 
   const metadataPath = resolve(arg('--market-metadata', 'data/backtests/dislocation-markets.json'));
   const metadata = parseMarketMetadataBundle(
@@ -1252,6 +1512,7 @@ function main(): void {
   );
   const constraints = new Map<string, TakerOrderConstraint>();
   const normalizedMarkets = new Map<string, ReturnType<typeof canonicalMarketForEvaluation>>();
+  const rawMarkets = new Map<string, MarketMetadata>();
   for (const venueId of venues) {
     const market = metadata.get(makerMarketKey(venueId, symbol));
     if (market === undefined) {
@@ -1259,6 +1520,9 @@ function main(): void {
         `missing market metadata: ${venueId} ${symbol}; capture current public metadata first`,
       );
     }
+    if (market.quote.trim().toUpperCase() !== 'USDT')
+      throw new Error(`USDT quote is required: ${market.quote}`);
+    rawMarkets.set(venueId, market);
     const canonical = canonicalMarketForEvaluation(market);
     normalizedMarkets.set(venueId, canonical);
     constraints.set(venueId, requireTakerOrderConstraint(canonical));
@@ -1270,10 +1534,8 @@ function main(): void {
     symbols: [symbol],
     maxBookDepth: Number(arg('--depth', '20')),
   });
-  if (data.books.length === 0) throw new Error('no websocket books matched the request');
   const allBooks = asTickBooks(data.books).map((book) => {
-    const market = normalizedMarkets.get(book.venueId)!;
-    if (book.exchangeSymbol === market.exchangeSymbol) return book;
+    const market = rawMarkets.get(book.venueId)!;
     const normalized = normalizeBookForMarket(
       {
         venueId: book.venueId,
@@ -1300,18 +1562,27 @@ function main(): void {
     const list = publicTradesByVenue.get(trade.venueId);
     if (list !== undefined) list.push(trade);
   }
-  const firstAt = allBooks[0]!.fetchedAt;
-  const lastAt = allBooks[allBooks.length - 1]!.fetchedAt;
+  const firstAt = allBooks[0]?.fetchedAt ?? null;
+  const lastAt = allBooks[allBooks.length - 1]?.fetchedAt ?? null;
   const snapshotStartRaw = arg('--snapshot-start', '');
   const snapshotEndRaw = arg('--snapshot-end', '');
-  const snapshotStart = snapshotStartRaw === undefined ? firstAt : Number(snapshotStartRaw);
-  const snapshotEnd = snapshotEndRaw === undefined ? lastAt : Number(snapshotEndRaw);
+  const snapshotStartValue = snapshotStartRaw === undefined ? firstAt : Number(snapshotStartRaw);
+  const snapshotEndValue = snapshotEndRaw === undefined ? lastAt : Number(snapshotEndRaw);
   const cutoffOverrideRaw = arg('--cutoff-at', '');
-  if (!Number.isInteger(snapshotStart) || !Number.isInteger(snapshotEnd))
-    throw new Error('--snapshot-start and --snapshot-end must be integer Unix milliseconds');
-  if (snapshotEnd - lastAt > maxBookAgeMs || snapshotStart >= snapshotEnd)
+  if (
+    typeof snapshotStartValue !== 'number' ||
+    typeof snapshotEndValue !== 'number' ||
+    !Number.isInteger(snapshotStartValue) ||
+    !Number.isInteger(snapshotEndValue)
+  )
     throw new Error(
-      `requested snapshot must be an ordered interval inside the captured books: start=${snapshotStart} end=${snapshotEnd} cutoff=${cutoffOverrideRaw} last=${lastAt}`,
+      '--snapshot-start and --snapshot-end must be integer Unix milliseconds when no books are available',
+    );
+  const snapshotStart = snapshotStartValue;
+  const snapshotEnd = snapshotEndValue;
+  if (snapshotStart >= snapshotEnd)
+    throw new Error(
+      `requested snapshot must be an ordered interval: start=${snapshotStart} end=${snapshotEnd} cutoff=${cutoffOverrideRaw} last=${lastAt}`,
     );
   const cutoffAt =
     cutoffOverrideRaw === undefined
@@ -1319,21 +1590,32 @@ function main(): void {
       : Number(cutoffOverrideRaw);
   if (!Number.isInteger(cutoffAt) || cutoffAt <= snapshotStart || cutoffAt > snapshotEnd)
     throw new Error('--cutoff-at must be inside the snapshot interval');
-  const initialAt = Math.max(
-    ...venues.map((venueId) => {
-      const book = booksByVenue.get(venueId)?.find((book) => book.fetchedAt >= snapshotStart);
-      if (book === undefined) throw new Error(`no initial book at snapshot start: ${venueId}`);
-      return book.fetchedAt;
-    }),
+  const firstBookInRange = (venueId: string, startAt: number, endBefore: number): number | null => {
+    const book = booksByVenue
+      .get(venueId)
+      ?.find((entry) => entry.fetchedAt >= startAt && entry.fetchedAt < endBefore);
+    return book?.fetchedAt ?? null;
+  };
+  const firstInitialBooks = venues.map((venueId) =>
+    firstBookInRange(venueId, snapshotStart, cutoffAt),
   );
+  const trainInitialAt = firstInitialBooks.every((at) => at !== null)
+    ? Math.max(...(firstInitialBooks as number[]))
+    : snapshotStart;
+  const continuousInitialBooks = venues.map((venueId) =>
+    firstBookInRange(venueId, snapshotStart, snapshotEnd),
+  );
+  const continuousInitialAt = continuousInitialBooks.every((at) => at !== null)
+    ? Math.max(...(continuousInitialBooks as number[]))
+    : snapshotStart;
   const trainBooks = allBooks.filter(
-    (book) => book.fetchedAt > initialAt && book.fetchedAt < cutoffAt,
+    (book) => book.fetchedAt > trainInitialAt && book.fetchedAt < cutoffAt,
   );
   const testBooks = allBooks.filter(
     (book) => book.fetchedAt > cutoffAt && book.fetchedAt <= snapshotEnd,
   );
   const continuousBooks = allBooks.filter(
-    (book) => book.fetchedAt > initialAt && book.fetchedAt <= snapshotEnd,
+    (book) => book.fetchedAt > continuousInitialAt && book.fetchedAt <= snapshotEnd,
   );
 
   const common = {
@@ -1353,13 +1635,15 @@ function main(): void {
     ...common,
     name: 'train',
     triggerBooks: trainBooks,
-    initialAt,
+    windowStartAt: snapshotStart,
+    initialAt: trainInitialAt,
     endAt: cutoffAt,
   });
   const test = runSplit({
     ...common,
     name: 'test',
     triggerBooks: testBooks,
+    windowStartAt: cutoffAt,
     initialAt: cutoffAt,
     endAt: snapshotEnd,
   });
@@ -1367,11 +1651,18 @@ function main(): void {
     ...common,
     name: 'continuous',
     triggerBooks: continuousBooks,
-    initialAt,
+    windowStartAt: snapshotStart,
+    initialAt: continuousInitialAt,
     endAt: snapshotEnd,
     labelCutoffAt: cutoffAt,
   });
 
+  const feeVerification = verifyOrdinarySpotReceivedAssetFeeModel({
+    venues,
+    feesBps: fees,
+    feeCurrencyPolicy,
+  });
+  const feeCurrencyVerified = feeVerification.verified;
   const curve = [...train.trades, ...test.trades];
   const payload = {
     generatedAt: new Date().toISOString(),
@@ -1384,14 +1675,31 @@ function main(): void {
     venues,
     symbol,
     feesBps: Object.fromEntries(venues.map((venueId) => [venueId, numberJson(fees[venueId]!)])),
+    feeModel: buildOrdinarySpotFeeModelPayload({
+      venues,
+      feesBps: fees,
+      feeCurrencyPolicy,
+    }),
     latencyMs,
     maxBookAgeMs,
     trainFraction,
     initialBalances: {
       perVenueUsdtUsd: numberJson(initialUsdt),
-      perVenueBaseUsd: numberJson(initialBaseUsd),
-      perVenueInitialNavUsd: numberJson(initialUsdt.plus(initialBaseUsd)),
-      portfolioInitialNavUsd: numberJson(initialUsdt.plus(initialBaseUsd).mul(venues.length)),
+      perVenueBaseBudgetUsd: numberJson(initialBaseUsd),
+      perVenueTargetNavUsd: numberJson(initialUsdt.plus(initialBaseUsd)),
+      portfolioTargetNavUsd: numberJson(initialUsdt.plus(initialBaseUsd).mul(venues.length)),
+      seedBudgetIsActualInvestment: false,
+      initialNavPolicy: 'per_venue_initial_usdt_plus_actual_seed_quote_spend',
+      actualInitialNavBySplit: {
+        train: train.initialNavUsd,
+        test: test.initialNavUsd,
+        continuous: continuous.initialNavUsd,
+      },
+      actualSeedSpendBySplit: {
+        train: Number(train.cashConservation.actualSeedSpendUsd),
+        test: Number(test.cashConservation.actualSeedSpendUsd),
+        continuous: Number(continuous.cashConservation.actualSeedSpendUsd),
+      },
       tradeNotionalUsd: numberJson(tradeNotionalUsd),
       tradeBatchPolicy: 'fixed_notional_per_opportunity',
       sharedAcrossDirectionsPerVenue: true,
@@ -1418,9 +1726,12 @@ function main(): void {
     },
     splits: { train, test },
     continuous,
-    strict: evaluateStrictReadiness(train, test),
+    strict: evaluateStrictReadiness(train, test, feeCurrencyVerified),
     combined: {
       note: 'train and test are independent reset runs and their PnLs are not summed; continuous is the single-inventory full-sample path',
+      trainInitialNavUsd: train.initialNavUsd,
+      testInitialNavUsd: test.initialNavUsd,
+      continuousInitialNavUsd: continuous.initialNavUsd,
       sumOfIndependentStrategyPnlUsd:
         typeof train.liquidation.strategyPnlUsd === 'number' &&
         typeof test.liquidation.strategyPnlUsd === 'number'
@@ -1439,7 +1750,9 @@ function main(): void {
       'Public L2 snapshots only; no private fills, queue position, latency distribution, or exchange FOK response.',
       'Both legs are walked through as-of received books; no future book is used.',
       'Partial execution is allowed when balance or depth binds; no borrowing.',
-      'Terminal liquidation and buy-hold are simulated at final book bid with taker fees.',
+      'Ordinary spot fees use received-asset accounting: buy fee reduces base inventory, sell fee reduces quote proceeds.',
+      'Terminal liquidation and buy-hold are simulated at final book bid with quote sell fees.',
+      'Gate/Bitget evidence covers ordinary spot with GT, point-card, BGB, coupon, and immediate-rebate deduction excluded; unknown venues and unmapped fee-coin aliases fail closed.',
     ],
   };
 
@@ -1453,7 +1766,7 @@ function main(): void {
   writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   const csvPath = outPath.replace(/\.json$/i, '.csv');
   const header =
-    'split,event,at,buy_book_received_at,sell_book_received_at,buy_book_age_ms,sell_book_age_ms,book_gap_ms,trigger_venue,buy_venue,sell_venue,gross_signal_bps,executable_net_bps,actual_net_bps,base_amount,buy_quote_usd,buy_fee_usd,sell_quote_usd,sell_fee_usd,cash_flow_usd,cumulative_cash_flow_usd,equity_pnl_usd';
+    'split,event,at,buy_book_received_at,sell_book_received_at,buy_book_age_ms,sell_book_age_ms,book_gap_ms,trigger_venue,buy_venue,sell_venue,gross_signal_bps,executable_net_bps,actual_net_bps,base_amount,sold_base_amount,gross_buy_base_amount,buy_fee_base_amount,net_buy_base_amount,buy_fee_bps,sell_fee_bps,buy_quote_usd,buy_fee_usd,sell_quote_usd,sell_fee_usd,cash_flow_usd,cumulative_cash_flow_usd,equity_pnl_usd,initial_nav_usd,buyhold_liquidation_pnl_usd';
   const rows: string[] = [header];
   for (const trade of curve) rows.push(tradeCsvRow(trade));
   for (const split of [train, test]) rows.push(terminalCsvRow(split));

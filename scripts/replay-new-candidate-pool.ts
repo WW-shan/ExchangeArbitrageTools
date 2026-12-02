@@ -42,6 +42,8 @@ export interface TestRecord {
   testEndAt: number;
   clipUsd: string;
   minNetBps: string;
+  executionFingerprint: string;
+  frozenPayloadSha256: string | null;
   ok: boolean;
   outputPath: string | null;
   createdAt: string;
@@ -49,6 +51,11 @@ export interface TestRecord {
 
 export type TestRecordAction =
   { action: 'run' } | { action: 'reuse' } | { action: 'reject'; reason: string };
+
+export type TestRecordRequest = Omit<
+  TestRecord,
+  'ok' | 'outputPath' | 'createdAt' | 'frozenPayloadSha256'
+>;
 
 export const DEFAULT_CLIPS = ['3', '5'] as const;
 export const DEFAULT_MIN_NET_BPS = ['0', '1'] as const;
@@ -61,6 +68,16 @@ const DEFAULT_OUT = 'data/backtests/strict-i';
 const DEFAULT_METADATA = 'data/backtests/strict-h/market-metadata.json';
 const DEFAULT_FEES = 'gateio=2.97,bitget=2';
 const MAIN_REPLAY = resolve('scripts/replay-taker-inventory.ts');
+const ENGINE_SOURCES = [
+  MAIN_REPLAY,
+  resolve('scripts/lib/maker-queue.ts'),
+  resolve('scripts/lib/taker-replay-audit.ts'),
+  resolve('scripts/lib/taker-fill-budget.ts'),
+  resolve('scripts/lib/tick-backtest.ts'),
+  resolve('packages/core/src/market-units.ts'),
+  resolve('packages/core/src/money.ts'),
+  resolve('packages/core/src/types.ts'),
+] as const;
 const TSX_CLI = resolve('node_modules/tsx/dist/cli.mjs');
 const SCRIPT_PATH = resolve('scripts/replay-new-candidate-pool.ts');
 const TRAIN_ONLY_FRACTION = '0.999999999999';
@@ -105,6 +122,79 @@ export function nullableNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function sha256(data: string | Uint8Array): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+export function sha256File(path: string): string {
+  return sha256(readFileSync(path));
+}
+
+export function replayEngineSha256(): string {
+  const hash = createHash('sha256');
+  for (const path of ENGINE_SOURCES) {
+    hash.update(resolve(path).replaceAll('\\', '/'));
+    hash.update('\0');
+    hash.update(readFileSync(path));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+function canonicalDecimalIdentity(raw: string, label: string): string {
+  const value = new Decimal(raw.trim());
+  if (!value.isFinite() || value.lt(0)) throw new Error(`${label} must be non-negative and finite`);
+  return value.toFixed();
+}
+
+function canonicalFeeIdentity(raw: string): string {
+  const fees = new Map<string, string>();
+  for (const entry of raw.split(',')) {
+    const value = entry.trim();
+    if (!value) continue;
+    const equals = value.indexOf('=');
+    if (equals <= 0 || equals === value.length - 1) {
+      throw new Error(`invalid --fees entry ${value}; expected venue=bps`);
+    }
+    const venueId = value.slice(0, equals).trim().toLowerCase();
+    const fee = canonicalDecimalIdentity(value.slice(equals + 1), `fee for ${venueId}`);
+    fees.set(venueId, fee);
+  }
+  return [...fees.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([venueId, fee]) => `${venueId}=${fee}`)
+    .join(',');
+}
+
+export function computeExecutionFingerprint(input: {
+  symbol: string;
+  venues: readonly string[];
+  fees: string;
+  initialUsdt: string;
+  initialBaseUsd: string;
+  latencyMs: number;
+  maxBookAgeMs: number;
+  depth: number;
+  metadataSha256: string;
+  engineSha256: string;
+}): string {
+  return sha256(
+    JSON.stringify({
+      schemaVersion: 2,
+      symbol: input.symbol.trim().toUpperCase(),
+      venues: [...new Set(input.venues.map((venue) => venue.trim().toLowerCase()))].sort(),
+      fees: canonicalFeeIdentity(input.fees),
+      initialUsdt: canonicalDecimalIdentity(input.initialUsdt, 'initialUsdt'),
+      initialBaseUsd: canonicalDecimalIdentity(input.initialBaseUsd, 'initialBaseUsd'),
+      latencyMs: input.latencyMs,
+      maxBookAgeMs: input.maxBookAgeMs,
+      depth: input.depth,
+      metadataSha256: input.metadataSha256,
+      engineSha256: input.engineSha256,
+    }),
+  );
+}
+
 function readJson(path: string): Json {
   return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) as Json;
 }
@@ -137,6 +227,43 @@ export function computeCutoffAt(firstAt: number, lastAt: number, trainFraction: 
   return firstAt + Math.floor((lastAt - firstAt) * trainFraction);
 }
 
+export interface FixedReplayWindow {
+  snapshotStartAt: number;
+  snapshotEndAt: number;
+  cutoffAt: number;
+  trainDurationMs: number;
+  testDurationMs: number;
+}
+
+export function computeFixedReplayWindow(
+  snapshotStartAt: number,
+  snapshotEndAt: number,
+  trainFraction: number,
+): FixedReplayWindow {
+  const cutoffAt = computeCutoffAt(snapshotStartAt, snapshotEndAt, trainFraction);
+  return {
+    snapshotStartAt,
+    snapshotEndAt,
+    cutoffAt,
+    trainDurationMs: cutoffAt - snapshotStartAt,
+    testDurationMs: snapshotEndAt - cutoffAt,
+  };
+}
+
+export interface WindowCoverage {
+  tickRows: number;
+  venueCount: number;
+}
+
+export function windowCoverageReasons(full: WindowCoverage, train: WindowCoverage): string[] {
+  const reasons: string[] = [];
+  if (full.tickRows <= 0) reasons.push('WINDOW_HAS_NO_BOOK_TICKS');
+  if (full.venueCount < 2) reasons.push('WINDOW_HAS_LESS_THAN_TWO_VENUES');
+  if (train.tickRows <= 0) reasons.push('TRAIN_WINDOW_HAS_NO_BOOK_TICKS');
+  if (train.venueCount < 2) reasons.push('TRAIN_WINDOW_HAS_LESS_THAN_TWO_VENUES');
+  return reasons;
+}
+
 export function nonNegativeBalances(split: Json | null): boolean {
   const balances = split?.minimumBalances;
   const rows = balances && typeof balances === 'object' ? Object.values(balances as Json) : [];
@@ -163,7 +290,9 @@ export function summarizeSplit(split: Json | null, name: 'train' | 'test' | 'con
   const endAt = nullableNumber(split.endAt);
   const trades = Array.isArray(split.trades) ? split.trades : [];
   const completeTrades = trades.filter((trade) => trade.partial === false);
-  const unknown = Array.isArray(split.unknown) ? split.unknown : [];
+  const splitUnknown = Array.isArray(split.unknown) ? split.unknown : [];
+  const buyHoldUnknown = Array.isArray(split.buyHold?.unknown) ? split.buyHold.unknown : [];
+  const unknown = [...new Set([...splitUnknown, ...buyHoldUnknown])];
   const actualDirectionCount = directions.filter((row) =>
     trades.some(
       (trade) =>
@@ -188,6 +317,7 @@ export function summarizeSplit(split: Json | null, name: 'train' | 'test' | 'con
     strategyVsBuyHoldLiquidationPnlUsd: nullableNumber(split.strategyVsBuyHoldLiquidationPnlUsd),
     maxDrawdownUsd: nullableNumber(split.curve?.maxDrawdownUsd),
     unknown,
+    buyHoldUnknown,
     liquidationComplete: split.liquidation?.complete === true,
     buyHoldComplete: split.buyHold?.complete === true,
     cashConservation: split.cashConservation ?? null,
@@ -201,7 +331,6 @@ export function selectTrainRun(candidates: readonly SelectionCandidate[]): Selec
   const eligible = candidates.filter((candidate) => {
     if (candidate.error !== null || !candidate.train) return false;
     const train = candidate.train;
-    const trades = Array.isArray(train.trades) ? train.trades : [];
     const summary = summarizeSplit(train, 'train');
     return (
       summary.completeTradeCount >= STRICT_MIN_TRADES_PER_SPLIT &&
@@ -213,8 +342,7 @@ export function selectTrainRun(candidates: readonly SelectionCandidate[]): Selec
       summary.strategyPnlUsd > summary.buyHoldLiquidationPnlUsd &&
       train.cashConservation?.balanced === true &&
       train.buyHold?.complete === true &&
-      Array.isArray(train.unknown) &&
-      train.unknown.length === 0 &&
+      summary.unknown.length === 0 &&
       nullableNumber(train.liquidation?.strategyPnlUsd) !== null &&
       train.liquidation?.complete === true &&
       nonNegativeBalances(train)
@@ -243,12 +371,26 @@ export function selectTrainRun(candidates: readonly SelectionCandidate[]): Selec
   };
 }
 
+export function trainEvidenceIsUnknown(candidates: readonly SelectionCandidate[]): boolean {
+  return candidates.some((candidate) => {
+    if (candidate.error !== null || !candidate.train) return true;
+    const train = summarizeSplit(candidate.train, 'train');
+    return (
+      train.unknown.length > 0 ||
+      train.liquidationComplete !== true ||
+      train.buyHoldComplete !== true ||
+      train.strategyPnlUsd === null ||
+      train.buyHoldLiquidationPnlUsd === null
+    );
+  });
+}
+
 export function decideTestRecordAction(
   previous: TestRecord | undefined,
-  request: Omit<TestRecord, 'ok' | 'outputPath' | 'createdAt'>,
+  request: TestRecordRequest,
 ): TestRecordAction {
   if (!previous || previous.ok === false) return { action: 'run' };
-  const exact =
+  const sameWindow =
     previous.mode === request.mode &&
     previous.snapshotStartAt === request.snapshotStartAt &&
     previous.snapshotEndAt === request.snapshotEndAt &&
@@ -256,7 +398,18 @@ export function decideTestRecordAction(
     previous.testEndAt === request.testEndAt &&
     numberValue(previous.clipUsd) === numberValue(request.clipUsd) &&
     numberValue(previous.minNetBps) === numberValue(request.minNetBps);
-  if (exact) return { action: 'reuse' };
+  if (sameWindow) {
+    if (
+      typeof previous.executionFingerprint !== 'string' ||
+      previous.executionFingerprint.trim() === ''
+    ) {
+      return { action: 'reject', reason: 'TEST_RECORD_INCOMPATIBLE' };
+    }
+    if (previous.executionFingerprint !== request.executionFingerprint) {
+      return { action: 'reject', reason: 'TEST_EXECUTION_FINGERPRINT_MISMATCH' };
+    }
+    return { action: 'reuse' };
+  }
   const overlap =
     previous.testStartAt <= request.testEndAt && request.testStartAt <= previous.testEndAt;
   return overlap
@@ -268,6 +421,7 @@ export function evaluateVerdict(input: {
   mode: RunMode;
   selected: boolean;
   replayError: string | null;
+  feeCurrencyVerified: boolean;
   train: Json | null;
   test: Json | null;
   continuous: Json | null;
@@ -282,60 +436,93 @@ export function evaluateVerdict(input: {
   const train = summarizeSplit(input.train, 'train');
   const test = summarizeSplit(input.test, 'test');
   const continuous = summarizeSplit(input.continuous, 'continuous');
+  const sampleReady =
+    numberValue(train.completeTradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
+    numberValue(test.completeTradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
+    numberValue(train.durationMs, -1) >= STRICT_MIN_SPLIT_MS &&
+    numberValue(test.durationMs, -1) >= STRICT_MIN_SPLIT_MS;
+  const continuousSampleReady =
+    numberValue(continuous.completeTradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
+    numberValue(continuous.durationMs, -1) >= STRICT_MIN_SPLIT_MS;
+  const trainBidirectional = train.actualDirectionCount >= 2;
+  const testBidirectional = test.actualDirectionCount >= 2;
+  const continuousBidirectional = continuous.actualDirectionCount >= 2;
+  const trainBuyHoldComplete = train.buyHoldComplete;
+  const testBuyHoldComplete = test.buyHoldComplete;
+  const continuousBuyHoldComplete = continuous.buyHoldComplete;
+  const trainPnlPositive = train.strategyPnlUsd !== null && train.strategyPnlUsd > 0;
+  const testPnlPositive = test.strategyPnlUsd !== null && test.strategyPnlUsd > 0;
+  const continuousPnlPositive = continuous.strategyPnlUsd !== null && continuous.strategyPnlUsd > 0;
+  const trainBeatsBuyHold =
+    train.strategyPnlUsd !== null &&
+    train.buyHoldLiquidationPnlUsd !== null &&
+    train.strategyPnlUsd > train.buyHoldLiquidationPnlUsd;
+  const testBeatsBuyHold =
+    test.strategyPnlUsd !== null &&
+    test.buyHoldLiquidationPnlUsd !== null &&
+    test.strategyPnlUsd > test.buyHoldLiquidationPnlUsd;
+  const continuousBeatsBuyHold =
+    continuous.strategyPnlUsd !== null &&
+    continuous.buyHoldLiquidationPnlUsd !== null &&
+    continuous.strategyPnlUsd > continuous.buyHoldLiquidationPnlUsd;
+  const unknownFree =
+    train.unknown.length === 0 && test.unknown.length === 0 && continuous.unknown.length === 0;
+  const nonNegative =
+    nonNegativeBalances(input.train) &&
+    nonNegativeBalances(input.test) &&
+    nonNegativeBalances(input.continuous);
   if (train.unknown.length || test.unknown.length) reasons.add('UNKNOWN_PRESENT');
   if (continuous.unknown.length) reasons.add('CONTINUOUS_UNKNOWN_PRESENT');
-  if (
-    train.strategyPnlUsd === null ||
-    train.buyHoldLiquidationPnlUsd === null ||
-    train.strategyPnlUsd <= train.buyHoldLiquidationPnlUsd
-  )
-    reasons.add('TRAIN_DOES_NOT_BEAT_BUY_HOLD');
+  if (!input.feeCurrencyVerified) reasons.add('FEE_CURRENCY_UNVERIFIED');
+  if (!trainPnlPositive) reasons.add('TRAIN_PNL_NOT_POSITIVE');
+  if (!trainBeatsBuyHold) reasons.add('TRAIN_DOES_NOT_BEAT_BUY_HOLD');
+  if (!testPnlPositive) reasons.add('TEST_PNL_NOT_POSITIVE');
+  if (!testBeatsBuyHold) reasons.add('TEST_DOES_NOT_BEAT_BUY_HOLD');
+  if (!continuousPnlPositive) reasons.add('CONTINUOUS_PNL_NOT_POSITIVE');
+  if (!continuousBeatsBuyHold) reasons.add('CONTINUOUS_DOES_NOT_BEAT_BUY_HOLD');
+  if (!trainBuyHoldComplete) reasons.add('TRAIN_BUY_HOLD_INCOMPLETE');
+  if (!testBuyHoldComplete) reasons.add('TEST_BUY_HOLD_INCOMPLETE');
+  if (!continuousBuyHoldComplete) reasons.add('CONTINUOUS_BUY_HOLD_INCOMPLETE');
   if (!train.liquidationComplete || !test.liquidationComplete)
     reasons.add('LIQUIDATION_INCOMPLETE');
-  if (!continuous.liquidationComplete || !continuous.buyHoldComplete)
-    reasons.add('CONTINUOUS_LIQUIDATION_INCOMPLETE');
-  if (!nonNegativeBalances(input.train) || !nonNegativeBalances(input.test))
-    reasons.add('NEGATIVE_BALANCE');
-  if (!nonNegativeBalances(input.continuous)) reasons.add('CONTINUOUS_NEGATIVE_BALANCE');
+  if (!continuous.liquidationComplete) reasons.add('CONTINUOUS_LIQUIDATION_INCOMPLETE');
+  if (!nonNegative) reasons.add('NEGATIVE_BALANCE');
   if (numberValue(train.completeTradeCount, -1) < STRICT_MIN_TRADES_PER_SPLIT)
     reasons.add('TRAIN_TRADES_BELOW_50');
   if (numberValue(test.completeTradeCount, -1) < STRICT_MIN_TRADES_PER_SPLIT)
     reasons.add('TEST_TRADES_BELOW_50');
+  if (numberValue(continuous.completeTradeCount, -1) < STRICT_MIN_TRADES_PER_SPLIT)
+    reasons.add('CONTINUOUS_TRADES_BELOW_50');
   if (numberValue(train.durationMs, -1) < STRICT_MIN_SPLIT_MS)
     reasons.add('TRAIN_DURATION_BELOW_30M');
   if (numberValue(test.durationMs, -1) < STRICT_MIN_SPLIT_MS)
     reasons.add('TEST_DURATION_BELOW_30M');
-  if (train.actualDirectionCount < 2) reasons.add('TRAIN_ONE_WAY_ONLY');
-  if (test.actualDirectionCount < 2) reasons.add('TEST_ONE_WAY_ONLY');
-  if (train.strategyPnlUsd === null || train.strategyPnlUsd <= 0)
-    reasons.add('TRAIN_PNL_NOT_POSITIVE');
-  if (test.strategyPnlUsd === null || test.strategyPnlUsd <= 0)
-    reasons.add('TEST_PNL_NOT_POSITIVE');
-  if (test.strategyVsBuyHoldLiquidationPnlUsd === null) reasons.add('TEST_BUY_HOLD_UNKNOWN');
-  else if (test.strategyVsBuyHoldLiquidationPnlUsd <= 0) reasons.add('TEST_DOES_NOT_BEAT_BUY_HOLD');
-  if (continuous.strategyPnlUsd === null || continuous.strategyPnlUsd <= 0)
-    reasons.add('CONTINUOUS_PNL_NOT_POSITIVE');
-  if (
-    continuous.strategyVsBuyHoldLiquidationPnlUsd === null ||
-    continuous.strategyVsBuyHoldLiquidationPnlUsd <= 0
-  )
-    reasons.add('CONTINUOUS_DOES_NOT_BEAT_BUY_HOLD');
+  if (numberValue(continuous.durationMs, -1) < STRICT_MIN_SPLIT_MS)
+    reasons.add('CONTINUOUS_DURATION_BELOW_30M');
+  if (!trainBidirectional) reasons.add('TRAIN_ONE_WAY_ONLY');
+  if (!testBidirectional) reasons.add('TEST_ONE_WAY_ONLY');
+  if (!continuousBidirectional) reasons.add('CONTINUOUS_ONE_WAY_ONLY');
   const checks = {
-    sampleReady:
-      numberValue(train.completeTradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
-      numberValue(test.completeTradeCount, -1) >= STRICT_MIN_TRADES_PER_SPLIT &&
-      numberValue(train.durationMs, -1) >= STRICT_MIN_SPLIT_MS &&
-      numberValue(test.durationMs, -1) >= STRICT_MIN_SPLIT_MS,
-    trainBidirectional: train.actualDirectionCount >= 2,
-    testBidirectional: test.actualDirectionCount >= 2,
-    unknownFree:
-      train.unknown.length === 0 && test.unknown.length === 0 && continuous.unknown.length === 0,
-    nonNegative:
-      nonNegativeBalances(input.train) &&
-      nonNegativeBalances(input.test) &&
-      nonNegativeBalances(input.continuous),
+    sampleReady,
+    continuousSampleReady,
+    trainBidirectional,
+    testBidirectional,
+    continuousBidirectional,
+    unknownFree,
+    feeCurrencyVerified: input.feeCurrencyVerified,
+    nonNegative,
+    trainBuyHoldComplete,
+    testBuyHoldComplete,
+    continuousBuyHoldComplete,
+    trainPnlPositive,
+    testPnlPositive,
+    continuousPnlPositive,
+    trainBeatsBuyHold,
+    testBeatsBuyHold,
+    continuousBeatsBuyHold,
     trainPnlUsd: train.strategyPnlUsd,
     testPnlUsd: test.strategyPnlUsd,
+    trainBuyHoldLiquidationPnlUsd: train.buyHoldLiquidationPnlUsd,
     testBuyHoldLiquidationPnlUsd: test.buyHoldLiquidationPnlUsd,
     continuousPnlUsd: continuous.strategyPnlUsd,
     continuousBuyHoldLiquidationPnlUsd: continuous.buyHoldLiquidationPnlUsd,
@@ -345,40 +532,43 @@ export function evaluateVerdict(input: {
     trainTrades: train.tradeCount,
     testTrades: test.tradeCount,
     continuousTrades: continuous.tradeCount,
+    trainCompleteTrades: train.completeTradeCount,
+    testCompleteTrades: test.completeTradeCount,
+    continuousCompleteTrades: continuous.completeTradeCount,
     trainMaxDrawdownUsd: train.maxDrawdownUsd,
     testMaxDrawdownUsd: test.maxDrawdownUsd,
     continuousMaxDrawdownUsd: continuous.maxDrawdownUsd,
   };
   const unknownFailure =
-    train.unknown.length > 0 ||
-    test.unknown.length > 0 ||
-    continuous.unknown.length > 0 ||
+    !unknownFree ||
+    !input.feeCurrencyVerified ||
+    !trainBuyHoldComplete ||
+    !testBuyHoldComplete ||
+    !continuousBuyHoldComplete ||
     train.strategyPnlUsd === null ||
+    train.buyHoldLiquidationPnlUsd === null ||
     test.strategyPnlUsd === null ||
     test.buyHoldLiquidationPnlUsd === null ||
     continuous.strategyPnlUsd === null ||
     continuous.buyHoldLiquidationPnlUsd === null;
   if (unknownFailure)
     return { status: 'UNKNOWN', strictPositive: false, reasons: [...reasons], checks };
-  const sampleReady = checks.sampleReady as boolean;
   const strictReady =
     sampleReady &&
-    checks.trainBidirectional &&
-    checks.testBidirectional &&
-    checks.unknownFree &&
-    checks.nonNegative &&
-    checks.trainPnlUsd !== null &&
-    checks.trainPnlUsd > 0 &&
-    checks.testPnlUsd !== null &&
-    checks.testPnlUsd > 0 &&
-    checks.testBuyHoldLiquidationPnlUsd !== null &&
-    test.strategyVsBuyHoldLiquidationPnlUsd !== null &&
-    test.strategyVsBuyHoldLiquidationPnlUsd > 0 &&
-    checks.continuousPnlUsd !== null &&
-    checks.continuousPnlUsd > 0 &&
-    continuous.strategyVsBuyHoldLiquidationPnlUsd !== null &&
-    continuous.strategyVsBuyHoldLiquidationPnlUsd > 0;
-  if (input.mode === 'DIAGNOSTIC' || !sampleReady)
+    continuousSampleReady &&
+    trainBidirectional &&
+    testBidirectional &&
+    continuousBidirectional &&
+    unknownFree &&
+    input.feeCurrencyVerified &&
+    nonNegative &&
+    trainPnlPositive &&
+    testPnlPositive &&
+    continuousPnlPositive &&
+    trainBeatsBuyHold &&
+    testBeatsBuyHold &&
+    continuousBeatsBuyHold;
+  if (input.mode === 'DIAGNOSTIC' || !sampleReady || !continuousSampleReady)
     return { status: 'DIAGNOSTIC_ONLY', strictPositive: false, reasons: [...reasons], checks };
   if (!strictReady) return { status: 'FAIL', strictPositive: false, reasons: [...reasons], checks };
   return { status: 'STRICT_POSITIVE_CANDIDATE', strictPositive: true, reasons: [], checks };
@@ -393,7 +583,7 @@ export function discoverMarkets(
   try {
     db.exec('PRAGMA busy_timeout = 15000');
     const venuePlaceholders = venues.map(() => '?').join(', ');
-    const filters: string[] = [];
+    const filters: string[] = ["AND UPPER(quote) = 'USDT'"];
     const params: string[] = [...venues];
     if (requestedSymbols !== 'all') {
       filters.push(
@@ -522,7 +712,6 @@ function prepareMarketDatabase(input: {
     const tradeRows = numberValue(
       (db.prepare('SELECT COUNT(*) AS n FROM public_trades').get() as Json).n,
     );
-    if (tickRows <= 0) throw new Error(`prepared market DB empty: ${input.market.base}`);
     return { path: input.destPath, tickRows, tradeRows };
   } finally {
     db.close();
@@ -674,6 +863,7 @@ async function workerMain(args: readonly string[]): Promise<Json> {
   );
   const runMode = option(args, '--run-mode', 'DIAGNOSTIC')!.toUpperCase() as RunMode;
   const market: MarketConfig = { base, quote: symbol.split('/')[1] ?? 'USDT', symbol, venues };
+  if (market.quote !== 'USDT') throw new Error(`only USDT-quoted markets are supported: ${symbol}`);
   const coinDir = resolve(outDir, 'coins', coinSlug(base));
   const workDir = resolve(coinDir, 'work');
   mkdirSync(coinDir, { recursive: true });
@@ -683,33 +873,49 @@ async function workerMain(args: readonly string[]): Promise<Json> {
     if (!keepWork) rmSync(workDir, { recursive: true, force: true });
     return result;
   };
+  const fixedWindow = computeFixedReplayWindow(snapshotStartAt, snapshotEndAt, trainFraction);
+  const cutoffAt = fixedWindow.cutoffAt;
   const window = coinWindow(dbPath, market, snapshotStartAt, snapshotEndAt);
-  if (window.tickRows <= 0 || window.venueCount < 2) {
+  const trainWindow = coinWindow(dbPath, market, snapshotStartAt, cutoffAt);
+  const coverageReasons = windowCoverageReasons(window, trainWindow);
+  if (coverageReasons.length > 0) {
     return finish({
       base,
       symbol,
       status: 'UNKNOWN',
       strictPositive: false,
-      reasons: ['NO_TWO_VENUE_BOOK_DATA'],
+      reasons: coverageReasons,
+      window: {
+        snapshotStartAt,
+        snapshotEndAt,
+        firstAt: window.firstAt,
+        lastAt: window.lastAt,
+        cutoffAt,
+        trainDurationMs: fixedWindow.trainDurationMs,
+        testDurationMs: fixedWindow.testDurationMs,
+        trainFirstAt: trainWindow.firstAt,
+        trainLastAt: trainWindow.lastAt,
+        fullTickRows: window.tickRows,
+        trainTickRows: trainWindow.tickRows,
+      },
       selection: null,
       frozenTest: null,
     });
   }
-  const cutoffAt = computeCutoffAt(window.firstAt, window.lastAt, trainFraction);
   const fullDb = prepareMarketDatabase({
     destPath: resolve(workDir, 'full.sqlite'),
     wsDbPath: dbPath,
     tradesDbPath,
     market,
-    startAt: window.firstAt,
-    endAt: window.lastAt,
+    startAt: snapshotStartAt,
+    endAt: snapshotEndAt,
   });
   const trainDb = prepareMarketDatabase({
     destPath: resolve(workDir, 'train.sqlite'),
     wsDbPath: dbPath,
     tradesDbPath,
     market,
-    startAt: window.firstAt,
+    startAt: snapshotStartAt,
     endAt: cutoffAt,
   });
   const candidates: SelectionCandidate[] = [];
@@ -731,7 +937,7 @@ async function workerMain(args: readonly string[]): Promise<Json> {
         minNetBps: minNet,
         depth,
         outPath,
-        snapshotStartAt: window.firstAt,
+        snapshotStartAt,
         snapshotEndAt: cutoffAt,
         cutoffAt,
       });
@@ -794,12 +1000,28 @@ async function workerMain(args: readonly string[]): Promise<Json> {
     })),
   };
   if (!selection.selected) {
+    const unknownEvidence = trainEvidenceIsUnknown(candidates);
     return finish({
       base,
       symbol,
-      status: 'FAIL',
+      status: unknownEvidence ? 'UNKNOWN' : 'FAIL',
       strictPositive: false,
-      reasons: ['NO_ELIGIBLE_TRAIN_RUN'],
+      reasons: unknownEvidence
+        ? ['TRAIN_EVIDENCE_UNKNOWN', 'NO_ELIGIBLE_TRAIN_RUN']
+        : ['NO_ELIGIBLE_TRAIN_RUN'],
+      window: {
+        snapshotStartAt,
+        snapshotEndAt,
+        firstAt: window.firstAt,
+        lastAt: window.lastAt,
+        cutoffAt,
+        trainDurationMs: fixedWindow.trainDurationMs,
+        testDurationMs: fixedWindow.testDurationMs,
+        trainFirstAt: trainWindow.firstAt,
+        trainLastAt: trainWindow.lastAt,
+        fullTickRows: window.tickRows,
+        trainTickRows: trainWindow.tickRows,
+      },
       selection: selectionSummary,
       frozenTest: null,
     });
@@ -807,16 +1029,29 @@ async function workerMain(args: readonly string[]): Promise<Json> {
   const selected = selection.selected;
   const testRecordPath = resolve(coinDir, 'test-record.json');
   const frozenTestPath = resolve(coinDir, 'frozen-test.json');
+  const executionFingerprint = computeExecutionFingerprint({
+    symbol,
+    venues,
+    fees,
+    initialUsdt,
+    initialBaseUsd,
+    latencyMs,
+    maxBookAgeMs,
+    depth,
+    metadataSha256: sha256File(metadataPath),
+    engineSha256: replayEngineSha256(),
+  });
   const request = {
     base,
     symbol,
     mode: runMode,
-    snapshotStartAt: window.firstAt,
-    snapshotEndAt: window.lastAt,
+    snapshotStartAt,
+    snapshotEndAt,
     testStartAt: cutoffAt,
-    testEndAt: window.lastAt,
+    testEndAt: snapshotEndAt,
     clipUsd: selected.clipUsd,
     minNetBps: selected.minNetBps,
+    executionFingerprint,
   };
   const previous = existsSync(testRecordPath)
     ? (readJson(testRecordPath) as unknown as TestRecord)
@@ -835,9 +1070,23 @@ async function workerMain(args: readonly string[]): Promise<Json> {
   }
   let payload: Json | null = null;
   let reused = false;
+  let completedTestRecord: TestRecord | null = null;
   if (action.action === 'reuse' && existsSync(frozenTestPath)) {
+    const frozenPayloadSha256 = sha256File(frozenTestPath);
+    if (previous?.frozenPayloadSha256 !== frozenPayloadSha256) {
+      return finish({
+        base,
+        symbol,
+        status: 'UNKNOWN',
+        strictPositive: false,
+        reasons: ['FROZEN_TEST_PAYLOAD_HASH_MISMATCH'],
+        selection: selectionSummary,
+        frozenTest: null,
+      });
+    }
     payload = readJson(frozenTestPath);
     reused = true;
+    completedTestRecord = previous ?? null;
   } else {
     const run = await runMainReplay({
       dbPath: fullDb.path,
@@ -853,18 +1102,21 @@ async function workerMain(args: readonly string[]): Promise<Json> {
       minNetBps: selected.minNetBps,
       depth,
       outPath: frozenTestPath,
-      snapshotStartAt: window.firstAt,
-      snapshotEndAt: window.lastAt,
+      snapshotStartAt,
+      snapshotEndAt,
       cutoffAt,
     });
     payload = run.payload;
+    const frozenPayloadSha256 = payload ? sha256File(frozenTestPath) : null;
     const record: TestRecord = {
       ...request,
+      frozenPayloadSha256,
       ok: payload !== null,
       outputPath: payload ? frozenTestPath : null,
       createdAt: new Date().toISOString(),
     };
     writeJson(testRecordPath, record);
+    completedTestRecord = record;
     if (!payload) {
       return finish({
         base,
@@ -886,6 +1138,7 @@ async function workerMain(args: readonly string[]): Promise<Json> {
     mode: runMode,
     selected: true,
     replayError: null,
+    feeCurrencyVerified: payload.feeModel?.verified === true,
     train,
     test,
     continuous,
@@ -905,8 +1158,12 @@ async function workerMain(args: readonly string[]): Promise<Json> {
       firstAt: window.firstAt,
       lastAt: window.lastAt,
       cutoffAt,
-      trainDurationMs: cutoffAt - window.firstAt,
-      testDurationMs: window.lastAt - cutoffAt,
+      trainDurationMs: fixedWindow.trainDurationMs,
+      testDurationMs: fixedWindow.testDurationMs,
+      trainFirstAt: trainWindow.firstAt,
+      trainLastAt: trainWindow.lastAt,
+      fullTickRows: window.tickRows,
+      trainTickRows: trainWindow.tickRows,
     },
     selection: selectionSummary,
     frozenTest: {
@@ -919,10 +1176,13 @@ async function workerMain(args: readonly string[]): Promise<Json> {
       test: summarizeSplit(test, 'test'),
       continuous: summarizeSplit(continuous, 'continuous'),
     },
-    testRecord:
-      previous && action.action === 'reuse'
-        ? previous
-        : { ...request, ok: true, outputPath: frozenTestPath, createdAt: new Date().toISOString() },
+    testRecord: completedTestRecord ?? {
+      ...request,
+      frozenPayloadSha256: payload ? sha256File(frozenTestPath) : null,
+      ok: payload !== null,
+      outputPath: payload ? frozenTestPath : null,
+      createdAt: new Date().toISOString(),
+    },
   };
   writeJson(resolve(coinDir, 'summary.json'), summary);
   if (!keepWork) rmSync(workDir, { recursive: true, force: true });
@@ -981,37 +1241,37 @@ async function masterMain(args: readonly string[]): Promise<void> {
   if (snapshotStartAt >= snapshotEndAt) throw new Error('snapshot start must be before end');
   const markets = discoverMarkets(dbPath, venues, symbols);
   if (markets.length === 0) throw new Error('no shared markets found');
+  const fixedWindow = computeFixedReplayWindow(snapshotStartAt, snapshotEndAt, trainFraction);
   const windows = markets.map((market) => {
     const window = coinWindow(dbPath, market, snapshotStartAt, snapshotEndAt);
-    const cutoffAt =
-      window.tickRows > 0 ? computeCutoffAt(window.firstAt, window.lastAt, trainFraction) : null;
+    const trainWindow = coinWindow(dbPath, market, snapshotStartAt, fixedWindow.cutoffAt);
     return {
       market,
       ...window,
-      cutoffAt,
-      trainDurationMs: cutoffAt === null ? null : cutoffAt - window.firstAt,
-      testDurationMs: cutoffAt === null ? null : window.lastAt - cutoffAt,
+      trainWindow,
+      coverageReasons: windowCoverageReasons(window, trainWindow),
+      cutoffAt: fixedWindow.cutoffAt,
+      trainDurationMs: fixedWindow.trainDurationMs,
+      testDurationMs: fixedWindow.testDurationMs,
     };
   });
-  const finalBlockers = windows
-    .filter(
-      (window) =>
-        window.tickRows <= 0 ||
-        window.venueCount < 2 ||
-        window.cutoffAt === null ||
-        numberValue(window.trainDurationMs, -1) < STRICT_MIN_SPLIT_MS ||
-        numberValue(window.testDurationMs, -1) < STRICT_MIN_SPLIT_MS,
-    )
+  const registeredWindowBlockers =
+    fixedWindow.trainDurationMs < STRICT_MIN_SPLIT_MS ||
+    fixedWindow.testDurationMs < STRICT_MIN_SPLIT_MS
+      ? ['REGISTERED_WINDOW_BELOW_30M_PER_SPLIT']
+      : [];
+  const coverageBlockers = windows
+    .filter((window) => window.coverageReasons.length > 0)
     .map((window) => window.market.base);
   let effectiveMode: RunMode;
   if (requestedMode === 'diagnostic') effectiveMode = 'DIAGNOSTIC';
   else if (requestedMode === 'final') {
-    if (finalBlockers.length > 0)
+    if (registeredWindowBlockers.length > 0)
       throw new Error(
-        `final mode requires >=30m train and test per coin; blockers=${finalBlockers.join(',')}`,
+        `final mode requires >=30m train and test in the registered window; blockers=${registeredWindowBlockers.join(',')}`,
       );
     effectiveMode = 'FINAL';
-  } else effectiveMode = finalBlockers.length === 0 ? 'FINAL' : 'DIAGNOSTIC';
+  } else effectiveMode = registeredWindowBlockers.length === 0 ? 'FINAL' : 'DIAGNOSTIC';
   mkdirSync(outDir, { recursive: true });
   const results = new Map<string, Json>();
   let nextIndex = 0;
@@ -1110,6 +1370,7 @@ async function masterMain(args: readonly string[]): Promise<void> {
       marketMetadata: metadataPath,
       mainReplay: MAIN_REPLAY,
       mainReplaySha256: createHash('sha256').update(readFileSync(MAIN_REPLAY)).digest('hex'),
+      engineSha256: replayEngineSha256(),
     },
     snapshot: {
       startAt: snapshotStartAt,
@@ -1131,7 +1392,7 @@ async function masterMain(args: readonly string[]): Promise<void> {
       fees,
       trainSelection: 'MAX_TRAIN_LIQUIDATION_PNL_ONLY',
       testPolicy: 'SINGLE_FROZEN_TEST_PER_COIN_PER_WINDOW',
-      unknownPolicy: 'UNKNOWN_IS_FAILURE',
+      unknownPolicy: 'UNKNOWN_IS_NOT_MARKET_ELIMINATION',
       strictMinimum: {
         tradesPerSplit: STRICT_MIN_TRADES_PER_SPLIT,
         splitDurationMs: STRICT_MIN_SPLIT_MS,
@@ -1141,7 +1402,9 @@ async function masterMain(args: readonly string[]): Promise<void> {
     sampleGate: {
       mode: effectiveMode,
       finalModeRequiresTrainAndTestEachAtLeast30m: true,
-      blockers: finalBlockers,
+      blockers: registeredWindowBlockers,
+      coverageBlockers,
+      coveragePolicy: 'UNKNOWN_DOES_NOT_ELIMINATE_MARKET',
     },
     aggregate: {
       markets: markets.length,
@@ -1243,7 +1506,14 @@ async function masterMain(args: readonly string[]): Promise<void> {
   );
   const manifestPath = resolve(outDir, 'frozen-tests.json');
   const prior = existsSync(manifestPath) ? readJson(manifestPath) : { version: 1, records: [] };
-  const records = Array.isArray(prior.records) ? (prior.records as TestRecord[]) : [];
+  const records = Array.isArray(prior.records)
+    ? (prior.records as TestRecord[]).filter(
+        (record) =>
+          typeof record.executionFingerprint === 'string' &&
+          record.executionFingerprint.trim() !== '' &&
+          typeof record.frozenPayloadSha256 === 'string',
+      )
+    : [];
   for (const coin of coins) {
     const record = coin.testRecord as TestRecord | null;
     if (!record || typeof record !== 'object') continue;
@@ -1256,7 +1526,7 @@ async function masterMain(args: readonly string[]): Promise<void> {
     if (index >= 0) records[index] = record;
     else records.push(record);
   }
-  writeJson(manifestPath, { version: 1, updatedAt: new Date().toISOString(), records });
+  writeJson(manifestPath, { version: 2, updatedAt: new Date().toISOString(), records });
   for (const coin of coins)
     console.log(
       JSON.stringify({

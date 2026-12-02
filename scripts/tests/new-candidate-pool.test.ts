@@ -4,12 +4,18 @@ import {
   DEFAULT_MIN_NET_BPS,
   STRICT_MIN_SPLIT_MS,
   computeCutoffAt,
+  computeExecutionFingerprint,
+  computeFixedReplayWindow,
   decideTestRecordAction,
   evaluateVerdict,
   selectTrainRun,
   summarizeSplit,
+  trainEvidenceIsUnknown,
+  windowCoverageReasons,
+  type Json,
   type SelectionCandidate,
   type TestRecord,
+  type TestRecordRequest,
 } from '../replay-new-candidate-pool.js';
 
 function split(input: {
@@ -20,6 +26,7 @@ function split(input: {
   directions?: number;
   buyHold?: number;
   complete?: boolean;
+  buyHoldUnknown?: string[];
 }): Record<string, any> {
   const duration = input.durationMs ?? STRICT_MIN_SPLIT_MS;
   const directions = input.directions ?? 2;
@@ -40,6 +47,7 @@ function split(input: {
       markToMarketPnlUsd: input.buyHold ?? 0,
       liquidationPnlUsd: input.buyHold ?? 0,
       complete: input.complete ?? true,
+      unknown: input.buyHoldUnknown ?? [],
     },
     strategyVsBuyHoldLiquidationPnlUsd: input.pnl - (input.buyHold ?? 0),
     curve: { maxDrawdownUsd: 0.25, points: [{ at: 1_000, equityPnlUsd: 0, drawdownUsd: 0 }] },
@@ -84,6 +92,7 @@ function passingInput() {
     mode: 'FINAL' as const,
     selected: true,
     replayError: null,
+    feeCurrencyVerified: true,
     train: split({ pnl: 1, trades: 60 }),
     test: split({ pnl: 0.5, trades: 60, buyHold: -0.1 }),
     continuous: split({ pnl: 1.5, trades: 120, buyHold: -0.2 }),
@@ -99,6 +108,30 @@ describe('new candidate pool parameter selection', () => {
   it('splits a snapshot at the train fraction boundary', () => {
     expect(computeCutoffAt(1_000, 11_000, 0.7)).toBe(8_000);
     expect(() => computeCutoffAt(10, 1, 0.7)).toThrow('invalid snapshot');
+  });
+
+  it('uses one pre-registered window instead of deriving a cutoff from coin coverage', () => {
+    const fixed = computeFixedReplayWindow(1_000, 11_000, 0.5);
+    expect(fixed).toEqual({
+      snapshotStartAt: 1_000,
+      snapshotEndAt: 11_000,
+      cutoffAt: 6_000,
+      trainDurationMs: 5_000,
+      testDurationMs: 5_000,
+    });
+    expect(
+      windowCoverageReasons({ tickRows: 100, venueCount: 2 }, { tickRows: 0, venueCount: 0 }),
+    ).toEqual(['TRAIN_WINDOW_HAS_NO_BOOK_TICKS', 'TRAIN_WINDOW_HAS_LESS_THAN_TWO_VENUES']);
+  });
+
+  it('does not classify missing train evidence as a market failure', () => {
+    const complete = candidate('complete', '5', '0', 1, 60);
+    expect(trainEvidenceIsUnknown([complete])).toBe(false);
+
+    const unknown = candidate('unknown', '5', '0', 1, 60);
+    unknown.train!.unknown = ['missing_final_mark:gateio'];
+    expect(trainEvidenceIsUnknown([complete, unknown])).toBe(true);
+    expect(trainEvidenceIsUnknown([{ ...complete, error: 'replay crashed' }])).toBe(true);
   });
 
   it('selects on train PnL only and never reads a higher test PnL', () => {
@@ -206,6 +239,42 @@ describe('new candidate pool verdicts and frozen windows', () => {
     expect(evaluateVerdict(weak).status).toBe('FAIL');
   });
 
+  it('requires complete buy-hold evidence and a verified fee model in every split', () => {
+    const incompleteTest = passingInput();
+    incompleteTest.test = split({ pnl: 0.5, trades: 60, buyHold: -0.1, complete: false });
+    expect(evaluateVerdict(incompleteTest).status).toBe('UNKNOWN');
+
+    const incompleteContinuous = passingInput();
+    incompleteContinuous.continuous = split({
+      pnl: 1.5,
+      trades: 120,
+      buyHold: -0.2,
+      complete: false,
+    });
+    expect(evaluateVerdict(incompleteContinuous).status).toBe('UNKNOWN');
+
+    const buyHoldUnknown = passingInput();
+    buyHoldUnknown.continuous = split({
+      pnl: 1.5,
+      trades: 120,
+      buyHold: -0.2,
+      buyHoldUnknown: ['buyhold_missing_final_book'],
+    });
+    expect(evaluateVerdict(buyHoldUnknown).status).toBe('UNKNOWN');
+
+    expect(evaluateVerdict({ ...passingInput(), feeCurrencyVerified: false }).status).toBe(
+      'UNKNOWN',
+    );
+
+    const trainUnderperforms = passingInput();
+    trainUnderperforms.train = split({ pnl: 1, trades: 60, buyHold: 2 });
+    expect(evaluateVerdict(trainUnderperforms).status).toBe('FAIL');
+
+    const continuousOneWay = passingInput();
+    continuousOneWay.continuous = split({ pnl: 1.5, trades: 120, buyHold: -0.2, directions: 1 });
+    expect(evaluateVerdict(continuousOneWay).status).toBe('FAIL');
+  });
+
   it('allows one frozen test per coin window and reuses only an exact match', () => {
     const record: TestRecord = {
       base: 'AAVE',
@@ -217,11 +286,13 @@ describe('new candidate pool verdicts and frozen windows', () => {
       testEndAt: 10_000,
       clipUsd: '5',
       minNetBps: '0',
+      executionFingerprint: 'fingerprint-v2',
+      frozenPayloadSha256: 'frozen-hash',
       ok: true,
       outputPath: 'frozen.json',
       createdAt: '2026-12-02T00:00:00.000Z',
     };
-    const request = { ...record } as Omit<TestRecord, 'ok' | 'outputPath' | 'createdAt'>;
+    const request = { ...record } as TestRecordRequest;
     expect(decideTestRecordAction(record, request).action).toBe('reuse');
     expect(decideTestRecordAction(record, { ...request, clipUsd: '3' })).toEqual({
       action: 'reject',
@@ -231,5 +302,68 @@ describe('new candidate pool verdicts and frozen windows', () => {
       decideTestRecordAction(record, { ...request, snapshotStartAt: 10_001, testStartAt: 10_001 })
         .action,
     ).toBe('run');
+  });
+
+  it('rejects same-window reuse for old or changed execution fingerprints', () => {
+    const record: TestRecord = {
+      base: 'AAVE',
+      symbol: 'AAVE/USDT',
+      mode: 'FINAL',
+      snapshotStartAt: 1_000,
+      snapshotEndAt: 10_000,
+      testStartAt: 7_000,
+      testEndAt: 10_000,
+      clipUsd: '5',
+      minNetBps: '0',
+      executionFingerprint: 'fingerprint-v2',
+      frozenPayloadSha256: 'frozen-hash',
+      ok: true,
+      outputPath: 'frozen.json',
+      createdAt: '2026-12-02T00:00:00.000Z',
+    };
+    const request = { ...record } as TestRecordRequest;
+    expect(
+      decideTestRecordAction(
+        { ...record, executionFingerprint: undefined } as unknown as TestRecord,
+        request,
+      ),
+    ).toEqual({ action: 'reject', reason: 'TEST_RECORD_INCOMPATIBLE' });
+    expect(
+      decideTestRecordAction(record, { ...request, executionFingerprint: 'fingerprint-v3' }),
+    ).toEqual({ action: 'reject', reason: 'TEST_EXECUTION_FINGERPRINT_MISMATCH' });
+  });
+
+  it('binds fees, capital, latency, depth, metadata and engine hashes into the fingerprint', () => {
+    const input = {
+      symbol: 'AAVE/USDT',
+      venues: ['gateio', 'bitget'],
+      fees: 'gateio=2.97,bitget=2',
+      initialUsdt: '5',
+      initialBaseUsd: '5',
+      latencyMs: 250,
+      maxBookAgeMs: 5_000,
+      depth: 20,
+      metadataSha256: 'metadata-a',
+      engineSha256: 'engine-a',
+    };
+    const baseline = computeExecutionFingerprint(input);
+    const variants = [
+      { ...input, fees: 'gateio=0,bitget=2' },
+      { ...input, initialUsdt: '6' },
+      { ...input, initialBaseUsd: '6' },
+      { ...input, latencyMs: 251 },
+      { ...input, depth: 21 },
+      { ...input, metadataSha256: 'metadata-b' },
+      { ...input, engineSha256: 'engine-b' },
+    ];
+    for (const variant of variants) expect(computeExecutionFingerprint(variant)).not.toBe(baseline);
+    expect(
+      computeExecutionFingerprint({
+        ...input,
+        fees: 'bitget=2.0,gateio=2.970',
+        initialUsdt: '5.0',
+        initialBaseUsd: '5.00',
+      }),
+    ).toBe(baseline);
   });
 });
