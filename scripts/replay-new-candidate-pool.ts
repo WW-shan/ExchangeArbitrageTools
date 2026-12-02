@@ -496,6 +496,7 @@ function prepareMarketDatabase(input: {
       CREATE TABLE public_trade_stream_events AS
       SELECT * FROM trades.public_trade_stream_events
       WHERE venue_id IN (${input.market.venues.map(sqlString).join(', ')})
+        AND (unified_symbol IS NULL OR UPPER(unified_symbol) = ${sqlString(input.market.symbol)})
         AND (event = 'watch_started' OR (observed_at >= ${input.startAt} AND observed_at <= ${input.endAt}))
       ORDER BY observed_at, id;
     `);

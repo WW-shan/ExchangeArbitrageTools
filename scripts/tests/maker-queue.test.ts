@@ -1,4 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { WS_TICK_BOOKS_SCHEMA } from '../lib/ws-tick-capture.js';
+import { PUBLIC_TRADE_CAPTURE_SCHEMA } from '../lib/public-trade-capture.js';
 import { Decimal } from '@arb/core';
 import {
   DEFAULT_QUEUE_PARAMETERS,
@@ -7,6 +13,7 @@ import {
   buildLedgerCurve,
   buildInventoryMarkToMarket,
   buildQueueEventStream,
+  loadMakerQueueData,
   countHedgeStatuses,
   evaluateMakerFill,
   evaluateMarkout,
@@ -25,6 +32,47 @@ import {
   type QueueSimulationResult,
   type VenueFees,
 } from '../lib/maker-queue.js';
+
+describe('public trade provenance', () => {
+  it('does not use another symbol watch subscription as evidence', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'maker-queue-provenance-'));
+    const path = join(directory, 'market.sqlite');
+    try {
+      const db = new DatabaseSync(path);
+      db.exec(WS_TICK_BOOKS_SCHEMA);
+      db.exec(PUBLIC_TRADE_CAPTURE_SCHEMA);
+      const insertBook = db.prepare(`INSERT INTO tick_books(
+        tick_id, venue_id, exchange_symbol, unified_symbol, base, quote,
+        fetched_at, received_at, bids_json, asks_json, source, created_at
+      ) VALUES ('tick', 'gateio', 'AAA/USDT', 'AAA/USDT', 'AAA', 'USDT',
+        1000, 1000, '[[0.99,10]]', '[[1,10]]', 'websocket', 1000)`);
+      insertBook.run();
+      const insertWatch = db.prepare(`INSERT INTO public_trade_stream_events(
+        session_id, venue_id, exchange_symbol, unified_symbol, event, observed_at
+      ) VALUES ('test', 'gateio', ?, ?, 'watch_started', 900)`);
+      insertWatch.run('BBB/USDT', 'BBB/USDT');
+      db.prepare(
+        `INSERT INTO public_trades(
+        trade_key, venue_id, exchange_symbol, unified_symbol, base, quote, venue_trade_id,
+        local_received_at, price, amount, aggressor_side, raw_json, created_at
+      ) VALUES ('trade', 'gateio', 'AAA/USDT', 'AAA/USDT', 'AAA', 'USDT', '1',
+        1000, '1', '2', 'buy', '{}', 1000)`,
+      ).run();
+      db.close();
+      const result = loadMakerQueueData({
+        ticksDbPath: path,
+        tradesDbPath: path,
+        venues: ['gateio'],
+        symbols: ['AAA/USDT'],
+      });
+      expect(result.trades).toHaveLength(0);
+      expect(result.stats.trades.missingWsProvenanceRows).toBe(1);
+      expect(result.stats.tradeWsMarkets).toEqual([]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
 
 const D = (value: string | number): Decimal => new Decimal(value);
 const FEES: VenueFees = { makerBps: D(0), takerBps: D(0) };

@@ -324,18 +324,23 @@ export function loadMakerQueueData(options: MakerQueueLoadOptions): MakerQueueDa
       Record<string, unknown>
     >;
 
+    const watchSymbolFilter =
+      symbols === 'all'
+        ? ''
+        : ` AND UPPER(unified_symbol) IN (${symbols.map(() => '?').join(',')})`;
     const watchRows = publicTradesAvailable
       ? (tradeDb
           .prepare(
-            `SELECT DISTINCT venue_id, exchange_symbol
+            `SELECT DISTINCT venue_id, exchange_symbol, unified_symbol
              FROM public_trade_stream_events
              WHERE event = 'watch_started'
                AND venue_id IN (${venuePlaceholders})
-               AND exchange_symbol IS NOT NULL`,
+               AND exchange_symbol IS NOT NULL${watchSymbolFilter}`,
           )
-          .all(...venues) as unknown as Array<{
+          .all(...venues, ...(symbols === 'all' ? [] : [...symbols])) as unknown as Array<{
           venue_id: string;
           exchange_symbol: string;
+          unified_symbol: string;
         }>)
       : [];
     const tradeWsMarkets = new Set(
