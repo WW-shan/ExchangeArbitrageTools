@@ -186,6 +186,69 @@ describe('scanner service', () => {
     repo.close();
   });
 
+  it('persists a low-edge reverse candidate without making it independently executable', async () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const venues: ScannerVenue[] = [
+      {
+        adapter: adapter('gateio', '2.500', '2.499'),
+        health: new VenueHealthTracker(),
+        markets: [],
+      },
+      {
+        adapter: adapter('mexc', '2.503', '2.502'),
+        health: new VenueHealthTracker(),
+        markets: [],
+      },
+    ];
+    const scanner = new ScannerService({
+      venues,
+      repository: repo,
+      settings: {
+        minProfitUsd: new Decimal(0),
+        safetyBufferBps: new Decimal(0),
+        minNetProfitBps: new Decimal(150),
+        maxOrderbookAgeMs: 3000,
+        maxSlippageBps: new Decimal(0),
+        maxGasCostUsd: new Decimal(0),
+        maxTransferTaxBps: new Decimal(0),
+      },
+      quoteCurrency: 'USDT',
+      baseAssets: ['CAKE'],
+      assetUniverseMode: 'explicit',
+      requestedNotional: new Decimal(14),
+      orderBookDepth: 50,
+      maxTriangularPaths: 0,
+      persistSnapshots: false,
+      paperSimulation: false,
+      prefilterEnabled: true,
+      prefilterFloorBps: -50,
+      clock: () => now,
+    });
+    await scanner.initialize();
+    const summary = await scanner.scanOnce();
+    expect(summary.s1Count).toBeGreaterThanOrEqual(2);
+
+    const allCandidates = repo.recentS1Opportunities({
+      now,
+      maxAgeMs: 3000,
+      validOnly: false,
+    });
+    const reverse = allCandidates.find(
+      (candidate) => candidate.opportunity.direction === 'mexc->gateio',
+    );
+    expect(reverse?.opportunity.valid).toBe(false);
+    expect(reverse?.opportunity.netProfitBps.lt(0)).toBe(true);
+    expect(
+      repo
+        .recentValidS1Opportunities({ now, maxAgeMs: 3000 })
+        .some((candidate) => candidate.opportunity.direction === 'mexc->gateio'),
+    ).toBe(false);
+
+    await scanner.close();
+    repo.close();
+  });
+
   it('persists a valid S1 opportunity and only its snapshots', async () => {
     const { db, repo, scanner } = setup();
     const counts = await scanner.initialize();

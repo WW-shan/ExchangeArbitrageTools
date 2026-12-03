@@ -43,7 +43,10 @@ const CHAIN_ALIASES: Readonly<Record<string, string>> = {
 const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 
 export function normalizeChain(raw: string): string {
-  const key = raw.trim().toUpperCase().replace(/[\s_-]/g, '');
+  const key = raw
+    .trim()
+    .toUpperCase()
+    .replace(/[\s_-]/g, '');
   return CHAIN_ALIASES[key] ?? raw.trim().toLowerCase();
 }
 

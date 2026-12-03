@@ -209,5 +209,3 @@ describe('RollingMedian', () => {
     expect(median.baseline(now, 60_000)).toBeUndefined();
   });
 });
-
-

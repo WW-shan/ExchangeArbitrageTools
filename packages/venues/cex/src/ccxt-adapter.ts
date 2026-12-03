@@ -747,12 +747,22 @@ export interface CcxtAdapterOptions {
   supportsFok?: boolean;
   supportsPostOnly?: boolean;
   marketType?: VenueMarketType;
+  timeoutMs?: number;
+}
+
+export function normalizeCcxtTimeoutMs(value: number | undefined): number {
+  if (value === undefined) return 15_000;
+  if (!Number.isInteger(value) || value < 1_000 || value > 300_000) {
+    throw new Error('timeoutMs must be an integer between 1000 and 300000');
+  }
+  return value;
 }
 
 export class CcxtCexAdapter implements CexAdapter {
   readonly venueId: string;
   readonly tier: VenueTier;
   readonly capabilities: VenueCapabilities;
+  readonly requestTimeoutMs: number;
   readonly #exchange: Exchange;
   readonly #exchangeId: string;
   readonly #config: Record<string, unknown>;
@@ -773,9 +783,10 @@ export class CcxtCexAdapter implements CexAdapter {
     this.#exchangeId = options.exchangeId;
     this.#marketType = options.marketType ?? 'spot';
     this.#runtime = options.runtime;
+    this.requestTimeoutMs = normalizeCcxtTimeoutMs(options.timeoutMs);
     const config: Record<string, unknown> = {
       enableRateLimit: false,
-      timeout: 15_000,
+      timeout: this.requestTimeoutMs,
       options: {
         defaultType: this.#marketType === 'perp' ? 'swap' : 'spot',
         // Bitget's fetchTime probe can reset on the same restricted network
@@ -1723,6 +1734,7 @@ export function createCcxtAdapter(
     supportsPostOnly?: boolean;
     tier?: VenueTier;
     marketType?: VenueMarketType;
+    timeoutMs?: number;
   } = {},
 ): CcxtCexAdapter {
   if (exchangeId === 'hotcoin') {
@@ -1747,6 +1759,7 @@ export function createCcxtAdapter(
     ...(options.supportsIoc !== undefined ? { supportsIoc: options.supportsIoc } : {}),
     ...(options.supportsFok !== undefined ? { supportsFok: options.supportsFok } : {}),
     supportsPostOnly,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
 }
 

@@ -14,6 +14,7 @@ export interface CexAdapterFactoryOptions {
   supportsPostOnly?: boolean;
   tier?: VenueTier;
   marketType?: VenueMarketType;
+  timeoutMs?: number;
 }
 
 const DEFAULT_POST_ONLY_VENUES: ReadonlySet<string> = new Set(['gateio', 'bitget']);
@@ -38,6 +39,7 @@ export function createCexAdapter(
       ...(options.supportsIoc !== undefined ? { supportsIoc: options.supportsIoc } : {}),
       ...(options.supportsFok !== undefined ? { supportsFok: options.supportsFok } : {}),
       ...(options.tier !== undefined ? { tier: options.tier } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     });
     if (adapter.capabilities.postOnly === undefined) adapter.capabilities.postOnly = false;
     return adapter;

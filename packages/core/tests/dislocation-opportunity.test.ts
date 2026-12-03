@@ -62,8 +62,18 @@ describe('evaluateDislocationOpportunity', () => {
     const buyBook = book('bitget', '0.002728', '0.002730');
     const sellBook = book('gateio', '0.003060', '0.003070');
     const signal = detectDislocation({
-      left: { venueId: 'bitget', bid: new Decimal('0.002728'), ask: new Decimal('0.002730'), timestamp: now },
-      right: { venueId: 'gateio', bid: new Decimal('0.003060'), ask: new Decimal('0.003070'), timestamp: now },
+      left: {
+        venueId: 'bitget',
+        bid: new Decimal('0.002728'),
+        ask: new Decimal('0.002730'),
+        timestamp: now,
+      },
+      right: {
+        venueId: 'gateio',
+        bid: new Decimal('0.003060'),
+        ask: new Decimal('0.003070'),
+        timestamp: now,
+      },
       leftBaseline: { median: new Decimal('0.002736'), samples: 30, ageMs: 1000 },
       rightBaseline: { median: new Decimal('0.002735'), samples: 30, ageMs: 1000 },
       now,
@@ -106,8 +116,18 @@ describe('evaluateDislocationOpportunity', () => {
     const sellBook = book('gateio', '0.003060', '0.003070');
     // Both venues are far from their own baseline: a repricing, not a spike.
     const signal = detectDislocation({
-      left: { venueId: 'bitget', bid: new Decimal('0.002728'), ask: new Decimal('0.002730'), timestamp: now },
-      right: { venueId: 'gateio', bid: new Decimal('0.003060'), ask: new Decimal('0.003070'), timestamp: now },
+      left: {
+        venueId: 'bitget',
+        bid: new Decimal('0.002728'),
+        ask: new Decimal('0.002730'),
+        timestamp: now,
+      },
+      right: {
+        venueId: 'gateio',
+        bid: new Decimal('0.003060'),
+        ask: new Decimal('0.003070'),
+        timestamp: now,
+      },
       leftBaseline: { median: new Decimal('0.002000'), samples: 30, ageMs: 1000 },
       rightBaseline: { median: new Decimal('0.002000'), samples: 30, ageMs: 1000 },
       now,
@@ -143,8 +163,18 @@ describe('evaluateDislocationOpportunity', () => {
     const buyBook = book('bitget', '0.002728', '0.002730');
     const sellBook = book('gateio', '0.002731', '0.002735');
     const signal = detectDislocation({
-      left: { venueId: 'bitget', bid: new Decimal('0.002728'), ask: new Decimal('0.002730'), timestamp: now },
-      right: { venueId: 'gateio', bid: new Decimal('0.002731'), ask: new Decimal('0.002735'), timestamp: now },
+      left: {
+        venueId: 'bitget',
+        bid: new Decimal('0.002728'),
+        ask: new Decimal('0.002730'),
+        timestamp: now,
+      },
+      right: {
+        venueId: 'gateio',
+        bid: new Decimal('0.002731'),
+        ask: new Decimal('0.002735'),
+        timestamp: now,
+      },
       leftBaseline: { median: new Decimal('0.002736'), samples: 30, ageMs: 1000 },
       rightBaseline: { median: new Decimal('0.002735'), samples: 30, ageMs: 1000 },
       now,
