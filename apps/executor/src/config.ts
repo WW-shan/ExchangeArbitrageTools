@@ -55,6 +55,15 @@ export interface AutoRotationPreparationConfig {
   calibration: Readonly<Record<string, PreparationCalibrationEntry>>;
 }
 
+export interface AutoRotationCycleRecoveryConfig {
+  enabled: boolean;
+  minCycleNetBps: Decimal;
+  minRecoveryNetBps: Decimal;
+  maxRecoveryLossBps: Decimal;
+  maxRecoveryLossUsd: Decimal;
+  maxHoldMs: number;
+}
+
 export interface AutoResidualHedgeConfig {
   enabled: boolean;
   maxLossUsd: Decimal;
@@ -115,6 +124,7 @@ export interface AutoRotationConfig {
   abEnabled: boolean;
   pairs: RotationPairConfig[];
   preparation: AutoRotationPreparationConfig;
+  cycleRecovery: AutoRotationCycleRecoveryConfig;
   residualHedge: AutoResidualHedgeConfig;
   inventory: AutoInventoryConfig;
   heartbeatFile: string;
@@ -512,6 +522,7 @@ function preparationCalibration(path: string): Record<string, PreparationCalibra
 function autoRotationConfig(value: unknown, handoffMaxAgeMs: number): AutoRotationConfig {
   const rotation = optionalTable(value, 'auto_rotation');
   const preparation = optionalTable(rotation.preparation, 'auto_rotation.preparation');
+  const cycleRecovery = optionalTable(rotation.cycle_recovery, 'auto_rotation.cycle_recovery');
   const residualHedge = optionalTable(rotation.residual_hedge, 'auto_rotation.residual_hedge');
   const inventory = optionalTable(rotation.inventory, 'auto_rotation.inventory');
   const pollIntervalMs = numberValue(rotation, 'poll_interval_ms', 1000);
@@ -556,6 +567,14 @@ function autoRotationConfig(value: unknown, handoffMaxAgeMs: number): AutoRotati
       minExpectedValueUsd: decimalValue(preparation, 'min_expected_value_usd', '0'),
       maxHoldMs: numberValue(preparation, 'max_hold_ms', 3_600_000),
       calibration,
+    },
+    cycleRecovery: {
+      enabled: booleanValue(cycleRecovery, 'enabled', false),
+      minCycleNetBps: decimalValue(cycleRecovery, 'min_cycle_net_bps', '100'),
+      minRecoveryNetBps: decimalValue(cycleRecovery, 'min_recovery_net_bps', '-50'),
+      maxRecoveryLossBps: decimalValue(cycleRecovery, 'max_recovery_loss_bps', '50'),
+      maxRecoveryLossUsd: decimalValue(cycleRecovery, 'max_recovery_loss_usd', '0.1'),
+      maxHoldMs: numberValue(cycleRecovery, 'max_hold_ms', 14_400_000),
     },
     residualHedge: {
       enabled: booleanValue(residualHedge, 'enabled', false),
@@ -665,8 +684,53 @@ function validateSafetyBounds(config: ExecutorConfig): void {
       }
     }
     const preparation = config.autoRotation.preparation;
+    const cycleRecovery = config.autoRotation.cycleRecovery;
     const residualHedge = config.autoRotation.residualHedge;
     const inventory = config.autoRotation.inventory;
+    if (
+      !cycleRecovery.minCycleNetBps.isFinite() ||
+      cycleRecovery.minCycleNetBps.lt(0) ||
+      cycleRecovery.minCycleNetBps.gt(1_000)
+    ) {
+      throw new Error('auto_rotation.cycle_recovery.min_cycle_net_bps is outside the safety bound');
+    }
+    if (
+      !cycleRecovery.minRecoveryNetBps.isFinite() ||
+      cycleRecovery.minRecoveryNetBps.gt(0) ||
+      cycleRecovery.minRecoveryNetBps.lt(-1_000)
+    ) {
+      throw new Error(
+        'auto_rotation.cycle_recovery.min_recovery_net_bps must be between -1000 and 0',
+      );
+    }
+    if (
+      !cycleRecovery.maxRecoveryLossBps.isFinite() ||
+      cycleRecovery.maxRecoveryLossBps.lt(0) ||
+      cycleRecovery.maxRecoveryLossBps.gt(1_000) ||
+      cycleRecovery.maxRecoveryLossBps.lt(cycleRecovery.minRecoveryNetBps.abs())
+    ) {
+      throw new Error(
+        'auto_rotation.cycle_recovery.max_recovery_loss_bps must cover the recovery floor and be at most 1000',
+      );
+    }
+    if (
+      !cycleRecovery.maxRecoveryLossUsd.isFinite() ||
+      cycleRecovery.maxRecoveryLossUsd.lte(0) ||
+      cycleRecovery.maxRecoveryLossUsd.gt(config.riskLimits.dailyMaxLoss)
+    ) {
+      throw new Error(
+        'auto_rotation.cycle_recovery.max_recovery_loss_usd is outside the daily loss limit',
+      );
+    }
+    if (
+      !Number.isInteger(cycleRecovery.maxHoldMs) ||
+      cycleRecovery.maxHoldMs < 60_000 ||
+      cycleRecovery.maxHoldMs > 604_800_000
+    ) {
+      throw new Error(
+        'auto_rotation.cycle_recovery.max_hold_ms must be between 60000 and 604800000',
+      );
+    }
     if (
       !residualHedge.maxLossUsd.isFinite() ||
       residualHedge.maxLossUsd.lt(0) ||

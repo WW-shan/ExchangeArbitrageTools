@@ -428,6 +428,87 @@ export function evaluateS1Preparation(
   };
 }
 
+export interface S1InventoryRecoveryBudget {
+  entryNetBps: Decimal;
+  minCycleNetBps: Decimal;
+  minRecoveryNetBps: Decimal;
+  maxRecoveryLossBps: Decimal;
+  maxRecoveryLossUsd: Decimal;
+}
+
+/**
+ * Evaluate the reverse leg of a completed inventory cycle.
+ *
+ * The ordinary S1 evaluator still owns book, depth, fee, health and freshness
+ * checks. Only its standalone profit rejection is replaced: a recovery leg may
+ * lose money by itself when the entry plus recovery still clear the cycle edge
+ * floor and the recovery loss stays inside both explicit loss budgets.
+ */
+export function evaluateS1InventoryRecovery(
+  input: S1EvaluationInput,
+  budget: S1InventoryRecoveryBudget,
+): OpportunityResult {
+  const evaluated = evaluateS1Direction(input);
+  const profitOnly = new Set<RejectionReason>([
+    'gross_profit_below_threshold',
+    'conservative_profit_below_threshold',
+  ]);
+  const blocking = evaluated.rejectionReasons.filter((reason) => !profitOnly.has(reason));
+  if (blocking.length > 0) return evaluated;
+  const validBudget =
+    budget.entryNetBps.isFinite() &&
+    budget.minCycleNetBps.isFinite() &&
+    budget.minCycleNetBps.gte(0) &&
+    budget.minRecoveryNetBps.isFinite() &&
+    budget.minRecoveryNetBps.lte(0) &&
+    budget.maxRecoveryLossBps.isFinite() &&
+    budget.maxRecoveryLossBps.gte(0) &&
+    budget.maxRecoveryLossUsd.isFinite() &&
+    budget.maxRecoveryLossUsd.gte(0);
+  if (!validBudget) {
+    return {
+      ...evaluated,
+      valid: false,
+      rejectionReasons: uniqueReasons([...blocking, 'invalid_request']),
+    };
+  }
+  const recoveryLossUsd = evaluated.conservativeNetProfit.lt(0)
+    ? evaluated.conservativeNetProfit.abs()
+    : ZERO;
+  const recoveryLossBps = evaluated.requestedNotional.gt(0)
+    ? recoveryLossUsd.div(evaluated.requestedNotional).mul(10_000)
+    : new Decimal(Number.POSITIVE_INFINITY);
+  const projectedCycleNetBps = budget.entryNetBps.plus(evaluated.netProfitBps);
+  if (
+    evaluated.netProfitBps.lt(budget.minRecoveryNetBps) ||
+    projectedCycleNetBps.lt(budget.minCycleNetBps) ||
+    recoveryLossBps.gt(budget.maxRecoveryLossBps) ||
+    recoveryLossUsd.gt(budget.maxRecoveryLossUsd)
+  ) {
+    return {
+      ...evaluated,
+      valid: false,
+      rejectionReasons: uniqueReasons([...blocking, 'cycle_recovery_below_threshold']),
+    };
+  }
+  return {
+    ...evaluated,
+    valid: true,
+    rejectionReasons: [],
+    metadata: {
+      ...(evaluated.metadata ?? {}),
+      intent: 'inventory_recovery',
+      cycleEntryNetBps: budget.entryNetBps.toFixed(),
+      recoveryNetBps: evaluated.netProfitBps.toFixed(),
+      projectedCycleNetBps: projectedCycleNetBps.toFixed(),
+      recoveryLossUsd: recoveryLossUsd.toFixed(),
+      recoveryLossBps: recoveryLossBps.toFixed(),
+      maxRecoveryLossUsd: budget.maxRecoveryLossUsd.toFixed(),
+      maxRecoveryLossBps: budget.maxRecoveryLossBps.toFixed(),
+    },
+  };
+}
+
 export function evaluateS1BothDirections(
   first: S1EvaluationInput,
   second: S1EvaluationInput,

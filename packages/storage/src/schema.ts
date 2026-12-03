@@ -551,4 +551,46 @@ export const MIGRATIONS = [
       );
     `,
   },
+  {
+    version: 14,
+    name: 'inventory_cycles',
+    sql: `
+      CREATE TABLE inventory_cycles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        base TEXT NOT NULL,
+        quote TEXT NOT NULL,
+        buy_venue TEXT NOT NULL,
+        sell_venue TEXT NOT NULL,
+        entry_batch_id TEXT NOT NULL UNIQUE,
+        entry_execution_id INTEGER,
+        entry_net_bps TEXT NOT NULL,
+        entry_notional TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (
+          status IN ('PENDING', 'OPEN', 'RECOVERING', 'CLOSED', 'VOID', 'UNKNOWN', 'EXPIRED')
+        ),
+        recovery_batch_id TEXT,
+        recovery_execution_id INTEGER,
+        recovery_net_bps TEXT,
+        combined_net_bps TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        closed_at INTEGER,
+        reason TEXT,
+        UNIQUE (recovery_batch_id)
+      );
+
+      CREATE INDEX inventory_cycles_status_idx
+        ON inventory_cycles(status, expires_at, updated_at);
+      CREATE INDEX inventory_cycles_pair_idx
+        ON inventory_cycles(base, quote, buy_venue, sell_venue, created_at DESC);
+    `,
+  },
+  {
+    version: 15,
+    name: 'inventory_cycle_recoverable_base',
+    sql: `
+      ALTER TABLE inventory_cycles ADD COLUMN entry_base_amount TEXT;
+    `,
+  },
 ] as const;

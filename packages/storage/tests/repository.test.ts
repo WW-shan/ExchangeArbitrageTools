@@ -143,6 +143,209 @@ describe('SQLite storage', () => {
     repo.close();
   });
 
+  it('stores the recoverable base amount when a pending cycle opens', () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const cycleId = repo.createInventoryCycle({
+      base: 'ALIGN',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'bitget',
+      entryBatchId: 'base-entry',
+      entryNetBps: new Decimal('150'),
+      entryNotional: new Decimal('14'),
+      holdMs: 14_400_000,
+      createdAt: now,
+    });
+
+    repo.activateInventoryCycle(cycleId, 40, new Decimal('5.58'), now + 1);
+
+    expect(repo.inventoryCycle(cycleId)).toMatchObject({
+      status: 'OPEN',
+      entryExecutionId: 40,
+    });
+    expect(repo.inventoryCycle(cycleId)?.entryBaseAmount?.toFixed()).toBe('5.58');
+    repo.close();
+  });
+
+  it('claims an open inventory cycle once and records its completed edge', () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const cycleId = repo.createInventoryCycle({
+      base: 'ALIGN',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'bitget',
+      entryBatchId: 'entry-batch',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('14'),
+      holdMs: 14_400_000,
+      createdAt: now,
+    });
+
+    expect(repo.inventoryCycle(cycleId)?.status).toBe('PENDING');
+    repo.activateInventoryCycle(cycleId, 41, new Decimal('5.58'), now + 1000);
+    expect(repo.inventoryCycle(cycleId)).toMatchObject({
+      status: 'OPEN',
+      entryExecutionId: 41,
+    });
+    expect(
+      repo.claimInventoryCycle({
+        cycleId,
+        recoveryBatchId: 'recovery-batch',
+        now: now + 2000,
+      }),
+    ).toBe(true);
+    expect(
+      repo.claimInventoryCycle({
+        cycleId,
+        recoveryBatchId: 'duplicate-recovery',
+        now: now + 3000,
+      }),
+    ).toBe(false);
+
+    repo.completeInventoryCycle({
+      cycleId,
+      recoveryExecutionId: 42,
+      recoveryNetBps: new Decimal('-25'),
+      combinedNetBps: new Decimal('115'),
+      now: now + 4000,
+    });
+    const completed = repo.inventoryCycle(cycleId);
+    expect(completed).toMatchObject({
+      status: 'CLOSED',
+      recoveryBatchId: 'recovery-batch',
+      recoveryExecutionId: 42,
+    });
+    expect(completed?.recoveryNetBps?.toFixed()).toBe('-25');
+    expect(completed?.combinedNetBps?.toFixed()).toBe('115');
+    expect(completed?.closedAt).toBe(now + 4000);
+    repo.close();
+  });
+
+  it('releases a recovery claim when submission failed before any fill', () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const cycleId = repo.createInventoryCycle({
+      base: 'ALIGN',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'bitget',
+      entryBatchId: 'release-entry',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('14'),
+      holdMs: 14_400_000,
+      createdAt: now,
+    });
+    repo.activateInventoryCycle(cycleId, 51, new Decimal('5.58'), now + 1);
+    expect(
+      repo.claimInventoryCycle({ cycleId, recoveryBatchId: 'failed-recovery', now: now + 2 }),
+    ).toBe(true);
+
+    repo.releaseInventoryCycle(cycleId, 'attempt_preflight_failed', now + 3);
+
+    expect(repo.inventoryCycle(cycleId)).toMatchObject({
+      status: 'OPEN',
+      recoveryBatchId: null,
+      reason: 'attempt_preflight_failed',
+    });
+    expect(
+      repo.claimInventoryCycle({ cycleId, recoveryBatchId: 'retry-recovery', now: now + 4 }),
+    ).toBe(true);
+    repo.close();
+  });
+
+  it('terminates an ambiguous recovery as UNKNOWN instead of making it retryable', () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const cycleId = repo.createInventoryCycle({
+      base: 'ALIGN',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'bitget',
+      entryBatchId: 'unknown-entry',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('14'),
+      holdMs: 14_400_000,
+      createdAt: now,
+    });
+    repo.activateInventoryCycle(cycleId, 52, new Decimal('5.58'), now + 1);
+    repo.claimInventoryCycle({ cycleId, recoveryBatchId: 'ambiguous-recovery', now: now + 2 });
+
+    repo.failInventoryCycle(cycleId, 'UNKNOWN', 'attempt_safe_stop', now + 3);
+
+    expect(repo.inventoryCycle(cycleId)).toMatchObject({
+      status: 'UNKNOWN',
+      recoveryBatchId: 'ambiguous-recovery',
+      reason: 'attempt_safe_stop',
+      closedAt: now + 3,
+    });
+    expect(
+      repo.claimInventoryCycle({ cycleId, recoveryBatchId: 'must-not-retry', now: now + 4 }),
+    ).toBe(false);
+    repo.close();
+  });
+
+  it('expires an open inventory cycle at its hold deadline', () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const cycleId = repo.createInventoryCycle({
+      base: 'ALIGN',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'bitget',
+      entryBatchId: 'expiring-entry',
+      entryNetBps: new Decimal('150'),
+      entryNotional: new Decimal('14'),
+      holdMs: 60_000,
+      createdAt: now,
+    });
+    repo.activateInventoryCycle(cycleId, 53, new Decimal('5.58'), now + 1);
+
+    expect(repo.expireInventoryCycles(now + 60_000)).toBe(1);
+    expect(repo.inventoryCycle(cycleId)).toMatchObject({
+      status: 'EXPIRED',
+      reason: 'cycle_hold_expired',
+      closedAt: now + 60_000,
+    });
+    repo.close();
+  });
+
+  it('lists inventory cycles by supervisor blocking status', () => {
+    const db = openDatabase(':memory:');
+    const repo = new ArbitrageRepository(db);
+    const create = (entryBatchId: string): number =>
+      repo.createInventoryCycle({
+        base: 'ALIGN',
+        quote: 'USDT',
+        buyVenue: 'gateio',
+        sellVenue: 'bitget',
+        entryBatchId,
+        entryNetBps: new Decimal('150'),
+        entryNotional: new Decimal('14'),
+        holdMs: 14_400_000,
+        createdAt: now,
+      });
+    const pendingId = create('pending-entry');
+    const openId = create('open-entry');
+    repo.activateInventoryCycle(openId, 60, new Decimal('5.58'), now + 1);
+    const unknownId = create('unknown-entry');
+    repo.activateInventoryCycle(unknownId, 61, new Decimal('5.58'), now + 1);
+    repo.failInventoryCycle(unknownId, 'UNKNOWN', 'ambiguous_recovery', now + 2);
+
+    expect(
+      repo
+        .inventoryCyclesByStatus(['PENDING', 'OPEN', 'UNKNOWN'])
+        .map((cycle) => ({ id: cycle.id, status: cycle.status })),
+    ).toEqual([
+      { id: pendingId, status: 'PENDING' },
+      { id: openId, status: 'OPEN' },
+      { id: unknownId, status: 'UNKNOWN' },
+    ]);
+    expect(repo.inventoryCyclesByStatus([])).toEqual([]);
+    repo.close();
+  });
+
   it('replaces and lists the market universe per venue', () => {
     const db = openDatabase(':memory:');
     const repo = new ArbitrageRepository(db);
@@ -604,6 +807,11 @@ describe('SQLite storage', () => {
         p95LatencyMs: 20,
         rateLimitEvents: 0,
         staleDataEvents: 0,
+        feedLatencyP95Ms: 0,
+        crossedRate: 0,
+        sequenceGapRate: 0,
+        staleFeedRate: 0,
+        reliabilityScore: 1,
         healthState: 'A',
         score: 100,
       },

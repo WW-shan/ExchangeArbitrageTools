@@ -10,6 +10,7 @@ import {
   reconcileResidualHedgeFill,
 } from '../src/residual-hedge.js';
 import type { RecoveryVenue } from '../src/bootstrap.js';
+import type { ExecutorConfig } from '../src/config.js';
 
 const market: MarketMetadata = {
   venueId: 'bitget',

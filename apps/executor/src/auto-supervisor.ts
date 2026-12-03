@@ -8,13 +8,20 @@ import {
   type OpportunityResult,
   type RotationBalances,
 } from '@arb/core';
-import type { ArbitrageRepository, LoadedOpportunity, RotationHeartbeat } from '@arb/storage';
+import type {
+  ArbitrageRepository,
+  InventoryCycleRecord,
+  InventoryCycleStatus,
+  LoadedOpportunity,
+  RotationHeartbeat,
+} from '@arb/storage';
 import { applyFeeOverride, mergeAccountFeeFile } from '@arb/venues-cex';
 import {
   decideAutoRotation,
   decideAutoRebalance,
   estimateRotationRebalance,
   evaluatePreparationGate,
+  rotationDirection,
   rotationPairConfig,
   rotationRebalanceTargets,
   rotationRequirementFromOpportunity,
@@ -51,6 +58,13 @@ import {
 } from './transfer-service.js';
 
 const EXECUTOR_STARTED_AT = Date.now();
+const INVENTORY_CYCLE_UNRESOLVED_STATUSES = [
+  'PENDING',
+  'OPEN',
+  'RECOVERING',
+  'UNKNOWN',
+  'EXPIRED',
+] as const satisfies readonly InventoryCycleStatus[];
 
 export interface AutoRotationSupervisorOptions {
   repository: ArbitrageRepository;
@@ -93,7 +107,8 @@ interface ExecutionSelection {
   batchId: string;
   opportunity: OpportunityResult;
   direction: 'gate->hotcoin' | 'hotcoin->gate';
-  intent: 'arbitrage' | 'inventory_preparation';
+  intent: 'arbitrage' | 'inventory_preparation' | 'inventory_recovery';
+  cycleRecovery?: InventoryRecoverySelection['cycleRecovery'];
   preparation?: {
     maxCostBps: Decimal;
     maxCostUsd: Decimal;
@@ -107,6 +122,51 @@ interface UnfundedCandidate {
   readiness: ReturnType<typeof assessRotationReadiness>;
   requirement: NonNullable<ReturnType<typeof rotationRequirementFromOpportunity>>;
   balances: PairBalances;
+}
+
+export interface InventoryRecoverySelection {
+  loaded: LoadedOpportunity;
+  pair: RotationPairConfig;
+  buy: ExecutionVenue;
+  sell: ExecutionVenue;
+  batchId: string;
+  opportunity: OpportunityResult;
+  direction: 'gate->hotcoin' | 'hotcoin->gate';
+  intent: 'inventory_recovery';
+  cycleId: number;
+  cycleRecovery: {
+    cycleId: number;
+    minCycleNetBps: Decimal;
+    minRecoveryNetBps: Decimal;
+    maxRecoveryLossBps: Decimal;
+    maxRecoveryLossUsd: Decimal;
+  };
+}
+
+export function executionIntentFields(input: {
+  intent: ExecutionSelection['intent'];
+  preparation?: ExecutionSelection['preparation'];
+  cycleRecovery?: ExecutionSelection['cycleRecovery'];
+  recoveryConfig: Pick<ExecutorConfig['autoRotation']['cycleRecovery'], 'enabled' | 'maxHoldMs'>;
+}): {
+  intent?: 'inventory_preparation' | 'inventory_recovery';
+  preparation?: NonNullable<ExecutionSelection['preparation']>;
+  cycleEntry?: { maxHoldMs: number };
+  cycleRecovery?: NonNullable<ExecutionSelection['cycleRecovery']>;
+} {
+  if (input.intent === 'inventory_preparation') {
+    return input.preparation
+      ? { intent: input.intent, preparation: input.preparation }
+      : { intent: input.intent };
+  }
+  if (input.intent === 'inventory_recovery') {
+    return input.cycleRecovery
+      ? { intent: input.intent, cycleRecovery: input.cycleRecovery }
+      : { intent: input.intent };
+  }
+  return input.recoveryConfig.enabled
+    ? { cycleEntry: { maxHoldMs: input.recoveryConfig.maxHoldMs } }
+    : {};
 }
 
 export function isRotationExecutionVenue(
@@ -759,6 +819,138 @@ function preparationCandidate(input: {
   return { waitReasons: [lastReason] };
 }
 
+export function selectInventoryRecoveryCandidate(input: {
+  repository: ArbitrageRepository;
+  config: ExecutorConfig;
+  markets: Awaited<ReturnType<typeof loadMarkets>>;
+  adapters: Readonly<Record<string, RecoveryVenue>>;
+  cycles: readonly InventoryCycleRecord[];
+  candidates: readonly LoadedOpportunity[];
+  now: number;
+  lastAttemptAt?: number;
+}): { candidate: InventoryRecoverySelection } | { waitReasons: string[] } {
+  const { repository, config, markets, adapters, cycles, candidates, now } = input;
+  const recovery = config.autoRotation.cycleRecovery;
+  if (!recovery.enabled) return { waitReasons: ['cycle_recovery_disabled'] };
+  const blocking = cycles.find((cycle) => cycle.status !== 'OPEN');
+  if (blocking) {
+    return { waitReasons: [`inventory_cycle_${blocking.status.toLowerCase()}`] };
+  }
+  if (cycles.length === 0) return { waitReasons: ['no_open_inventory_cycle'] };
+  if (repository.countOpenExecutions() > 0) {
+    return { waitReasons: ['inventory_recovery_open_execution'] };
+  }
+  if (repository.countUnresolvedOrders() > 0) {
+    return { waitReasons: ['inventory_recovery_unresolved_order'] };
+  }
+  if (
+    input.lastAttemptAt !== undefined &&
+    now - input.lastAttemptAt < config.autoRotation.cooldownMs
+  ) {
+    return { waitReasons: ['inventory_recovery_cooldown'] };
+  }
+
+  const states = healthStates(repository);
+  const orderedCandidates = [...candidates].sort(
+    (left, right) => right.opportunity.sampledAt - left.opportunity.sampledAt,
+  );
+  let lastReason = 'inventory_recovery_signal_missing';
+  for (const cycle of cycles) {
+    if (cycle.status !== 'OPEN') continue;
+    if (cycle.expiresAt <= now) {
+      lastReason = 'cycle_recovery_expired';
+      continue;
+    }
+    if (!cycle.entryBaseAmount || !cycle.entryBaseAmount.gt(0)) {
+      lastReason = 'cycle_recovery_base_missing';
+      continue;
+    }
+    const pair = rotationPairConfig(config.autoRotation.pairs, `${cycle.base}/${cycle.quote}`);
+    if (!pair) {
+      lastReason = 'cycle_recovery_pair_not_whitelisted';
+      continue;
+    }
+    const [venueA, venueB] = pair.venues.map((venue) => venue.toLowerCase());
+    const cycleBuy = cycle.buyVenue.toLowerCase();
+    const cycleSell = cycle.sellVenue.toLowerCase();
+    if (!(
+      (cycleBuy === venueA && cycleSell === venueB) ||
+      (cycleBuy === venueB && cycleSell === venueA)
+    )) {
+      lastReason = 'cycle_recovery_pair_config_changed';
+      continue;
+    }
+
+    for (const loaded of orderedCandidates) {
+      const opportunity = loaded.opportunity;
+      const ageMs = Math.max(0, now - opportunity.sampledAt);
+      if (ageMs > config.autoRotation.maxSignalAgeMs) continue;
+      if (opportunity.instrumentKey.trim().toUpperCase() !== `${cycle.base}/${cycle.quote}`) {
+        continue;
+      }
+      if (
+        opportunity.venueBuy.toLowerCase() !== cycleSell ||
+        opportunity.venueSell.toLowerCase() !== cycleBuy
+      ) {
+        continue;
+      }
+      if (repository.executionForOpportunity(loaded.id) !== undefined) continue;
+      if (states.get(cycleSell) !== 'A' || states.get(cycleBuy) !== 'A') {
+        lastReason = 'inventory_recovery_venue_health_blocked';
+        continue;
+      }
+      const direction = rotationDirection(loaded, pair);
+      if (!direction) continue;
+      let buy: ExecutionVenue;
+      let sell: ExecutionVenue;
+      try {
+        buy = executionVenue(
+          cycleSell,
+          markets[cycleSell] ?? [],
+          { base: cycle.base, quote: cycle.quote },
+          adapters,
+          states,
+          config.feeOverrides,
+          opportunity.metadata?.buySymbol,
+        );
+        sell = executionVenue(
+          cycleBuy,
+          markets[cycleBuy] ?? [],
+          { base: cycle.base, quote: cycle.quote },
+          adapters,
+          states,
+          config.feeOverrides,
+          opportunity.metadata?.sellSymbol,
+        );
+      } catch (error) {
+        lastReason = `inventory_recovery_market_resolution_failed:${String(error)}`;
+        continue;
+      }
+      return {
+        candidate: {
+          loaded,
+          pair,
+          buy,
+          sell,
+          batchId: `RECOVERY-${cycle.id}-${opportunity.sampledAt}`,
+          opportunity,
+          direction,
+          intent: 'inventory_recovery',
+          cycleId: cycle.id,
+          cycleRecovery: {
+            cycleId: cycle.id,
+            minCycleNetBps: recovery.minCycleNetBps,
+            minRecoveryNetBps: recovery.minRecoveryNetBps,
+            maxRecoveryLossBps: recovery.maxRecoveryLossBps,
+            maxRecoveryLossUsd: recovery.maxRecoveryLossUsd,
+          },
+        },
+      };
+    }
+  }
+  return { waitReasons: [lastReason] };
+}
+
 type RebalanceAttempt =
   | { action: 'NOOP' | 'WAIT' | 'BLOCKED'; reasons: string[] }
   | { action: 'PLANNED'; batchId: string; reasons: string[] }
@@ -1250,19 +1442,111 @@ export async function runAutoRotationSupervisor(
     for (const [opportunityId, until] of failedOpportunityUntil) {
       if (until <= now) failedOpportunityUntil.delete(opportunityId);
     }
+    repository.expireInventoryCycles(now);
+    const unresolvedInventoryCycles = repository.inventoryCyclesByStatus(
+      INVENTORY_CYCLE_UNRESOLVED_STATUSES,
+    );
+    const expiredInventoryCycles = unresolvedInventoryCycles.filter(
+      (cycle) => cycle.status === 'EXPIRED',
+    );
+    if (expiredInventoryCycles.length > 0) {
+      const reason = 'inventory_cycle_expired';
+      repository.setSetting('kill_switch', 'true', now);
+      repository.recordRiskEvent(
+        'critical',
+        reason,
+        'inventory cycle expired without confirmed recovery; manual reconciliation is required',
+        {
+          cycles: expiredInventoryCycles.map((cycle) => ({
+            id: cycle.id,
+            pair: `${cycle.base}/${cycle.quote}`,
+            entryBatchId: cycle.entryBatchId,
+            buyVenue: cycle.buyVenue,
+            sellVenue: cycle.sellVenue,
+            entryBaseAmount: cycle.entryBaseAmount?.toFixed() ?? null,
+            expiresAt: cycle.expiresAt,
+          })),
+        },
+        now,
+      );
+      repository.recordAudit(
+        'executor',
+        'inventory_cycle_expiry_blocked',
+        { cycleIds: expiredInventoryCycles.map((cycle) => cycle.id) },
+        now,
+      );
+      recordHeartbeat(repository, config, 'stopped', [reason]);
+      logEvent({
+        status: 'stopped',
+        reason,
+        cycles: expiredInventoryCycles.map((cycle) => ({
+          id: cycle.id,
+          pair: `${cycle.base}/${cycle.quote}`,
+          expiresAt: cycle.expiresAt,
+        })),
+      });
+      break;
+    }
+    const blockingInventoryCycles = unresolvedInventoryCycles;
+    let executionSelection: ExecutionSelection | undefined;
+    if (blockingInventoryCycles.length > 0) {
+      const recoveryCandidates = repository
+        .recentS1Opportunities({
+          now,
+          maxAgeMs: config.autoRotation.maxSignalAgeMs,
+          instruments,
+          maxCandidates: 400,
+          validOnly: false,
+        })
+        .filter((candidate) => (failedOpportunityUntil.get(candidate.id) ?? 0) <= now);
+      const recoverySelection = selectInventoryRecoveryCandidate({
+        repository,
+        config,
+        markets,
+        adapters,
+        cycles: blockingInventoryCycles,
+        candidates: recoveryCandidates,
+        now,
+        ...(lastAttemptAt !== undefined ? { lastAttemptAt } : {}),
+      });
+      if ('candidate' in recoverySelection) {
+        executionSelection = recoverySelection.candidate;
+        heartbeatPhase = 'RECOVERING';
+      } else {
+        heartbeatPhase = 'WAIT';
+        heartbeatWaitReasons = recoverySelection.waitReasons;
+        if (now - lastWaitLogAt >= 15_000) {
+          lastWaitLogAt = now;
+          logEvent({
+            status: 'inventory_recovery_waiting',
+            cycles: blockingInventoryCycles.map((cycle) => ({
+              id: cycle.id,
+              status: cycle.status,
+              expiresAt: cycle.expiresAt,
+            })),
+            reasons: recoverySelection.waitReasons,
+            candidates: recoveryCandidates.length,
+          });
+        }
+        await sleep(config.autoRotation.pollIntervalMs);
+        continue;
+      }
+    }
     // A confirmed dislocation is executable through the same two-leg state
     // machine: buy the venue whose ask spiked, sell into the venue still on
     // its baseline. Ask for both strategies so a spike is not silently
     // filtered out by the S1-only query.
-    const candidates = repository
-      .recentValidS1Opportunities({
-        now,
-        maxAgeMs: config.autoRotation.maxSignalAgeMs,
-        instruments,
-        maxCandidates: 200,
-        strategies: ['S1', 'DISLOCATION'],
-      })
-      .filter((candidate) => (failedOpportunityUntil.get(candidate.id) ?? 0) <= now);
+    const candidates = executionSelection
+      ? []
+      : repository
+          .recentValidS1Opportunities({
+            now,
+            maxAgeMs: config.autoRotation.maxSignalAgeMs,
+            instruments,
+            maxCandidates: 200,
+            strategies: ['S1', 'DISLOCATION'],
+          })
+          .filter((candidate) => (failedOpportunityUntil.get(candidate.id) ?? 0) <= now);
     // Rank by profit, but treat signals inside a small bps band as tied and
     // prefer the fresher one.
     //
@@ -1284,17 +1568,18 @@ export async function runAutoRotationSupervisor(
       }
       return rightBps.comparedTo(leftBps);
     });
-    let executionSelection: ExecutionSelection | undefined;
-    const normalSelection = actionableCandidate({
-      repository,
-      config,
-      markets,
-      adapters,
-      candidates,
-      now,
-      ...(lastAttemptAt !== undefined ? { lastAttemptAt } : {}),
-    });
-    if ('waitReasons' in normalSelection) {
+    const normalSelection = executionSelection
+      ? undefined
+      : actionableCandidate({
+          repository,
+          config,
+          markets,
+          adapters,
+          candidates,
+          now,
+          ...(lastAttemptAt !== undefined ? { lastAttemptAt } : {}),
+        });
+    if (normalSelection && 'waitReasons' in normalSelection) {
       heartbeatPhase = 'WAIT';
       heartbeatWaitReasons = normalSelection.waitReasons;
       if (normalSelection.unfunded && config.transfers.enabled && transferVenues) {
@@ -1651,7 +1936,7 @@ export async function runAutoRotationSupervisor(
         await sleep(config.autoRotation.pollIntervalMs);
         continue;
       }
-    } else {
+    } else if (normalSelection) {
       executionSelection = {
         loaded: normalSelection.loaded,
         buy: normalSelection.buy,
@@ -1663,8 +1948,24 @@ export async function runAutoRotationSupervisor(
       };
     }
 
-    const { loaded, buy, sell, batchId, opportunity, direction, intent, preparation } =
-      executionSelection;
+    if (!executionSelection) {
+      heartbeatPhase = 'WAIT';
+      heartbeatWaitReasons = ['no_execution_selection'];
+      await sleep(config.autoRotation.pollIntervalMs);
+      continue;
+    }
+
+    const {
+      loaded,
+      buy,
+      sell,
+      batchId,
+      opportunity,
+      direction,
+      intent,
+      preparation,
+      cycleRecovery,
+    } = executionSelection;
     if (repository.countActiveTransferBatches() > 0) {
       heartbeatWaitReasons = ['active_transfer'];
       await sleep(config.autoRotation.pollIntervalMs);
@@ -1690,12 +1991,19 @@ export async function runAutoRotationSupervisor(
     const executionStartedAt = clock();
     lastAttemptAt = executionStartedAt;
     if (intent === 'inventory_preparation') lastPreparationAt = now;
-    heartbeatPhase = intent === 'inventory_preparation' ? 'PREPARING' : 'EXECUTING';
+    heartbeatPhase =
+      intent === 'inventory_preparation'
+        ? 'PREPARING'
+        : intent === 'inventory_recovery'
+          ? 'RECOVERING'
+          : 'EXECUTING';
     repository.recordAudit(
       'executor',
       intent === 'inventory_preparation'
         ? 'inventory_preparation_attempt'
-        : 'auto_rotation_attempt',
+        : intent === 'inventory_recovery'
+          ? 'inventory_recovery_attempt'
+          : 'auto_rotation_attempt',
       {
         batchId,
         opportunityId: loaded.id,
@@ -1709,11 +2017,17 @@ export async function runAutoRotationSupervisor(
               preparationMaxCostUsd: preparation.maxCostUsd.toFixed(),
             }
           : {}),
+        ...(cycleRecovery ? { cycleId: cycleRecovery.cycleId } : {}),
       },
       executionStartedAt,
     );
     logEvent({
-      status: intent === 'inventory_preparation' ? 'preparing' : 'executing',
+      status:
+        intent === 'inventory_preparation'
+          ? 'preparing'
+          : intent === 'inventory_recovery'
+            ? 'recovering'
+            : 'executing',
       batchId,
       opportunityId: loaded.id,
       direction: `${buy.adapter.venueId}->${sell.adapter.venueId}`,
@@ -1726,6 +2040,7 @@ export async function runAutoRotationSupervisor(
             preparationMaxCostUsd: preparation.maxCostUsd.toFixed(),
           }
         : {}),
+      ...(cycleRecovery ? { cycleId: cycleRecovery.cycleId } : {}),
     });
     try {
       const instrument = opportunity.instrumentKey;
@@ -1741,12 +2056,12 @@ export async function runAutoRotationSupervisor(
         sell,
         confirmedBatchId: batchId,
         confirmationMode: 'automatic',
-        ...(intent === 'inventory_preparation'
-          ? {
-              intent,
-              preparation,
-            }
-          : {}),
+        ...executionIntentFields({
+          intent,
+          ...(preparation ? { preparation } : {}),
+          ...(cycleRecovery ? { cycleRecovery } : {}),
+          recoveryConfig: config.autoRotation.cycleRecovery,
+        }),
       });
       const resultAt = clock();
       if (result.outcome === 'CLOSED' || result.ordersSubmitted > 0) {
@@ -1758,11 +2073,14 @@ export async function runAutoRotationSupervisor(
         'executor',
         intent === 'inventory_preparation'
           ? 'inventory_preparation_result'
-          : 'auto_rotation_result',
+          : intent === 'inventory_recovery'
+            ? 'inventory_recovery_result'
+            : 'auto_rotation_result',
         {
           batchId,
           intent,
           direction: `${buy.adapter.venueId}->${sell.adapter.venueId}`,
+          ...(cycleRecovery ? { cycleId: cycleRecovery.cycleId } : {}),
           outcome: result.outcome,
           reasons: result.reasons,
           signalAgeMs: Math.max(0, executionStartedAt - opportunity.sampledAt),
@@ -1780,6 +2098,7 @@ export async function runAutoRotationSupervisor(
         batchId,
         intent,
         direction: `${buy.adapter.venueId}->${sell.adapter.venueId}`,
+        ...(cycleRecovery ? { cycleId: cycleRecovery.cycleId } : {}),
         outcome: result.outcome,
         reasons: result.reasons,
         signalAgeMs: Math.max(0, executionStartedAt - opportunity.sampledAt),

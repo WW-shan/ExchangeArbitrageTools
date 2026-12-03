@@ -50,6 +50,7 @@ export type RejectionReason =
   | 'below_percentile_gate'
   | 'book_sanity_blocked'
   | 'preparation_cost_above_limit'
+  | 'cycle_recovery_below_threshold'
   | 'invalid_request';
 
 export interface Level {

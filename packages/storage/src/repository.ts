@@ -433,6 +433,32 @@ export interface ExecutionRecoveryRecord {
   legs: ExecutionLegRecoveryRecord[];
 }
 
+export type InventoryCycleStatus =
+  'PENDING' | 'OPEN' | 'RECOVERING' | 'CLOSED' | 'VOID' | 'UNKNOWN' | 'EXPIRED';
+
+export interface InventoryCycleRecord {
+  id: number;
+  base: string;
+  quote: string;
+  buyVenue: string;
+  sellVenue: string;
+  entryBatchId: string;
+  entryExecutionId: number | null;
+  entryNetBps: Decimal;
+  entryNotional: Decimal;
+  entryBaseAmount: Decimal | null;
+  status: InventoryCycleStatus;
+  recoveryBatchId: string | null;
+  recoveryExecutionId: number | null;
+  recoveryNetBps: Decimal | null;
+  combinedNetBps: Decimal | null;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+  closedAt: number | null;
+  reason: string | null;
+}
+
 function json(value: unknown): string {
   return JSON.stringify(value);
 }
@@ -448,6 +474,36 @@ function parseJsonColumn(value: string): unknown {
 function ratio(part: number, total: number): number {
   if (total <= 0) return 0;
   return Number((part / total).toFixed(4));
+}
+
+function inventoryCycleFromRow(row: Record<string, unknown>): InventoryCycleRecord {
+  const optionalDecimal = (value: unknown): Decimal | null =>
+    typeof value === 'string' || typeof value === 'number' ? new Decimal(value) : null;
+  return {
+    id: Number(row.id),
+    base: String(row.base),
+    quote: String(row.quote),
+    buyVenue: String(row.buy_venue),
+    sellVenue: String(row.sell_venue),
+    entryBatchId: String(row.entry_batch_id),
+    entryExecutionId: row.entry_execution_id === null ? null : Number(row.entry_execution_id),
+    entryNetBps: decimalColumn(row, 'entry_net_bps'),
+    entryNotional: decimalColumn(row, 'entry_notional'),
+    entryBaseAmount: optionalDecimal(row.entry_base_amount),
+    status: String(row.status) as InventoryCycleStatus,
+    recoveryBatchId: typeof row.recovery_batch_id === 'string' ? row.recovery_batch_id : null,
+    recoveryExecutionId:
+      row.recovery_execution_id === null || row.recovery_execution_id === undefined
+        ? null
+        : Number(row.recovery_execution_id),
+    recoveryNetBps: optionalDecimal(row.recovery_net_bps),
+    combinedNetBps: optionalDecimal(row.combined_net_bps),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    expiresAt: Number(row.expires_at),
+    closedAt: row.closed_at === null || row.closed_at === undefined ? null : Number(row.closed_at),
+    reason: typeof row.reason === 'string' ? row.reason : null,
+  };
 }
 
 function decimalColumn(row: Record<string, unknown>, key: string): Decimal {
@@ -1911,6 +1967,185 @@ export class ArbitrageRepository {
       )
       .get(opportunityId) as { batch_id: string; status: string; opened_at: number } | undefined;
     return row ? { batchId: row.batch_id, status: row.status, openedAt: row.opened_at } : undefined;
+  }
+
+  createInventoryCycle(input: {
+    base: string;
+    quote: string;
+    buyVenue: string;
+    sellVenue: string;
+    entryBatchId: string;
+    entryNetBps: Decimal;
+    entryNotional: Decimal;
+    holdMs: number;
+    createdAt?: number;
+  }): number {
+    const createdAt = input.createdAt ?? Date.now();
+    if (!Number.isInteger(input.holdMs) || input.holdMs <= 0) {
+      throw new Error('inventory cycle holdMs must be a positive integer');
+    }
+    if (
+      !input.entryNetBps.isFinite() ||
+      !input.entryNotional.isFinite() ||
+      input.entryNotional.lte(0)
+    ) {
+      throw new Error('inventory cycle entry values are invalid');
+    }
+    const result = this.db
+      .prepare(
+        `INSERT INTO inventory_cycles(
+          base, quote, buy_venue, sell_venue, entry_batch_id, entry_execution_id,
+          entry_net_bps, entry_notional, status, created_at, updated_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'PENDING', ?, ?, ?)`,
+      )
+      .run(
+        input.base.trim().toUpperCase(),
+        input.quote.trim().toUpperCase(),
+        input.buyVenue.trim().toLowerCase(),
+        input.sellVenue.trim().toLowerCase(),
+        input.entryBatchId,
+        input.entryNetBps.toFixed(),
+        input.entryNotional.toFixed(),
+        createdAt,
+        createdAt,
+        createdAt + input.holdMs,
+      ) as { lastInsertRowid: number | bigint };
+    return Number(result.lastInsertRowid);
+  }
+
+  inventoryCycle(id: number): InventoryCycleRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM inventory_cycles WHERE id = ?').get(id) as
+      Record<string, unknown> | undefined;
+    return row ? inventoryCycleFromRow(row) : undefined;
+  }
+
+  openInventoryCycles(): InventoryCycleRecord[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT * FROM inventory_cycles WHERE status = 'OPEN' ORDER BY created_at ASC, id ASC",
+        )
+        .all() as Record<string, unknown>[]
+    ).map(inventoryCycleFromRow);
+  }
+
+  inventoryCyclesByStatus(statuses: readonly InventoryCycleStatus[]): InventoryCycleRecord[] {
+    const selected = [...new Set(statuses)];
+    if (selected.length === 0) return [];
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM inventory_cycles
+           WHERE status IN (${selected.map(() => '?').join(',')})
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(...selected) as Record<string, unknown>[]
+    ).map(inventoryCycleFromRow);
+  }
+
+  activateInventoryCycle(
+    cycleId: number,
+    entryExecutionId: number,
+    entryBaseAmount: Decimal,
+    now = Date.now(),
+  ): void {
+    if (!entryBaseAmount.isFinite() || entryBaseAmount.lte(0)) {
+      throw new Error('inventory cycle entry base amount is invalid');
+    }
+    const result = this.db
+      .prepare(
+        `UPDATE inventory_cycles
+         SET status = 'OPEN', entry_execution_id = ?, entry_base_amount = ?, updated_at = ?
+         WHERE id = ? AND status = 'PENDING'`,
+      )
+      .run(entryExecutionId, entryBaseAmount.toFixed(), now, cycleId) as {
+      changes: number | bigint;
+    };
+    if (Number(result.changes) !== 1) {
+      throw new Error('inventory cycle is not pending');
+    }
+  }
+
+  claimInventoryCycle(input: { cycleId: number; recoveryBatchId: string; now?: number }): boolean {
+    const now = input.now ?? Date.now();
+    const result = this.db
+      .prepare(
+        `UPDATE inventory_cycles
+         SET status = 'RECOVERING', recovery_batch_id = ?, updated_at = ?
+         WHERE id = ? AND status = 'OPEN' AND expires_at > ? AND recovery_batch_id IS NULL`,
+      )
+      .run(input.recoveryBatchId, now, input.cycleId, now) as { changes: number | bigint };
+    return Number(result.changes) === 1;
+  }
+
+  releaseInventoryCycle(cycleId: number, reason: string, now = Date.now()): void {
+    const result = this.db
+      .prepare(
+        `UPDATE inventory_cycles
+         SET status = 'OPEN', recovery_batch_id = NULL, updated_at = ?, reason = ?
+         WHERE id = ? AND status = 'RECOVERING'`,
+      )
+      .run(now, reason, cycleId) as { changes: number | bigint };
+    if (Number(result.changes) !== 1) {
+      throw new Error('inventory cycle is not recovering');
+    }
+  }
+
+  failInventoryCycle(
+    cycleId: number,
+    status: Extract<InventoryCycleStatus, 'VOID' | 'UNKNOWN' | 'EXPIRED'>,
+    reason: string,
+    now = Date.now(),
+  ): void {
+    const result = this.db
+      .prepare(
+        `UPDATE inventory_cycles
+         SET status = ?, updated_at = ?, closed_at = ?, reason = ?
+         WHERE id = ? AND status IN ('PENDING', 'OPEN', 'RECOVERING')`,
+      )
+      .run(status, now, now, reason, cycleId) as { changes: number | bigint };
+    if (Number(result.changes) !== 1) {
+      throw new Error('inventory cycle is already terminal');
+    }
+  }
+
+  expireInventoryCycles(now = Date.now()): number {
+    const result = this.db
+      .prepare(
+        `UPDATE inventory_cycles
+         SET status = 'EXPIRED', updated_at = ?, closed_at = ?, reason = 'cycle_hold_expired'
+         WHERE status IN ('PENDING', 'OPEN') AND expires_at <= ?`,
+      )
+      .run(now, now, now) as { changes: number | bigint };
+    return Number(result.changes);
+  }
+
+  completeInventoryCycle(input: {
+    cycleId: number;
+    recoveryExecutionId: number;
+    recoveryNetBps: Decimal;
+    combinedNetBps: Decimal;
+    now?: number;
+  }): void {
+    const now = input.now ?? Date.now();
+    const result = this.db
+      .prepare(
+        `UPDATE inventory_cycles
+         SET status = 'CLOSED', recovery_execution_id = ?, recovery_net_bps = ?,
+             combined_net_bps = ?, updated_at = ?, closed_at = ?, reason = NULL
+         WHERE id = ? AND status = 'RECOVERING'`,
+      )
+      .run(
+        input.recoveryExecutionId,
+        input.recoveryNetBps.toFixed(),
+        input.combinedNetBps.toFixed(),
+        now,
+        now,
+        input.cycleId,
+      ) as { changes: number | bigint };
+    if (Number(result.changes) !== 1) {
+      throw new Error('inventory cycle is not recovering');
+    }
   }
 
   listEpisodes(limit = 100): Array<Record<string, unknown>> {
