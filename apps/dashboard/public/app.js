@@ -337,15 +337,20 @@ async function refresh() {
 
 $('kill-toggle').addEventListener('click', async () => {
   const current = $('kill-state').textContent === 'ENGAGED';
-  const reason = window.prompt(
-    current ? 'Reason for releasing the kill switch:' : 'Reason for engaging the kill switch:',
-  );
+  if (current) {
+    setTicker(
+      'KILL SWITCH RELEASE BLOCKED / RUN npm run rotation:release AFTER RECONCILIATION',
+      true,
+    );
+    return;
+  }
+  const reason = window.prompt('Reason for engaging the kill switch:');
   if (reason === null) return;
   try {
     await getJson('/api/kill-switch', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ active: !current, reason }),
+      body: JSON.stringify({ active: true, reason }),
     });
     await refresh();
   } catch (error) {

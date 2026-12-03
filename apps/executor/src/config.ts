@@ -146,6 +146,7 @@ export interface ExecutorConfig {
   liveEnabled: boolean;
   killSwitch: boolean;
   manualConfirmation: boolean;
+  dedicatedCapitalUsd: Decimal | null;
   maxOpenBatches: 1;
   handoffMaxAgeMs: number;
   orderbookDepth: number;
@@ -597,6 +598,27 @@ function autoRotationConfig(value: unknown, handoffMaxAgeMs: number): AutoRotati
   };
 }
 
+export function validateLiveCapitalBounds(input: {
+  liveEnabled: boolean;
+  dedicatedCapitalUsd: Decimal | null;
+  dailyMaxLossUsd: Decimal;
+  maxRebalanceLossUsd: Decimal;
+}): void {
+  if (!input.liveEnabled) return;
+  const capital = input.dedicatedCapitalUsd;
+  if (capital === null || !capital.isFinite() || capital.lte(0)) {
+    throw new Error('execution.dedicated_capital_usd is required when live_enabled=true');
+  }
+  if (input.dailyMaxLossUsd.gt(capital.mul('0.02'))) {
+    throw new Error('execution.daily_max_loss_usd must be <= 2% of dedicated_capital_usd');
+  }
+  if (input.maxRebalanceLossUsd.gt(capital.mul('0.01'))) {
+    throw new Error(
+      'auto_rotation.inventory.max_rebalance_loss_usd must be <= 1% of dedicated_capital_usd',
+    );
+  }
+}
+
 function validateSafetyBounds(config: ExecutorConfig): void {
   if (config.maxOpenBatches !== 1) throw new Error('MVP requires max_open_batches = 1');
   if (!config.manualConfirmation) {
@@ -611,6 +633,12 @@ function validateSafetyBounds(config: ExecutorConfig): void {
   if (config.riskLimits.dailyMaxLoss.gt(20)) {
     throw new Error('daily_max_loss_usd cannot exceed the 20 USDT MVP limit');
   }
+  validateLiveCapitalBounds({
+    liveEnabled: config.liveEnabled,
+    dedicatedCapitalUsd: config.dedicatedCapitalUsd,
+    dailyMaxLossUsd: config.riskLimits.dailyMaxLoss,
+    maxRebalanceLossUsd: config.autoRotation.inventory.maxRebalanceLossUsd,
+  });
   if (config.autoRotation.enabled) {
     if (config.autoRotation.pairs.length === 0) {
       throw new Error('auto_rotation.enabled requires at least one whitelist pair');
@@ -909,6 +937,10 @@ export function loadExecutorConfig(
   const liveEnabled = booleanValue(execution, 'live_enabled', false);
   const killSwitch = booleanValue(execution, 'kill_switch', true);
   const manualConfirmation = booleanValue(execution, 'manual_confirmation', true);
+  const dedicatedCapitalUsd =
+    execution.dedicated_capital_usd === undefined
+      ? null
+      : decimalValue(execution, 'dedicated_capital_usd', '0');
   const maxOpenBatches = numberValue(execution, 'max_open_batches', 1);
   const minNetProfitBps = decimalValue(scanner, 'min_net_profit_bps', '20');
   const maxOrderbookAgeMs = numberValue(scanner, 'max_orderbook_age_ms', 3000);
@@ -926,6 +958,7 @@ export function loadExecutorConfig(
     liveEnabled,
     killSwitch,
     manualConfirmation,
+    dedicatedCapitalUsd,
     maxOpenBatches: 1,
     handoffMaxAgeMs,
     orderbookDepth,

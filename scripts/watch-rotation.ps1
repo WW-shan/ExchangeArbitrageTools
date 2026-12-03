@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [string]$Config = 'config/live-rotation.toml',
+  [string]$Config = 'config/live-test.toml',
   [string]$ExecutorHeartbeatFile = '',
   [string]$ScannerHeartbeatFile = '',
   [int]$MaxHeartbeatAgeSeconds = 90,

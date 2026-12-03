@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$Config = 'config/live-rotation.toml')
+param([string]$Config = 'config/live-test.toml')
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Split-Path -Parent $PSScriptRoot)).Path

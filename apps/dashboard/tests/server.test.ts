@@ -181,6 +181,16 @@ describe('local dashboard API', () => {
     const after = await app.inject({ method: 'GET', url: '/health' });
     expect(after.json().kill_switch).toBe(true);
 
+    const release = await app.inject({
+      method: 'POST',
+      url: '/api/kill-switch',
+      payload: { active: false, reason: 'must use reconciliation-aware CLI' },
+    });
+    expect(release.statusCode).toBe(409);
+    expect(release.json().error).toContain('release');
+    const afterRelease = await app.inject({ method: 'GET', url: '/health' });
+    expect(afterRelease.json().kill_switch).toBe(true);
+
     const page = await app.inject({ method: 'GET', url: '/' });
     expect(page.statusCode).toBe(200);
     expect(page.body).toContain('ARB');
