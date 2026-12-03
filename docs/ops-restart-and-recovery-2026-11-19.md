@@ -1,4 +1,7 @@
-﻿# 实盘重启与对账 SOP（含 2026-11-19 事故复盘）
+> Historical evidence only. Current repository status is in
+> [`docs/current-status.md`](./current-status.md).
+
+# 实盘重启与对账 SOP（含 2026-11-19 事故复盘）
 
 ## 0. 事故：误杀 node 进程导致实盘中断
 
@@ -6,11 +9,13 @@
 把实盘 executor(9224)、scanner(19232)、watchdog(15988) 一起杀掉。
 
 **后果**：
+
 - 有一笔 S1 execution（id=137）正在执行中被中断，卡在 `SAFE_STOP`
 - Gate 已买入 4095 WARD，Bitget 卖腿从未提交
 - 重启时 startup recovery 正确判定 `open_executions_require_reconciliation` 并 BLOCKED
 
 **恢复过程（已按顺序完成）**：
+
 1. `account:state` 核对真实余额：Gate WARD 从 1244.23 → 5347.72，确认 4095 枚已成交
 2. `execution:reconcile --batch <batchId> --carry-inventory --confirm <batchId>` 把多头正式入账
 3. 确认 `unhedged: []`
@@ -57,12 +62,12 @@ Get-Content (Get-ChildItem data\logs\executor-*.out.log | Sort-Object LastWriteT
 
 `decision.reasons` 里出现下列值，含义分别是：
 
-| reason | 含义 | 处理 |
-| --- | --- | --- |
-| `open_executions_require_reconciliation` | 有 execution 没走完 | 见第 3 节 |
-| `persisted_kill_switch_on` | 数据库里 kill switch 还是 true | 见第 4 节 |
-| `unresolved_order` | 有订单状态未知 | `npm run order:reconcile` |
-| `unhedged_inventory` | 有未对冲持仓 | 先对冲或 `--carry-inventory` |
+| reason                                   | 含义                           | 处理                         |
+| ---------------------------------------- | ------------------------------ | ---------------------------- |
+| `open_executions_require_reconciliation` | 有 execution 没走完            | 见第 3 节                    |
+| `persisted_kill_switch_on`               | 数据库里 kill switch 还是 true | 见第 4 节                    |
+| `unresolved_order`                       | 有订单状态未知                 | `npm run order:reconcile`    |
+| `unhedged_inventory`                     | 有未对冲持仓                   | 先对冲或 `--carry-inventory` |
 
 ## 3. 对账一笔卡住的 execution
 
@@ -110,10 +115,10 @@ npm run rotation:release -- --confirm RELEASE-KILL-SWITCH
 
 当前 WARD 分布（事故后）：
 
-| 交易所 | WARD | USDT |
-| --- | --- | --- |
+| 交易所  | WARD    | USDT |
+| ------- | ------- | ---- |
 | Gate.io | 5347.72 | 0.58 |
-| Bitget | 5631.53 | 7.15 |
+| Bitget  | 5631.53 | 7.15 |
 
 两边合计约 10979 WARD。这些是库存，不是损失；S1 的双向逻辑会用它们。
 但要注意：Bitget 提 WARD 最低 5824 枚 ≈ 全部持仓，实际无法跨所搬运。

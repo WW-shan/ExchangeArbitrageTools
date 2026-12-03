@@ -14,14 +14,15 @@
 
 ### 1.1 插针信号从未进入执行链路（P0，最严重）
 
-| 项目 | 修复前 | 证据 |
-| --- | --- | --- |
-| 检测位置 | 只在 `scripts/scan-dislocation.ts`（只读脚本） | 该脚本不写 `opportunities` 表 |
-| 执行器查询 | `WHERE strategy = 'S1'` | `repository.recentS1Opportunities` |
-| S1 拦截 | `suspicious_spread_bps = 1000` 直接否决 | `packages/core/src/s1.ts:210` |
-| 结果 | **插针永远不会被执行** | 2026-11-19 IR/USDT 1,213 bps 零执行 |
+| 项目       | 修复前                                         | 证据                                |
+| ---------- | ---------------------------------------------- | ----------------------------------- |
+| 检测位置   | 只在 `scripts/scan-dislocation.ts`（只读脚本） | 该脚本不写 `opportunities` 表       |
+| 执行器查询 | `WHERE strategy = 'S1'`                        | `repository.recentS1Opportunities`  |
+| S1 拦截    | `suspicious_spread_bps = 1000` 直接否决        | `packages/core/src/s1.ts:210`       |
+| 结果       | **插针永远不会被执行**                         | 2026-11-19 IR/USDT 1,213 bps 零执行 |
 
 **修复**：
+
 - 新增 `packages/core/src/dislocation-opportunity.ts`：把确认过的插针转成可执行机会，
   仅屏蔽两条 S1 专用的「这看起来像坏盘」检查（`suspicious_spread_bps`、
   `max_price_deviation_bps`），其余（最小利润、深度、精度、健康度、时效）全部保留。
@@ -47,11 +48,11 @@
 
 实测（159 秒双采样，2,974 个市场）：
 
-| 规则 | 通过数 |
-| --- | --- |
-| 绝对下限（旧） | 748 |
-| 相对速率（新） | 713 |
-| 任一通过 | 823 |
+| 规则           | 通过数 |
+| -------------- | ------ |
+| 绝对下限（旧） | 748    |
+| 相对速率（新） | 713    |
+| 任一通过       | 823    |
 
 新增放行的样例全部是低流动小币：`MANA3`、`YCT`、`4EVER`、`LF`、`ISK`、`ATS`、`POKT`、
 `QORPO`、`ALEPH`、`CERE`、`UDAO`…
@@ -67,13 +68,13 @@
 
 WARD 25.3 小时真实盘口，严格 5 秒对齐后 676 个跨所样本：
 
-| 正价差档位 | 样本数 |
-| --- | --- |
-| ≥50 bps | 465 |
-| ≥100 bps | 175 |
-| ≥200 bps | 3 |
-| **≥300 bps** | **0** |
-| ≥500 bps | 0 |
+| 正价差档位   | 样本数 |
+| ------------ | ------ |
+| ≥50 bps      | 465    |
+| ≥100 bps     | 175    |
+| ≥200 bps     | 3      |
+| **≥300 bps** | **0**  |
+| ≥500 bps     | 0      |
 
 **WARD 从未出现过 ≥300 bps 的插针。** 推文的收益来自 $0.2 → $9 这类极端错价，
 那是低流动小币的特征，不是 WARD 的特征。因此：
@@ -85,25 +86,25 @@ WARD 25.3 小时真实盘口，严格 5 秒对齐后 676 个跨所样本：
 
 ## 3. 与推文经验的对照
 
-| 维度 | zx_hey | 本轮之后 |
-| --- | --- | --- |
-| 目标函数 | 尾部插针（100%+） | **已支持**（DISLOCATION 通道） |
-| 标的范围 | 一篮子低流动币 | 仍限白名单（WARD） |
-| 实时性 | 每秒级 | WS + 事件驱动，已具备 |
-| 频率 | 145 笔/天 | 受「无机会」限制，非参数过严 |
-| 过早出场 | 他自己也承认 0.5U 就卖光 | 我们卖腿必执行，无此问题 |
+| 维度     | zx_hey                   | 本轮之后                       |
+| -------- | ------------------------ | ------------------------------ |
+| 目标函数 | 尾部插针（100%+）        | **已支持**（DISLOCATION 通道） |
+| 标的范围 | 一篮子低流动币           | 仍限白名单（WARD）             |
+| 实时性   | 每秒级                   | WS + 事件驱动，已具备          |
+| 频率     | 145 笔/天                | 受「无机会」限制，非参数过严   |
+| 过早出场 | 他自己也承认 0.5U 就卖光 | 我们卖腿必执行，无此问题       |
 
 推文里那句「工具在 0.5U 就卖光了，后面巨大利润没吃到」印证了一点：
 **出场纪律比入场速度更容易被忽视**。我们上一轮修的「买到不卖」正是同类问题。
 
 ## 4. 验证
 
-| 测试 | 内容 |
-| --- | --- |
-| `packages/core/tests/dislocation-opportunity.test.ts` | 真实 IR/USDT 插针可通过；repricing/小价差被拒 |
-| `apps/scanner/tests/scanner-service.test.ts` | scanner 端到端写出 DISLOCATION；关闭时不写 |
-| `packages/storage/tests/repository.test.ts` | 默认只查 S1；显式查询含 DISLOCATION |
-| `apps/executor/tests/coordinator.test.ts` | 插针不被 `suspicious_spread` 误杀；路由不符仍 BLOCKED |
+| 测试                                                  | 内容                                                  |
+| ----------------------------------------------------- | ----------------------------------------------------- |
+| `packages/core/tests/dislocation-opportunity.test.ts` | 真实 IR/USDT 插针可通过；repricing/小价差被拒         |
+| `apps/scanner/tests/scanner-service.test.ts`          | scanner 端到端写出 DISLOCATION；关闭时不写            |
+| `packages/storage/tests/repository.test.ts`           | 默认只查 S1；显式查询含 DISLOCATION                   |
+| `apps/executor/tests/coordinator.test.ts`             | 插针不被 `suspicious_spread` 误杀；路由不符仍 BLOCKED |
 
 **611 个测试全部通过**（基线 597）。`tsc -b` 无错误。
 
@@ -130,7 +131,6 @@ WARD 25.3 小时真实盘口，严格 5 秒对齐后 676 个跨所样本：
 快照（`data/dislocation/`）。已按 PID 停止（3484/8128/8720），并按时间清理到最近 30 分钟，
 目录从 2.7 GB 降到 337 MB。**注意：该脚本每 5 秒写一个完整快照且没有保留策略，
 不要在实盘机上长期挂。**
-
 
 ## 7. 运维提示：`start-rotation.ps1` 可能拉起两个 watchdog
 

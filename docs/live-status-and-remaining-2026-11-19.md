@@ -1,18 +1,21 @@
+> Historical evidence only. Current repository status is in
+> [`docs/current-status.md`](./current-status.md).
+
 # 实盘状态与剩余工作盘点（2026-11-19 10:30 UTC+8）
 
 ## 1. 实盘当前状态
 
-| 项目 | 状态 |
-| --- | --- |
-| watchdog | RUNNING |
-| scanner | SCANNING |
-| executor | WAIT（no_valid_opportunity） |
-| openExecutions | 0 |
-| unresolvedOrders | 0 |
-| 未对冲库存 | 0 |
-| kill switch | false |
-| leg_mode | **parallel_fok** |
-| 标的 | WARD/USDT（Gate x Bitget） |
+| 项目             | 状态                         |
+| ---------------- | ---------------------------- |
+| watchdog         | RUNNING                      |
+| scanner          | SCANNING                     |
+| executor         | WAIT（no_valid_opportunity） |
+| openExecutions   | 0                            |
+| unresolvedOrders | 0                            |
+| 未对冲库存       | 0                            |
+| kill switch      | false                        |
+| leg_mode         | **parallel_fok**             |
+| 标的             | WARD/USDT（Gate x Bitget）   |
 
 当前 WARD 价差 **-46 bps**，无机会，系统正确等待。
 
@@ -47,10 +50,10 @@ execution 144：gateio 买 5265 WARD @0.001639 + bitget 卖 5265 @0.001640，
 
 ## 4. 机会密度实测（26 小时真实数据）
 
-| 方向 | 机会窗口数 | 平均价差 | 持续 >=1 秒 |
-| --- | --- | --- | --- |
-| gateio -> bitget | **95** | 44 bps | 66 |
-| bitget -> gateio | 0 | - | - |
+| 方向             | 机会窗口数 | 平均价差 | 持续 >=1 秒 |
+| ---------------- | ---------- | -------- | ----------- |
+| gateio -> bitget | **95**     | 44 bps   | 66          |
+| bitget -> gateio | 0          | -        | -           |
 
 持续时间：p50 1.4 秒、p90 47.6 秒、最长 **808 秒**。
 
@@ -60,20 +63,20 @@ execution 144：gateio 买 5265 WARD @0.001639 + bitget 卖 5265 @0.001640，
 
 ### P0：影响赚钱
 
-| 缺口 | 现状 | 影响 |
-| --- | --- | --- |
-| **只有 WARD 一个标的** | 单标的 | 26h 只有 95 个窗口，多数时间空转 |
-| **WEEX 未接入实盘** | 仅监控 | 发现 64 个币有 >=20bps 价差，但无法下单 |
-| **资金只有 ~14 USDT** | 单笔 3-8 USDT | 即使抓到大机会也只能吃很小一块 |
+| 缺口                   | 现状          | 影响                                    |
+| ---------------------- | ------------- | --------------------------------------- |
+| **只有 WARD 一个标的** | 单标的        | 26h 只有 95 个窗口，多数时间空转        |
+| **WEEX 未接入实盘**    | 仅监控        | 发现 64 个币有 >=20bps 价差，但无法下单 |
+| **资金只有 ~14 USDT**  | 单笔 3-8 USDT | 即使抓到大机会也只能吃很小一块          |
 
 ### P1：工程能力
 
-| 缺口 | 现状 |
-| --- | --- |
-| WEEX 私有 API | 无 key，无法读余额/下单 |
-| 多标的同时监控 | 配置里只有 WARD 一个 pair |
-| 历史 tick 回测 | 只有合成数据 + 快照回放 |
-| 告警（Telegram/Discord） | 无 |
+| 缺口                     | 现状                      |
+| ------------------------ | ------------------------- |
+| WEEX 私有 API            | 无 key，无法读余额/下单   |
+| 多标的同时监控           | 配置里只有 WARD 一个 pair |
+| 历史 tick 回测           | 只有合成数据 + 快照回放   |
+| 告警（Telegram/Discord） | 无                        |
 
 ### P2：能力增强
 
