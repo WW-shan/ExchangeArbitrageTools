@@ -9,6 +9,7 @@ import type {
   OrderState,
 } from '@arb/venues-cex';
 import { attemptAutomaticResidualHedge } from '../src/auto-residual-hedge.js';
+import { createHedgeBatchId } from '../src/residual-hedge.js';
 import type { RecoveryVenue } from '../src/bootstrap.js';
 import type { ExecutorConfig } from '../src/config.js';
 
@@ -299,7 +300,8 @@ describe('automatic residual hedge', () => {
       adapters,
       batchId,
     });
-    if (result.status !== 'HEDGED') console.error('DBG', JSON.stringify({status: result.status, reasons: result.reasons}));
+    if (result.status !== 'HEDGED')
+      console.error('DBG', JSON.stringify({ status: result.status, reasons: result.reasons }));
     expect(result.status).toBe('HEDGED');
     expect(result.attempted).toBe(true);
     expect(result.realizedProfit?.toFixed()).toBe('1.4945');
@@ -337,19 +339,24 @@ describe('automatic residual hedge', () => {
     expect(repository.openUnhedgedInventory()).toEqual([]);
   });
 
-  it('stops retrying after the configured attempt budget', async () => {
+  it('stops retrying after the configured attempt budget without reusing a hedge batch id', async () => {
     const { repository, adapters, config, bitget } = setup({ rejectFirst: 99 });
     const result = await attemptAutomaticResidualHedge({
       repository,
       config,
       adapters,
       batchId,
+      now: 1_700_000_000_000,
     });
     expect(result.status).toBe('BLOCKED');
     expect(result.reasons).toContain('hedge_fok_not_filled');
-    // maxAttempts = 3 in the fixture.
     expect(bitget.requests).toHaveLength(3);
     expect(repository.openUnhedgedInventory()).toHaveLength(1);
+    const hedges = repository.db
+      .prepare("SELECT batch_id FROM executions WHERE strategy = 'HEDGE' ORDER BY id ASC")
+      .all() as Array<{ batch_id: string }>;
+    expect(hedges).toHaveLength(3);
+    expect(new Set(hedges.map((row) => row.batch_id)).size).toBe(3);
   });
 
   it('does not submit when the projected loss exceeds the configured cap', async () => {
@@ -492,5 +499,13 @@ describe('automatic residual hedge', () => {
     expect(repository.openUnhedgedInventory()).toHaveLength(1);
     expect(repository.getSetting('kill_switch')).toBe('true');
     expect(repository.countUnresolvedOrders()).toBe(1);
+  });
+});
+
+describe('hedge batch identifiers', () => {
+  it('produces a distinct batch id for the same batch and millisecond', () => {
+    const first = createHedgeBatchId('S1-SAFE-1', 1_700_000_000_000);
+    const second = createHedgeBatchId('S1-SAFE-1', 1_700_000_000_000);
+    expect(first).not.toBe(second);
   });
 });
