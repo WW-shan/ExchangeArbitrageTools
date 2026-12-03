@@ -929,6 +929,7 @@ export class CcxtCexAdapter implements CexAdapter {
     return (
       /\/api\/v2\/spot\/public\/coins/i.test(message) ||
       /\/api\/v2\/margin\/currencies/i.test(message) ||
+      /\/api\/v3\/market\/instruments/i.test(message) ||
       /fetchCurrencies/i.test(message)
     );
   }
@@ -936,11 +937,17 @@ export class CcxtCexAdapter implements CexAdapter {
   private async loadBitgetSpotMarketsWithoutCurrencies(): Promise<Record<string, Market>> {
     const exchange = this.#exchange;
     const previousFetchCurrencies = exchange.has['fetchCurrencies'];
-    const exchangeWithMargin = exchange as unknown as {
-      publicMarginGetV2MarginCurrencies?: (params?: Record<string, unknown>) => Promise<unknown>;
+    const exchangeWithSidecars = exchange as unknown as {
+      publicMarginGetV2MarginCurrencies?:
+        | ((params?: Record<string, unknown>) => Promise<unknown>)
+        | undefined;
+      publicUtaGetV3MarketInstruments?:
+        | ((params?: Record<string, unknown>) => Promise<unknown>)
+        | undefined;
     };
-    const fetchMarginCurrencies = exchangeWithMargin.publicMarginGetV2MarginCurrencies;
-    if (typeof fetchMarginCurrencies !== 'function') {
+    const fetchMarginCurrencies = exchangeWithSidecars.publicMarginGetV2MarginCurrencies;
+    const fetchUtaInstruments = exchangeWithSidecars.publicUtaGetV3MarketInstruments;
+    if (typeof fetchMarginCurrencies !== 'function' && typeof fetchUtaInstruments !== 'function') {
       return exchange.loadMarkets(true);
     }
     const previousFetchMarkets = exchange.options['fetchMarkets'];
@@ -949,14 +956,24 @@ export class CcxtCexAdapter implements CexAdapter {
       exchange,
       'publicMarginGetV2MarginCurrencies',
     );
+    const hadOwnUtaEndpoint = Object.prototype.hasOwnProperty.call(
+      exchange,
+      'publicUtaGetV3MarketInstruments',
+    );
 
     exchange.has['fetchCurrencies'] = false;
     delete exchange.options['cachedCurrencies'];
     exchange.options['fetchMarkets'] = { types: ['spot'] };
-    // Bitget's spot market loader also requests margin currencies. That endpoint
-    // resets alongside /spot/public/coins on some networks; an empty margin
-    // response is sufficient because S1 only needs spot symbols and fees.
-    exchangeWithMargin.publicMarginGetV2MarginCurrencies = async () => ({ data: [] });
+    // Bitget's spot market loader also requests margin currencies and UTA
+    // instruments. Those endpoints reset alongside /spot/public/coins on some
+    // networks; empty sidecar responses are sufficient because S1 only needs
+    // spot symbols and fees.
+    if (typeof fetchMarginCurrencies === 'function') {
+      exchangeWithSidecars.publicMarginGetV2MarginCurrencies = async () => ({ data: [] });
+    }
+    if (typeof fetchUtaInstruments === 'function') {
+      exchangeWithSidecars.publicUtaGetV3MarketInstruments = async () => ({ data: [] });
+    }
     try {
       return await this.call(false, () => exchange.loadMarkets(true));
     } catch (error) {
@@ -964,9 +981,14 @@ export class CcxtCexAdapter implements CexAdapter {
       throw error;
     } finally {
       if (hadOwnMarginEndpoint) {
-        exchangeWithMargin.publicMarginGetV2MarginCurrencies = fetchMarginCurrencies;
+        exchangeWithSidecars.publicMarginGetV2MarginCurrencies = fetchMarginCurrencies;
       } else {
-        delete exchangeWithMargin.publicMarginGetV2MarginCurrencies;
+        delete exchangeWithSidecars.publicMarginGetV2MarginCurrencies;
+      }
+      if (hadOwnUtaEndpoint) {
+        exchangeWithSidecars.publicUtaGetV3MarketInstruments = fetchUtaInstruments;
+      } else {
+        delete exchangeWithSidecars.publicUtaGetV3MarketInstruments;
       }
       if (previousFetchCurrencies === undefined) delete exchange.has['fetchCurrencies'];
       else exchange.has['fetchCurrencies'] = previousFetchCurrencies;
