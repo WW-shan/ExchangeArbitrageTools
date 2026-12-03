@@ -369,7 +369,9 @@ export async function planResidualHedge(input: {
       )
       .all(execution.id) as Array<{ venue_id: string; side: string; status: string }>;
     const wantedSide = direction === 'long' ? 'sell' : 'buy';
-    const leg = legs.find((row) => row.side === wantedSide && row.venue_id.toLowerCase() !== residualVenue);
+    const leg = legs.find(
+      (row) => row.side === wantedSide && row.venue_id.toLowerCase() !== residualVenue,
+    );
     return leg ? leg.venue_id.trim().toLowerCase() : undefined;
   })();
   const residualBaseline = baselineRows(
@@ -444,7 +446,9 @@ export async function planResidualHedge(input: {
     // the residual venue lacking the base is the common, expected case.
     return {
       status: 'BLOCKED',
-      reasons: [direction === 'long' ? 'residual_base_not_available' : 'residual_quote_not_available'],
+      reasons: [
+        direction === 'long' ? 'residual_base_not_available' : 'residual_quote_not_available',
+      ],
     };
   }
   const residualVenueData = hedgeVenueData;
@@ -459,10 +463,9 @@ export async function planResidualHedge(input: {
   // A counterparty hedge is a *new* position there (we sell base it already
   // holds), so its reference balance is that venue's baseline, not the
   // residual venue's.
-  const hedgeBaseline =
-    counterparty
-      ? baselineRows(repository, hedgeVenue, execution.opened_at, input.maxBaselineAgeMs ?? 60_000)
-      : residualBaseline;
+  const hedgeBaseline = counterparty
+    ? baselineRows(repository, hedgeVenue, execution.opened_at, input.maxBaselineAgeMs ?? 60_000)
+    : residualBaseline;
   const hedgeBaselineBase = hedgeBaseline.find((row) => row.currency.toUpperCase() === asset);
   const hedgeBaselineQuote = hedgeBaseline.find((row) => row.currency.toUpperCase() === pair.quote);
   if (!hedgeBaselineBase || !hedgeBaselineQuote) {
@@ -682,6 +685,10 @@ function isOrderLookupNoFillError(error: string): boolean {
 
 export function hedgeClientOrderId(now: number): string {
   return `HD-${now.toString(36)}-${randomUUID().replace(/-/g, '').slice(0, 8)}`;
+}
+
+export function createHedgeBatchId(batchId: string, now: number): string {
+  return `HEDGE-${batchId}-${now}-${randomUUID().replace(/-/g, '').slice(0, 8)}`;
 }
 
 function hedgeMetadata(plan: ResidualHedgePlan, extra: Record<string, unknown> = {}) {
@@ -1146,7 +1153,7 @@ export async function executeResidualHedge(input: {
   if (openOrders.orders.length > 0) {
     return { status: 'BLOCKED', reasons: ['open_orders_present'], plan };
   }
-  const hedgeBatchId = `HEDGE-${batchId}-${now}`;
+  const hedgeBatchId = createHedgeBatchId(batchId, now);
   const clientOrderId = hedgeClientOrderId(now);
   const hedgeSide: 'buy' | 'sell' = (plan.hedgeSide ?? plan.direction) === 'long' ? 'sell' : 'buy';
   const hedgeExecutionId = repository.createExecution({
