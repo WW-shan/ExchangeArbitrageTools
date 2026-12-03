@@ -950,11 +950,9 @@ export class CcxtCexAdapter implements CexAdapter {
     const previousFetchCurrencies = exchange.has['fetchCurrencies'];
     const exchangeWithSidecars = exchange as unknown as {
       publicMarginGetV2MarginCurrencies?:
-        | ((params?: Record<string, unknown>) => Promise<unknown>)
-        | undefined;
+        ((params?: Record<string, unknown>) => Promise<unknown>) | undefined;
       publicUtaGetV3MarketInstruments?:
-        | ((params?: Record<string, unknown>) => Promise<unknown>)
-        | undefined;
+        ((params?: Record<string, unknown>) => Promise<unknown>) | undefined;
     };
     const fetchMarginCurrencies = exchangeWithSidecars.publicMarginGetV2MarginCurrencies;
     const fetchUtaInstruments = exchangeWithSidecars.publicUtaGetV3MarketInstruments;
