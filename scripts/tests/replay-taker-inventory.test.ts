@@ -20,6 +20,7 @@ interface FixtureMarket {
   amountStep: string;
   minAmount: string;
   minNotional: string;
+  contractEvidence?: unknown;
 }
 
 interface FixtureBook {
@@ -28,6 +29,8 @@ interface FixtureBook {
   exchangeSymbol: string;
   unifiedSymbol: string;
   receivedAt: number;
+  bidLevels?: Array<[string, string]>;
+  askLevels?: Array<[string, string]>;
   bid: string;
   ask: string;
   bidAmount: string;
@@ -45,6 +48,7 @@ function runFixture(input: {
   initialBaseUsd?: string;
   tradeNotionalUsd?: string;
   feeCurrencyPolicy?: 'received_asset' | 'unknown';
+  omitWindow?: boolean;
 }): { payload: Record<string, any>; raw: string; csv: string } {
   const directory = mkdtempSync(join(tmpdir(), 'replay-taker-regression-'));
   const dbPath = join(directory, 'ticks.sqlite');
@@ -80,8 +84,8 @@ function runFixture(input: {
         book.unifiedSymbol,
         book.receivedAt,
         book.receivedAt,
-        JSON.stringify([[book.bid, book.bidAmount]]),
-        JSON.stringify([[book.ask, book.askAmount]]),
+        JSON.stringify(book.bidLevels ?? [[book.bid, book.bidAmount]]),
+        JSON.stringify(book.askLevels ?? [[book.ask, book.askAmount]]),
       );
     }
     db.close();
@@ -104,12 +108,16 @@ function runFixture(input: {
       '250',
       '--max-book-age-ms',
       String(input.maxBookAgeMs ?? 1_000),
-      '--snapshot-start',
-      '1000',
-      '--snapshot-end',
-      String(input.snapshotEndAt),
-      '--cutoff-at',
-      String(input.cutoffAt),
+      ...(input.omitWindow === true
+        ? []
+        : [
+            '--snapshot-start',
+            '1000',
+            '--snapshot-end',
+            String(input.snapshotEndAt),
+            '--cutoff-at',
+            String(input.cutoffAt),
+          ]),
       '--initial-usdt',
       input.initialUsdt ?? '5',
       '--initial-base-usd',
@@ -155,6 +163,13 @@ function flatMarket(venueId: string, symbol: string): FixtureMarket {
     amountStep: '1',
     minAmount: '1',
     minNotional: '0.000001',
+    contractEvidence: {
+      chain: 'bsc',
+      contract: '0x0000000000000000000000000000000000000001',
+      network: 'BSC',
+      currencyCode: symbol.split('/')[0],
+      source: 'synthetic fixture identity',
+    },
   };
 }
 
@@ -169,6 +184,13 @@ function fineMarket(venueId: string, symbol: string): FixtureMarket {
     amountStep: '0.001',
     minAmount: '0.001',
     minNotional: '0.000001',
+    contractEvidence: {
+      chain: 'bsc',
+      contract: '0x0000000000000000000000000000000000000001',
+      network: 'BSC',
+      currencyCode: symbol.split('/')[0],
+      source: 'synthetic fixture identity',
+    },
   };
 }
 
@@ -182,6 +204,8 @@ function flatBook(input: {
   ask: string;
   bidAmount?: string;
   askAmount?: string;
+  bidLevels?: Array<[string, string]>;
+  askLevels?: Array<[string, string]>;
 }): FixtureBook {
   return {
     id: input.id,
@@ -193,8 +217,50 @@ function flatBook(input: {
     ask: input.ask,
     bidAmount: input.bidAmount ?? '1000000',
     askAmount: input.askAmount ?? '1000000',
+    ...(input.bidLevels !== undefined ? { bidLevels: input.bidLevels } : {}),
+    ...(input.askLevels !== undefined ? { askLevels: input.askLevels } : {}),
   };
 }
+
+describe('replay-taker default windows', () => {
+  it('derives omitted window bounds from the actual book range', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = fineMarket('gateio', symbol);
+    const bitget = fineMarket('bitget', symbol);
+    const books = [1_000, 1_500, 2_900].flatMap((at, index) => [
+      flatBook({
+        id: index * 2 + 1,
+        venueId: 'gateio',
+        exchangeSymbol: gateio.exchangeSymbol,
+        symbol,
+        at,
+        bid: '0.99',
+        ask: '1',
+      }),
+      flatBook({
+        id: index * 2 + 2,
+        venueId: 'bitget',
+        exchangeSymbol: bitget.exchangeSymbol,
+        symbol,
+        at,
+        bid: '0.99',
+        ask: '1',
+      }),
+    ]);
+    const { payload } = runFixture({
+      markets: [gateio, bitget],
+      books,
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+      fees: { gateio: '2.97', bitget: '2' },
+      omitWindow: true,
+    });
+
+    expect(payload.data.snapshotStartAt).toBe(1_000);
+    expect(payload.data.snapshotEndAt).toBe(2_900);
+    expect(payload.data.cutoffAt).toBe(2_330);
+  });
+});
 
 describe('replay-taker regression boundaries', () => {
   it('normalizes 1000-style alias books with raw metadata before computing the edge', () => {
@@ -566,9 +632,11 @@ describe('replay-taker regression boundaries', () => {
       buyFeeCurrency: 'base',
       sellFeeCurrency: 'quote',
       verified: true,
-      strictEligible: true,
+      strictEligible: false,
+      rateEvidenceVerified: false,
     });
-    expect(payload.strict.checks.feeCurrencyVerified).toBe(true);
+    expect(payload.strict.checks.feeCurrencyVerified).toBe(false);
+    expect(payload.strict.checks.assetIdentityVerified).toBe(true);
     expect(payload.splits.train.initial.gateio).toMatchObject({
       buildGrossBaseQty: '5',
       buildBuyFeeBaseQty: '0.05',
@@ -838,6 +906,44 @@ describe('replay-taker regression boundaries', () => {
     expect(raw.includes('NaN')).toBe(false);
   });
 
+  it('keeps nonzero-fee accounting diagnostic without portable rate evidence', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = fineMarket('gateio', symbol);
+    const bitget = fineMarket('bitget', symbol);
+    const books = [1_000, 1_500, 2_900].flatMap((at, index) => [
+      flatBook({
+        id: index * 2 + 1,
+        venueId: 'gateio',
+        exchangeSymbol: gateio.exchangeSymbol,
+        symbol,
+        at,
+        bid: '0.99',
+        ask: '1',
+      }),
+      flatBook({
+        id: index * 2 + 2,
+        venueId: 'bitget',
+        exchangeSymbol: bitget.exchangeSymbol,
+        symbol,
+        at,
+        bid: '0.99',
+        ask: '1',
+      }),
+    ]);
+    const { payload } = runFixture({
+      markets: [gateio, bitget],
+      books,
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+      fees: { gateio: '2.97', bitget: '2' },
+    });
+
+    expect(payload.feeModel.verified).toBe(true);
+    expect(payload.feeModel.strictEligible).toBe(false);
+    expect(payload.strict.checks.feeCurrencyVerified).toBe(false);
+    expect(payload.strict.checks.assetIdentityVerified).toBe(true);
+  });
+
   it('uses different buy fees and the sell venue post-fee inventory to cap the sold quantity', () => {
     const symbol = 'AAA/USDT';
     const gateio = fineMarket('gateio', symbol);
@@ -928,6 +1034,7 @@ describe('replay-taker regression boundaries', () => {
     expect(payload.splits.train.fees.byVenue.gateio.tradeBuyFeeUsd).toBe(0.01009989);
     expect(payload.splits.train.fees.byVenue.bitget.sellFeeUsd).toBe(0);
     expect(payload.feeModel.verified).toBe(true);
-    expect(payload.strict.checks.feeCurrencyVerified).toBe(true);
+    expect(payload.feeModel.strictEligible).toBe(false);
+    expect(payload.strict.checks.feeCurrencyVerified).toBe(false);
   });
 });

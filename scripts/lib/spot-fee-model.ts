@@ -1,7 +1,10 @@
-﻿import { Decimal, TEN_THOUSAND } from '@arb/core';
+﻿import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { Decimal, TEN_THOUSAND } from '@arb/core';
 import { floorToStep } from '@arb/core';
 import { walkBuyBaseWithinTakerBudget } from './taker-fill-budget.js';
-import { commonTakerOrderConstraint, type TakerOrderConstraint } from './taker-replay-audit.js';
+import type { TakerOrderConstraint } from './taker-replay-audit.js';
 import { walkBuyAsks, walkSellBids, type BookLevel } from './tick-backtest.js';
 
 export const ORDINARY_SPOT_FEE_CURRENCY_POLICY = 'received_asset' as const;
@@ -72,6 +75,8 @@ export interface OrdinarySpotFeeCurrencyVerification {
   sellFeeCurrency: 'quote' | 'UNKNOWN';
   verified: boolean;
   strictEligible: boolean;
+  rateEvidenceVerified: boolean;
+  portableEvidenceSha256: string | null;
   evidence: {
     product: 'ordinary_spot';
     source: string;
@@ -89,11 +94,14 @@ export interface OrdinarySpotFeeModelPayload {
   sellFeeCurrency: 'quote' | 'UNKNOWN';
   verified: boolean;
   strictEligible: boolean;
+  rateEvidenceVerified: boolean;
+  portableEvidenceSha256: string | null;
   source: string | null;
   evidence: OrdinarySpotFeeCurrencyVerification['evidence'];
   exclusions: OrdinarySpotFeeExclusion[];
   aliasPolicy: 'reject_unmapped_aliases';
   note: string;
+  reasons: string[];
 }
 
 function requireFiniteNonNegative(value: Decimal, label: string): void {
@@ -293,7 +301,7 @@ function minimumLiquidatableInventory(input: {
       grossQuoteUsd: sale.quoteReceived,
       feeBps: input.sellFeeBps,
     });
-    if (minNotional !== null && accounting.netQuoteUsd.lt(minNotional)) return null;
+    if (minNotional !== null && sale.quoteReceived.lt(minNotional)) return null;
     return { quantity, sale, accounting };
   };
 
@@ -351,6 +359,12 @@ export function planOrdinarySpotSeed(input: OrdinarySpotSeedInput): OrdinarySpot
   if (!input.buyConstraint.amountStep.isFinite() || input.buyConstraint.amountStep.lte(0)) {
     throw new Error('buy amountStep must be a positive finite Decimal');
   }
+  if (input.buyConstraint.minAmount !== null) {
+    requireNonNegativeSeedInput(input.buyConstraint.minAmount, 'buy minAmount');
+  }
+  if (input.buyConstraint.minNotional !== null) {
+    requireNonNegativeSeedInput(input.buyConstraint.minNotional, 'buy minNotional');
+  }
   if (input.asks.length === 0) {
     return {
       ok: false,
@@ -384,7 +398,10 @@ export function planOrdinarySpotSeed(input: OrdinarySpotSeedInput): OrdinarySpot
   const netBaseFactor = new Decimal(1).minus(buyFeeRate);
   if (netBaseFactor.lte(0)) throw new Error('seed buy fee must be below 100%');
   let minimumGross = ceilToStep(
-    minimumSell.sellableBaseQty.div(netBaseFactor),
+    Decimal.max(
+      minimumSell.sellableBaseQty.div(netBaseFactor),
+      input.buyConstraint.minAmount ?? new Decimal(0),
+    ),
     input.buyConstraint.amountStep,
   );
   for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -422,15 +439,65 @@ export function planOrdinarySpotSeed(input: OrdinarySpotSeedInput): OrdinarySpot
     };
   }
   const minimumBuildQuoteUsd = minimumBuild.quoteSpent;
-  if (input.targetQuoteBudgetUsd.lt(minimumBuildQuoteUsd)) {
+  let minimumGrossForBuyNotional = minimumGross;
+  if (input.buyConstraint.minNotional !== null && input.buyConstraint.minNotional.gt(0)) {
+    const bestAsk = input.asks[0]!.price;
+    minimumGrossForBuyNotional = ceilToStep(
+      Decimal.max(minimumGross, input.buyConstraint.minNotional.div(bestAsk)),
+      input.buyConstraint.amountStep,
+    );
+  }
+  const maximumBuyableGross = floorToStep(
+    walkBuyAsks(input.asks, input.availableCashUsd).baseAmount,
+    input.buyConstraint.amountStep,
+  );
+  if (minimumGrossForBuyNotional.gt(maximumBuyableGross)) {
+    return {
+      ok: false,
+      reason: 'insufficient_initial_buy_depth',
+      targetQuoteBudgetUsd: input.targetQuoteBudgetUsd,
+      availableCashUsd: input.availableCashUsd,
+      minimumSellableBaseQty: minimumSell.sellableBaseQty,
+      minimumGrossBaseQty: minimumGrossForBuyNotional,
+      minimumBuildQuoteUsd,
+    };
+  }
+  if (input.buyConstraint.minNotional !== null) {
+    for (let attempt = 0; attempt <= input.asks.length + 1; attempt += 1) {
+      const quote = walkBuyBaseWithinTakerBudget(
+        input.asks,
+        minimumGrossForBuyNotional,
+        input.availableCashUsd,
+      );
+      if (quote.filled && quote.quoteSpent.gte(input.buyConstraint.minNotional)) break;
+      minimumGrossForBuyNotional = minimumGrossForBuyNotional.plus(input.buyConstraint.amountStep);
+    }
+  }
+  if (minimumGrossForBuyNotional.gt(maximumBuyableGross)) {
+    return {
+      ok: false,
+      reason: 'insufficient_initial_buy_depth',
+      targetQuoteBudgetUsd: input.targetQuoteBudgetUsd,
+      availableCashUsd: input.availableCashUsd,
+      minimumSellableBaseQty: minimumSell.sellableBaseQty,
+      minimumGrossBaseQty: minimumGrossForBuyNotional,
+      minimumBuildQuoteUsd,
+    };
+  }
+  const minimumLegalBuyQuote = walkBuyBaseWithinTakerBudget(
+    input.asks,
+    minimumGrossForBuyNotional,
+    input.availableCashUsd,
+  ).quoteSpent;
+  if (input.targetQuoteBudgetUsd.lt(minimumLegalBuyQuote)) {
     return {
       ok: false,
       reason: 'target_budget_below_minimum_legal_inventory',
       targetQuoteBudgetUsd: input.targetQuoteBudgetUsd,
       availableCashUsd: input.availableCashUsd,
       minimumSellableBaseQty: minimumSell.sellableBaseQty,
-      minimumGrossBaseQty: minimumGross,
-      minimumBuildQuoteUsd,
+      minimumGrossBaseQty: minimumGrossForBuyNotional,
+      minimumBuildQuoteUsd: minimumLegalBuyQuote,
     };
   }
 
@@ -438,8 +505,9 @@ export function planOrdinarySpotSeed(input: OrdinarySpotSeedInput): OrdinarySpot
   const targetBudgetBaseQty = targetFill.baseAmount;
   const desiredGross = Decimal.max(
     ceilToStep(targetBudgetBaseQty, input.buyConstraint.amountStep),
-    minimumGross,
+    minimumGrossForBuyNotional,
   );
+
   const maxAvailable = walkBuyAsks(input.asks, input.availableCashUsd);
   const maxBuildableGross = floorToStep(maxAvailable.baseAmount, input.buyConstraint.amountStep);
   const grossBaseQty = Decimal.min(desiredGross, maxBuildableGross);
@@ -495,11 +563,27 @@ export function planOrdinarySpotSeed(input: OrdinarySpotSeedInput): OrdinarySpot
     !initialSell.filled ||
     initialSell.baseAmount.lt(sellableBaseQty) ||
     (input.sellConstraint.minNotional !== null &&
-      initialSellAccounting.netQuoteUsd.lt(input.sellConstraint.minNotional))
+      initialSell.quoteReceived.lt(input.sellConstraint.minNotional))
   ) {
     return {
       ok: false,
       reason: 'initial_inventory_not_liquidatable',
+      targetQuoteBudgetUsd: input.targetQuoteBudgetUsd,
+      availableCashUsd: input.availableCashUsd,
+      minimumSellableBaseQty: minimumSell.sellableBaseQty,
+      minimumGrossBaseQty: minimumGross,
+      minimumBuildQuoteUsd,
+    };
+  }
+
+  if (
+    (input.buyConstraint.minAmount !== null && grossBaseQty.lt(input.buyConstraint.minAmount)) ||
+    (input.buyConstraint.minNotional !== null &&
+      build.quoteSpent.lt(input.buyConstraint.minNotional))
+  ) {
+    return {
+      ok: false,
+      reason: 'target_budget_below_minimum_legal_inventory',
       targetQuoteBudgetUsd: input.targetQuoteBudgetUsd,
       availableCashUsd: input.availableCashUsd,
       minimumSellableBaseQty: minimumSell.sellableBaseQty,
@@ -631,11 +715,10 @@ export function planOrdinarySpotMatchedFill(
   const maxSell = walkSellBids(input.sellBids, input.sellInventoryBase);
   if (maxSell.baseAmount.lte(0)) return { ok: false, reason: 'no_sell_depth' };
 
-  const commonConstraint = commonTakerOrderConstraint(input.buyConstraint, input.sellConstraint);
   let soldBaseQty = fitBaseQuantityByStepAndMinimum(
     Decimal.min(maxBuyNet, maxSell.baseAmount),
     Decimal.min(maxBuyNet, maxSell.baseAmount),
-    commonConstraint,
+    input.sellConstraint,
   );
   if (soldBaseQty === null) return { ok: false, reason: 'below_order_constraints' };
 
@@ -648,7 +731,7 @@ export function planOrdinarySpotMatchedFill(
     );
     buy = walkBuyBaseWithinTakerBudget(input.buyAsks, grossBuyBaseQty, buyBudget);
     if (buy.filled && buy.baseAmount.gte(grossBuyBaseQty)) break;
-    soldBaseQty = soldBaseQty.minus(commonConstraint.amountStep);
+    soldBaseQty = soldBaseQty.minus(input.sellConstraint.amountStep);
     if (soldBaseQty.lte(0)) return { ok: false, reason: 'matched_zero' };
   }
   if (!buy.filled || buy.baseAmount.lt(grossBuyBaseQty) || grossBuyBaseQty.lte(0)) {
@@ -812,10 +895,102 @@ export function classifyObservedOrdinarySpotFeeAsset(input: {
   };
 }
 
+const REQUIRED_PORTABLE_FEE_EXCLUSIONS = [
+  'coupon',
+  'platform_token',
+  'point_card',
+  'account_rebate',
+] as const;
+
+interface PortableFeeEvidenceResult {
+  eligible: boolean;
+  sha256: string | null;
+  reasons: string[];
+}
+
+function readPortableFeeEvidence(
+  path: string | undefined,
+  venues: readonly string[],
+  feesBps: Readonly<Record<string, Decimal>>,
+): PortableFeeEvidenceResult {
+  if (path === undefined) {
+    return {
+      eligible: false,
+      sha256: null,
+      reasons: ['portable_fee_currency_evidence_unavailable'],
+    };
+  }
+  const evidencePath = resolve(path);
+  const bytes = readFileSync(evidencePath);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const reasons: string[] = [];
+  let raw: unknown;
+  try {
+    raw = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')) as unknown;
+  } catch {
+    return { eligible: false, sha256, reasons: ['portable_fee_evidence_invalid_json'] };
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { eligible: false, sha256, reasons: ['portable_fee_evidence_not_object'] };
+  }
+  const report = raw as Record<string, unknown>;
+  if (report.schemaVersion !== 1) reasons.push('portable_fee_evidence_schema_unsupported');
+  if (report.product !== 'ordinary_spot') reasons.push('portable_fee_product_not_ordinary_spot');
+  const declaredDigest = report.evidenceSha256;
+  if (typeof declaredDigest !== 'string' || !/^[a-f0-9]{64}$/.test(declaredDigest)) {
+    reasons.push('portable_fee_evidence_digest_missing');
+  } else {
+    const body = Object.fromEntries(
+      Object.entries(report).filter(([key]) => key !== 'evidenceSha256'),
+    );
+    const expectedDigest = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+    if (declaredDigest !== expectedDigest) reasons.push('portable_fee_evidence_digest_mismatch');
+  }
+  const venueEvidence =
+    typeof report.venues === 'object' && report.venues !== null && !Array.isArray(report.venues)
+      ? (report.venues as Record<string, unknown>)
+      : {};
+  for (const venueId of venues) {
+    const rawVenue = venueEvidence[venueId];
+    if (typeof rawVenue !== 'object' || rawVenue === null || Array.isArray(rawVenue)) {
+      reasons.push(`portable_fee_venue_missing:${venueId}`);
+      continue;
+    }
+    const venue = rawVenue as Record<string, unknown>;
+    const fee = feesBps[venueId]!;
+    let observedFee: Decimal;
+    try {
+      observedFee = new Decimal(String(venue.takerBps ?? ''));
+    } catch {
+      reasons.push(`portable_fee_rate_invalid:${venueId}`);
+      continue;
+    }
+    if (!observedFee.isFinite() || !observedFee.eq(fee)) {
+      reasons.push(`portable_fee_rate_mismatch:${venueId}`);
+    }
+    for (const key of ['buyOrders', 'sellOrders']) {
+      if (!Number.isSafeInteger(venue[key]) || Number(venue[key]) <= 0) {
+        reasons.push(`portable_fee_${key}_invalid:${venueId}`);
+      }
+    }
+    if (venue.buyFeeCurrency !== 'base') reasons.push(`portable_buy_fee_not_base:${venueId}`);
+    if (venue.sellFeeCurrency !== 'quote') reasons.push(`portable_sell_fee_not_quote:${venueId}`);
+    const exclusions = Array.isArray(venue.exclusions)
+      ? venue.exclusions.map((value) => String(value))
+      : [];
+    for (const exclusion of REQUIRED_PORTABLE_FEE_EXCLUSIONS) {
+      if (!exclusions.includes(exclusion))
+        reasons.push(`portable_fee_exclusion_missing:${venueId}:${exclusion}`);
+    }
+  }
+  return { eligible: reasons.length === 0, sha256, reasons };
+}
+
 export function verifyOrdinarySpotReceivedAssetFeeModel(input: {
   venues: readonly string[];
   feesBps: Readonly<Record<string, Decimal>>;
   feeCurrencyPolicy?: SpotFeeCurrencyPolicy;
+  evidencePath?: string;
 }): OrdinarySpotFeeCurrencyVerification {
   const requestedPolicy = input.feeCurrencyPolicy ?? ORDINARY_SPOT_FEE_CURRENCY_POLICY;
   const venues = [...new Set(input.venues.map((venue) => venue.trim().toLowerCase()))].filter(
@@ -831,6 +1006,7 @@ export function verifyOrdinarySpotReceivedAssetFeeModel(input: {
     const fee = input.feesBps[venueId];
     if (fee === undefined) throw new Error(`missing taker fee for venue ${venueId}`);
     requireTakerFeeBps(fee, `${venueId} taker fee`);
+    if (fee.isZero()) reasons.push(`hypothetical_zero_fee_not_strict_eligible:${venueId}`);
     const evidence = ORDINARY_SPOT_VENUE_EVIDENCE[venueId];
     if (evidence === undefined) {
       reasons.push(`ordinary_spot_fee_currency_evidence_missing:${venueId}`);
@@ -838,15 +1014,21 @@ export function verifyOrdinarySpotReceivedAssetFeeModel(input: {
     }
     evidenceVenues[venueId] = evidence;
   }
-  const verified = reasons.length === 0;
+  const portableEvidence = readPortableFeeEvidence(input.evidencePath, venues, input.feesBps);
+  const historicalVerified = !reasons.some(
+    (reason) => !reason.startsWith('hypothetical_zero_fee_'),
+  );
+  const strictEligible = historicalVerified && portableEvidence.eligible && reasons.length === 0;
   return {
     requestedPolicy,
-    feeCurrencyPolicy: verified ? ORDINARY_SPOT_FEE_CURRENCY_POLICY : 'UNKNOWN',
-    buyFeeCurrency: verified ? 'base' : 'UNKNOWN',
-    sellFeeCurrency: verified ? 'quote' : 'UNKNOWN',
-    verified,
-    strictEligible: verified,
-    evidence: verified
+    feeCurrencyPolicy: historicalVerified ? ORDINARY_SPOT_FEE_CURRENCY_POLICY : 'UNKNOWN',
+    buyFeeCurrency: historicalVerified ? 'base' : 'UNKNOWN',
+    sellFeeCurrency: historicalVerified ? 'quote' : 'UNKNOWN',
+    verified: historicalVerified,
+    strictEligible,
+    rateEvidenceVerified: portableEvidence.eligible,
+    portableEvidenceSha256: portableEvidence.sha256,
+    evidence: historicalVerified
       ? {
           product: 'ordinary_spot',
           source: ORDINARY_SPOT_FEE_SOURCE,
@@ -855,7 +1037,7 @@ export function verifyOrdinarySpotReceivedAssetFeeModel(input: {
           aliasPolicy: 'reject_unmapped_aliases',
         }
       : null,
-    reasons,
+    reasons: [...reasons, ...portableEvidence.reasons],
   };
 }
 
@@ -863,6 +1045,7 @@ export function buildOrdinarySpotFeeModelPayload(input: {
   venues: readonly string[];
   feesBps: Readonly<Record<string, Decimal>>;
   feeCurrencyPolicy?: SpotFeeCurrencyPolicy;
+  evidencePath?: string;
 }): OrdinarySpotFeeModelPayload {
   const verification = verifyOrdinarySpotReceivedAssetFeeModel(input);
   return {
@@ -872,12 +1055,15 @@ export function buildOrdinarySpotFeeModelPayload(input: {
     sellFeeCurrency: verification.sellFeeCurrency,
     verified: verification.verified,
     strictEligible: verification.strictEligible,
+    rateEvidenceVerified: verification.rateEvidenceVerified,
+    portableEvidenceSha256: verification.portableEvidenceSha256,
     source: verification.evidence?.source ?? null,
     evidence: verification.evidence,
     exclusions: [...ORDINARY_SPOT_FEE_EXCLUSIONS],
     aliasPolicy: 'reject_unmapped_aliases',
     note: verification.verified
-      ? 'Ordinary spot: buy fee is deducted from received base, sell fee from received quote. GT/point-card/BGB/coupon/rebate deduction and unmapped fee-coin aliases are excluded.'
+      ? 'Ordinary spot: buy fee is deducted from received base, sell fee from received quote. GT/point-card/BGB/coupon/rebate deduction and unmapped fee-coin aliases are excluded. Fee bps remain research assumptions unless independently evidenced; hypothetical zero fees are not strict eligible.'
       : 'Fee-currency evidence is missing or the requested policy is not ordinary-spot received-asset; the result is not strict-eligible.',
+    reasons: verification.reasons,
   };
 }

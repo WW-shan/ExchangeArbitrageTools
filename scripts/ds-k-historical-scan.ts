@@ -13,7 +13,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import {
   Decimal,
-  TEN_THOUSAND,
   canonicalMarketForEvaluation,
   normalizeBookForMarket,
   type MarketMetadata,
@@ -31,7 +30,6 @@ import {
 } from './lib/taker-replay-audit.js';
 import {
   claimTakerExecutionOpportunity,
-  takerExecutionNetBps,
   takerExecutionOpportunityKey,
   takerNetPassesThreshold,
   walkBuyBaseWithinTakerBudget,
@@ -44,6 +42,13 @@ import {
   type BookLevel,
   type TickBook,
 } from './lib/tick-backtest.js';
+import {
+  ceilToStep,
+  ordinarySpotBuyAccounting,
+  ordinarySpotCashFlowUsd,
+  ordinarySpotNetBps,
+  ordinarySpotSellAccounting,
+} from './lib/spot-fee-model.js';
 import {
   STRICT_MIN_SPLIT_MS,
   STRICT_MIN_TRADES_PER_SPLIT,
@@ -750,6 +755,12 @@ export function evaluateExecutablePair(input: {
   if (input.buyBook.asks.length === 0) return { ok: false, reason: 'empty_buy_book' };
   if (input.sellBook.bids.length === 0) return { ok: false, reason: 'empty_sell_book' };
   const buyAtBudget = walkBuyAsks(input.buyBook.asks, input.requestedQuoteUsd);
+  if (
+    input.constraint.minNotional !== null &&
+    input.requestedQuoteUsd.lt(input.constraint.minNotional)
+  ) {
+    return { ok: false, reason: 'below_order_constraints' };
+  }
   if (!buyAtBudget.filled || buyAtBudget.baseAmount.lte(0)) {
     return { ok: false, reason: 'insufficient_buy_depth' };
   }
@@ -757,35 +768,55 @@ export function evaluateExecutablePair(input: {
   if (!sellAtBudget.filled || sellAtBudget.baseAmount.lte(0)) {
     return { ok: false, reason: 'insufficient_sell_depth' };
   }
-  const targetBase = Decimal.min(buyAtBudget.baseAmount, sellAtBudget.baseAmount);
-  const quantity = fitTakerQuantity(
-    targetBase,
-    targetBase,
-    input.constraint,
-    Decimal.min(input.buyBook.asks[0]!.price, input.sellBook.bids[0]!.price),
-  );
-  if (quantity === null) return { ok: false, reason: 'below_order_constraints' };
-  const buy = walkBuyBaseWithinTakerBudget(input.buyBook.asks, quantity, input.requestedQuoteUsd);
-  const sell = walkSellBids(input.sellBook.bids, quantity);
-  if (buy.baseAmount.lt(quantity) || sell.baseAmount.lt(quantity)) {
-    return { ok: false, reason: 'matched_zero' };
+  const targetGross = ceilToStep(buyAtBudget.baseAmount, input.constraint.amountStep);
+  if (input.constraint.minAmount !== null && targetGross.lt(input.constraint.minAmount)) {
+    return { ok: false, reason: 'below_order_constraints' };
   }
-  const buyFeeUsd = buy.quoteSpent.mul(input.buyFeeBps).div(TEN_THOUSAND);
-  const sellFeeUsd = sell.quoteReceived.mul(input.sellFeeBps).div(TEN_THOUSAND);
+  const buy = walkBuyBaseWithinTakerBudget(
+    input.buyBook.asks,
+    targetGross,
+    input.requestedQuoteUsd,
+  );
+  if (!buy.filled || buy.baseAmount.lt(targetGross)) {
+    return { ok: false, reason: 'insufficient_buy_depth' };
+  }
+  const buyAccounting = ordinarySpotBuyAccounting({
+    grossBaseQty: buy.baseAmount,
+    quoteSpentUsd: buy.quoteSpent,
+    feeBps: input.buyFeeBps,
+  });
+  const quantity = fitTakerQuantity(
+    buyAccounting.netBaseQty,
+    sellAtBudget.baseAmount,
+    input.constraint,
+    input.sellBook.bids[0]!.price,
+  );
+  if (quantity === null || buy.quoteSpent.lt(input.constraint.minNotional ?? new Decimal(0))) {
+    return { ok: false, reason: 'below_order_constraints' };
+  }
+  const sell = walkSellBids(input.sellBook.bids, quantity);
+  if (!sell.filled || sell.baseAmount.lt(quantity)) {
+    return { ok: false, reason: 'insufficient_sell_depth' };
+  }
+  const sellAccounting = ordinarySpotSellAccounting({
+    grossQuoteUsd: sell.quoteReceived,
+    feeBps: input.sellFeeBps,
+  });
   return {
     ok: true,
     evaluation: {
-      baseAmount: buy.baseAmount,
+      baseAmount: sell.baseAmount,
       buyQuoteUsd: buy.quoteSpent,
-      buyFeeUsd,
+      buyFeeUsd: buyAccounting.buyFeeValueUsd,
       sellQuoteUsd: sell.quoteReceived,
-      sellFeeUsd,
-      cashFlowUsd: sell.quoteReceived.minus(sellFeeUsd).minus(buy.quoteSpent).minus(buyFeeUsd),
-      netBps: takerExecutionNetBps({
+      sellFeeUsd: sellAccounting.sellFeeQuoteUsd,
+      cashFlowUsd: ordinarySpotCashFlowUsd({
         buyQuoteUsd: buy.quoteSpent,
-        buyFeeUsd,
-        sellQuoteUsd: sell.quoteReceived,
-        sellFeeUsd,
+        sellNetQuoteUsd: sellAccounting.netQuoteUsd,
+      }),
+      netBps: ordinarySpotNetBps({
+        buyQuoteUsd: buy.quoteSpent,
+        sellNetQuoteUsd: sellAccounting.netQuoteUsd,
       }),
       buyLevelsConsumed: buy.levelsConsumed,
       sellLevelsConsumed: sell.levelsConsumed,
@@ -1615,7 +1646,8 @@ function summarizeReplays(outDir: string): void {
         mode: 'FINAL' as RunMode,
         selected: true,
         replayError: null,
-        feeCurrencyVerified: payload.feeModel?.verified === true,
+        feeCurrencyVerified: payload.feeModel?.strictEligible === true,
+        assetIdentityVerified: payload.assetIdentity?.verified === true,
         train: (splits.train ?? null) as ReplayJson | null,
         test: (splits.test ?? null) as ReplayJson | null,
         continuous: (payload.continuous ?? null) as ReplayJson | null,

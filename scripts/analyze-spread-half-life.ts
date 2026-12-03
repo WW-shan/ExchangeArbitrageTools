@@ -1,4 +1,4 @@
-﻿/**
+/**
  * How long does a spread actually last?
  *
  * This is the number that decides whether S1 can work at all. If the median
@@ -9,11 +9,38 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 
+interface BookRow {
+  venue_id: string;
+  exchange_symbol: string;
+  fetched_at: number;
+  bids_json: string;
+  asks_json: string;
+}
+
+interface PriceRow {
+  venueId: string;
+  at: number;
+  bid: number;
+  ask: number;
+}
+
+interface SpreadRun {
+  symbol: string;
+  durationMs: number;
+  bestBps: number;
+}
+
+interface SymbolState {
+  n: number;
+  total: number;
+  best: number;
+}
+
 const args = process.argv.slice(2);
-const arg = (name, fallback) => {
+function arg(name: string, fallback: string): string {
   const at = args.indexOf(name);
-  return at >= 0 && args[at + 1] ? args[at + 1] : fallback;
-};
+  return at >= 0 && args[at + 1] ? args[at + 1]! : fallback;
+}
 const minBps = Number(arg('--min-bps', '10'));
 const gapMs = Number(arg('--sample-gap', '5000'));
 
@@ -23,34 +50,28 @@ const rows = db
     `SELECT venue_id, exchange_symbol, fetched_at, bids_json, asks_json
      FROM orderbooks WHERE valid = 1 ORDER BY exchange_symbol, fetched_at`,
   )
-  .all();
+  .all() as unknown as BookRow[];
 
-const grouped = new Map();
+const grouped = new Map<string, PriceRow[]>();
 for (const row of rows) {
-  const bids = JSON.parse(row.bids_json);
-  const asks = JSON.parse(row.asks_json);
+  const bids = JSON.parse(row.bids_json) as Array<[string, string]>;
+  const asks = JSON.parse(row.asks_json) as Array<[string, string]>;
   if (!bids.length || !asks.length) continue;
   const list = grouped.get(row.exchange_symbol) ?? [];
   list.push({
     venueId: row.venue_id,
     at: Number(row.fetched_at),
-    bid: Number(bids[0][0]),
-    ask: Number(asks[0][0]),
+    bid: Number(bids[0]![0]),
+    ask: Number(asks[0]![0]),
   });
   grouped.set(row.exchange_symbol, list);
 }
 
-const runs = [];
+const runs: SpreadRun[] = [];
 for (const [symbol, list] of grouped) {
   const venues = [...new Set(list.map((row) => row.venueId))];
   if (venues.length < 2) continue;
-  const perVenue = new Map();
-  for (const row of list) {
-    const arr = perVenue.get(row.venueId) ?? [];
-    arr.push(row);
-    perVenue.set(row.venueId, arr);
-  }
-  const grid = new Map();
+  const grid = new Map<number, Record<string, PriceRow>>();
   for (const row of list) {
     const slot = Math.round(row.at / gapMs) * gapMs;
     const entry = grid.get(slot) ?? {};
@@ -63,12 +84,15 @@ for (const [symbol, list] of grouped) {
   let prev = -Infinity;
   for (const slot of slots) {
     const entry = grid.get(slot);
+    if (!entry) continue;
     let spread = -Infinity;
     for (const a of venues) {
       for (const b of venues) {
         if (a === b) continue;
-        if (!entry[a] || !entry[b]) continue;
-        const value = ((entry[b].bid - entry[a].ask) / entry[a].ask) * 10_000;
+        const left = entry[a];
+        const right = entry[b];
+        if (!left || !right) continue;
+        const value = ((right.bid - left.ask) / left.ask) * 10_000;
         if (value > spread) spread = value;
       }
     }
@@ -91,13 +115,15 @@ if (runs.length === 0) {
   process.exit(0);
 }
 runs.sort((a, b) => a.durationMs - b.durationMs);
-const pct = (q) => runs[Math.min(runs.length - 1, Math.floor(runs.length * q))];
+const pct = (q: number): SpreadRun => runs[Math.min(runs.length - 1, Math.floor(runs.length * q))]!;
 console.log(`runs >= ${minBps} bps: ${runs.length}`);
 for (const q of [0.1, 0.25, 0.5, 0.75, 0.9, 0.99]) {
   const row = pct(q);
-  console.log(`  p${String(Math.round(q * 100)).padStart(2)} duration ${(row.durationMs / 1000).toFixed(1)}s best ${row.bestBps.toFixed(0)}bpt`);
+  console.log(
+    `  p${String(Math.round(q * 100)).padStart(2)} duration ${(row.durationMs / 1000).toFixed(1)}s best ${row.bestBps.toFixed(0)}bps`,
+  );
 }
-const bySymbol = new Map();
+const bySymbol = new Map<string, SymbolState>();
 for (const run of runs) {
   const state = bySymbol.get(run.symbol) ?? { n: 0, total: 0, best: 0 };
   state.n += 1;
@@ -106,10 +132,14 @@ for (const run of runs) {
   bySymbol.set(run.symbol, state);
 }
 console.log('\ntop symbols by total time in spread:');
-for (const [symbol, state] of [...bySymbol.entries()].sort((a, b) => b[1].total - a[1].total).slice(0, 10)) {
-  console.log(`  ${symbol.padEnd(14)} runs=${String(state.n).padStart(3)} total=${(state.total / 1000).toFixed(0)}s best=${state.best.toFixed(0)}bps`);
+for (const [symbol, state] of [...bySymbol.entries()]
+  .sort((a, b) => b[1].total - a[1].total)
+  .slice(0, 10)) {
+  console.log(
+    `  ${symbol.padEnd(14)} runs=${String(state.n).padStart(3)} total=${(state.total / 1000).toFixed(0)}s best=${state.best.toFixed(0)}bps`,
+  );
 }
-const above = (ms) => runs.filter((run) => run.durationMs >= ms).length;
+const above = (ms: number): number => runs.filter((run) => run.durationMs >= ms).length;
 console.log(`\nruns lasting >= 2.6s (our p50 round trip): ${above(2600)} / ${runs.length}`);
 console.log(`runs lasting >= 5.4s (our p90 round trip): ${above(5400)} / ${runs.length}`);
 console.log(`runs lasting >= 15s: ${above(15000)} / ${runs.length}`);

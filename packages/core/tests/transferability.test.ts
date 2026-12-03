@@ -40,12 +40,27 @@ describe('assessTransferability', () => {
       symbol: 'WARD',
       leftVenue: 'gateio',
       rightVenue: 'bitget',
-      left: [currency('gateio', 'WARD', [
-        { network: 'BASEEVM', address: WARD, withdrawEnabled: true, depositEnabled: true, withdrawFee: '58.24' },
-      ])],
-      right: [currency('bitget', 'WARD', [
-        { network: 'BASE', address: WARD.toUpperCase().replace('0X', '0x'), withdrawEnabled: true, depositEnabled: true },
-      ])],
+      left: [
+        currency('gateio', 'WARD', [
+          {
+            network: 'BASEEVM',
+            address: WARD,
+            withdrawEnabled: true,
+            depositEnabled: true,
+            withdrawFee: '58.24',
+          },
+        ]),
+      ],
+      right: [
+        currency('bitget', 'WARD', [
+          {
+            network: 'BASE',
+            address: WARD.toUpperCase().replace('0X', '0x'),
+            withdrawEnabled: true,
+            depositEnabled: true,
+          },
+        ]),
+      ],
     });
     expect(result.verdict).toBe('transferable');
     expect(result.routes).toHaveLength(2);
@@ -60,13 +75,17 @@ describe('assessTransferability', () => {
       symbol: 'BREV',
       leftVenue: 'gateio',
       rightVenue: 'bitget',
-      left: [currency('gateio', 'BREV', [
-        { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
-        { network: 'BSC', address: BREV, withdrawEnabled: true, depositEnabled: true },
-      ])],
-      right: [currency('bitget', 'BREV', [
-        { network: 'ERC20', address: BREV, withdrawEnabled: false, depositEnabled: true },
-      ])],
+      left: [
+        currency('gateio', 'BREV', [
+          { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
+          { network: 'BSC', address: BREV, withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
+      right: [
+        currency('bitget', 'BREV', [
+          { network: 'ERC20', address: BREV, withdrawEnabled: false, depositEnabled: true },
+        ]),
+      ],
     });
     expect(result.verdict).toBe('one-way');
     expect(result.reasons).toContain('cannot_return_from_right');
@@ -79,12 +98,16 @@ describe('assessTransferability', () => {
       symbol: 'CRO',
       leftVenue: 'gateio',
       rightVenue: 'bitget',
-      left: [currency('gateio', 'CRO', [
-        { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
-      ])],
-      right: [currency('bitget', 'CRO', [
-        { network: 'CRONOS', address: BREV, withdrawEnabled: true, depositEnabled: true },
-      ])],
+      left: [
+        currency('gateio', 'CRO', [
+          { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
+      right: [
+        currency('bitget', 'CRO', [
+          { network: 'CRONOS', address: BREV, withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
     });
     expect(result.verdict).toBe('blocked');
     expect(result.reasons).toContain('no_shared_chain');
@@ -95,12 +118,16 @@ describe('assessTransferability', () => {
       symbol: 'RAIN',
       leftVenue: 'gateio',
       rightVenue: 'bitget',
-      left: [currency('gateio', 'RAIN', [
-        { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
-      ])],
-      right: [currency('bitget', 'RAIN', [
-        { network: 'ERC20', address: WARD, withdrawEnabled: true, depositEnabled: true },
-      ])],
+      left: [
+        currency('gateio', 'RAIN', [
+          { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
+      right: [
+        currency('bitget', 'RAIN', [
+          { network: 'ERC20', address: WARD, withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
     });
     expect(result.verdict).toBe('blocked');
     expect(result.reasons).toContain('no_shared_chain');
@@ -111,9 +138,11 @@ describe('assessTransferability', () => {
       symbol: 'TBK',
       leftVenue: 'gateio',
       rightVenue: 'hotcoin',
-      left: [currency('gateio', 'TBK', [
-        { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
-      ])],
+      left: [
+        currency('gateio', 'TBK', [
+          { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
       right: [],
     });
     expect(result.verdict).toBe('unknown');
@@ -125,12 +154,16 @@ describe('assessTransferability', () => {
       symbol: 'ETH',
       leftVenue: 'gateio',
       rightVenue: 'bitget',
-      left: [currency('gateio', 'ETH', [
-        { network: 'ERC20', withdrawEnabled: true, depositEnabled: true },
-      ])],
-      right: [currency('bitget', 'ETH', [
-        { network: 'ETH', withdrawEnabled: true, depositEnabled: true },
-      ])],
+      left: [
+        currency('gateio', 'ETH', [
+          { network: 'ERC20', withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
+      right: [
+        currency('bitget', 'ETH', [
+          { network: 'ETH', withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
     });
     expect(result.verdict).toBe('transferable');
     expect(result.routes).toHaveLength(2);
@@ -141,13 +174,17 @@ describe('assessTransferability', () => {
       symbol: 'KAT',
       leftVenue: 'gateio',
       rightVenue: 'bitget',
-      left: [currency('gateio', 'KAT', [
-        { network: 'BSC', address: BREV, withdrawEnabled: true, depositEnabled: true },
-        { network: 'ERC20', address: WARD, withdrawEnabled: true, depositEnabled: true },
-      ])],
-      right: [currency('bitget', 'KAT', [
-        { network: 'BSC', address: BREV, withdrawEnabled: false, depositEnabled: false },
-      ])],
+      left: [
+        currency('gateio', 'KAT', [
+          { network: 'BSC', address: BREV, withdrawEnabled: true, depositEnabled: true },
+          { network: 'ERC20', address: WARD, withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
+      right: [
+        currency('bitget', 'KAT', [
+          { network: 'BSC', address: BREV, withdrawEnabled: false, depositEnabled: false },
+        ]),
+      ],
     });
     expect(result.verdict).toBe('blocked');
     expect(result.reasons).toContain('withdrawal_or_deposit_disabled');
@@ -158,12 +195,21 @@ describe('assessTransferability', () => {
       symbol: 'LIT',
       leftVenue: 'gateio',
       rightVenue: 'bitget',
-      left: [currency('gateio', 'LIT', [
-        { network: 'ERC20', address: 'invalid-TWST-1', withdrawEnabled: true, depositEnabled: true },
-      ])],
-      right: [currency('bitget', 'LIT', [
-        { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
-      ])],
+      left: [
+        currency('gateio', 'LIT', [
+          {
+            network: 'ERC20',
+            address: 'invalid-TWST-1',
+            withdrawEnabled: true,
+            depositEnabled: true,
+          },
+        ]),
+      ],
+      right: [
+        currency('bitget', 'LIT', [
+          { network: 'ERC20', address: BREV, withdrawEnabled: true, depositEnabled: true },
+        ]),
+      ],
     });
     expect(result.verdict).toBe('blocked');
   });

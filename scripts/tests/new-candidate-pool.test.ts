@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_CLIPS,
@@ -7,6 +10,8 @@ import {
   computeExecutionFingerprint,
   computeFixedReplayWindow,
   decideTestRecordAction,
+  decideTestRecordHistoryAction,
+  replayEngineSha256,
   evaluateVerdict,
   selectTrainRun,
   summarizeSplit,
@@ -93,6 +98,7 @@ function passingInput() {
     selected: true,
     replayError: null,
     feeCurrencyVerified: true,
+    assetIdentityVerified: true,
     train: split({ pnl: 1, trades: 60 }),
     test: split({ pnl: 0.5, trades: 60, buyHold: -0.1 }),
     continuous: split({ pnl: 1.5, trades: 120, buyHold: -0.2 }),
@@ -232,6 +238,14 @@ describe('new candidate pool verdicts and frozen windows', () => {
     expect(evaluateVerdict({ ...input, mode: 'DIAGNOSTIC' }).status).toBe('DIAGNOSTIC_ONLY');
   });
 
+  it('fails closed when cross-venue asset identity is missing', () => {
+    const verdict = evaluateVerdict({ ...passingInput(), assetIdentityVerified: false });
+    expect(verdict.status).toBe('UNKNOWN');
+    expect(verdict.strictPositive).toBe(false);
+    expect(verdict.reasons).toContain('ASSET_IDENTITY_UNVERIFIED');
+    expect(verdict.checks.assetIdentityVerified).toBe(false);
+  });
+
   it('returns strict positive only when every gate passes', () => {
     expect(evaluateVerdict(passingInput()).status).toBe('STRICT_POSITIVE_CANDIDATE');
     const weak = passingInput();
@@ -304,6 +318,79 @@ describe('new candidate pool verdicts and frozen windows', () => {
     ).toBe('run');
   });
 
+  it('fails closed instead of discarding unverifiable historical records', () => {
+    const manifest = {
+      version: 2,
+      records: [
+        {
+          base: 'AAA',
+          symbol: 'AAA/USDT',
+          mode: 'FINAL',
+          snapshotStartAt: 0,
+          snapshotEndAt: 20,
+          testStartAt: 10,
+          testEndAt: 20,
+          clipUsd: '5',
+          minNetBps: '0',
+          ok: true,
+          outputPath: 'old.json',
+          createdAt: '2026-12-02T00:00:00.000Z',
+        },
+      ],
+    };
+    const request: TestRecordRequest = {
+      base: 'AAA',
+      symbol: 'AAA/USDT',
+      mode: 'FINAL',
+      snapshotStartAt: 0,
+      snapshotEndAt: 20,
+      testStartAt: 10,
+      testEndAt: 20,
+      clipUsd: '5',
+      minNetBps: '0',
+      executionFingerprint: 'new-fingerprint',
+    };
+    expect(decideTestRecordAction(manifest.records[0] as TestRecord, request)).toEqual({
+      action: 'reject',
+      reason: 'TEST_RECORD_INCOMPATIBLE',
+    });
+  });
+
+  it('checks every historical record rather than only the newest current-window record', () => {
+    const previous: TestRecord = {
+      base: 'AAA',
+      symbol: 'AAA/USDT',
+      mode: 'FINAL',
+      snapshotStartAt: 0,
+      snapshotEndAt: 20,
+      testStartAt: 10,
+      testEndAt: 20,
+      clipUsd: '5',
+      minNetBps: '0',
+      executionFingerprint: 'fingerprint-v1',
+      frozenPayloadSha256: 'frozen-hash',
+      ok: true,
+      outputPath: 'frozen.json',
+      createdAt: '2026-12-02T00:00:00.000Z',
+    };
+    const later = {
+      ...previous,
+      snapshotStartAt: 30,
+      snapshotEndAt: 50,
+      testStartAt: 40,
+      testEndAt: 50,
+    };
+    expect(
+      decideTestRecordHistoryAction([later, previous], {
+        ...previous,
+        snapshotStartAt: 20,
+        snapshotEndAt: 40,
+        testStartAt: 15,
+        testEndAt: 40,
+      }),
+    ).toEqual({ action: 'reject', reason: 'TEST_WINDOW_ALREADY_EVALUATED' });
+  });
+
   it('rejects same-window reuse for old or changed execution fingerprints', () => {
     const record: TestRecord = {
       base: 'AAVE',
@@ -333,6 +420,64 @@ describe('new candidate pool verdicts and frozen windows', () => {
     ).toEqual({ action: 'reject', reason: 'TEST_EXECUTION_FINGERPRINT_MISMATCH' });
   });
 
+  it('rejects a new test window that overlaps any earlier evaluated test window', () => {
+    const base: TestRecordRequest = {
+      base: 'AAA',
+      symbol: 'AAA/USDT',
+      mode: 'FINAL',
+      snapshotStartAt: 0,
+      snapshotEndAt: 20,
+      testStartAt: 10,
+      testEndAt: 20,
+      clipUsd: '5',
+      minNetBps: '0',
+      executionFingerprint: 'same-engine',
+    };
+    const previous: TestRecord = {
+      ...base,
+      frozenPayloadSha256: 'frozen-hash',
+      ok: true,
+      outputPath: 'frozen.json',
+      createdAt: '2026-12-02T00:00:00.000Z',
+    };
+    expect(
+      decideTestRecordAction(previous, {
+        ...base,
+        snapshotStartAt: 20,
+        snapshotEndAt: 40,
+        testStartAt: 15,
+        testEndAt: 40,
+      }),
+    ).toEqual({ action: 'reject', reason: 'TEST_WINDOW_ALREADY_EVALUATED' });
+  });
+
+  it('changes the replay identity when the shared spot fee model changes', () => {
+    const engineSources = [
+      'scripts/replay-taker-inventory.ts',
+      'scripts/lib/maker-queue.ts',
+      'scripts/lib/taker-replay-audit.ts',
+      'scripts/lib/taker-fill-budget.ts',
+      'scripts/lib/tick-backtest.ts',
+      'scripts/lib/spot-fee-model.ts',
+      'scripts/lib/replay-asset-identity.ts',
+      'packages/core/src/asset-identity.ts',
+      'packages/core/src/market-units.ts',
+      'packages/core/src/precision.ts',
+      'packages/core/src/money.ts',
+      'packages/core/src/types.ts',
+    ];
+    const expected = createHash('sha256');
+    for (const source of engineSources) {
+      const path = resolve(source);
+      expected.update(path.replaceAll('\\', '/'));
+      expected.update('\0');
+      expected.update(readFileSync(path));
+      expected.update('\0');
+    }
+
+    expect(replayEngineSha256()).toBe(expected.digest('hex'));
+  });
+
   it('binds fees, capital, latency, depth, metadata and engine hashes into the fingerprint', () => {
     const input = {
       symbol: 'AAVE/USDT',
@@ -344,6 +489,10 @@ describe('new candidate pool verdicts and frozen windows', () => {
       maxBookAgeMs: 5_000,
       depth: 20,
       metadataSha256: 'metadata-a',
+      feeEvidenceSha256: null,
+      booksSha256: 'books-a',
+      tradesSha256: 'trades-a',
+      feeCurrencyPolicy: 'received_asset',
       engineSha256: 'engine-a',
     };
     const baseline = computeExecutionFingerprint(input);
@@ -354,6 +503,10 @@ describe('new candidate pool verdicts and frozen windows', () => {
       { ...input, latencyMs: 251 },
       { ...input, depth: 21 },
       { ...input, metadataSha256: 'metadata-b' },
+      { ...input, feeEvidenceSha256: 'fee-b' },
+      { ...input, booksSha256: 'books-b' },
+      { ...input, tradesSha256: 'trades-b' },
+      { ...input, feeCurrencyPolicy: 'unknown' },
       { ...input, engineSha256: 'engine-b' },
     ];
     for (const variant of variants) expect(computeExecutionFingerprint(variant)).not.toBe(baseline);

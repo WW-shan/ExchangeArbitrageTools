@@ -323,20 +323,6 @@ export function loadTwoWayMarketData(input: {
       aggressor_side: string | null;
       latency_ms: number | null;
     }>;
-    const totalBooks = (
-      database
-        .prepare('SELECT COUNT(*) AS n FROM two_way_books WHERE received_at <= ?')
-        .get(input.source.cutoffAt) as {
-        n: number;
-      }
-    ).n;
-    const totalTrades = (
-      database
-        .prepare('SELECT COUNT(*) AS n FROM public_trades WHERE local_received_at <= ?')
-        .get(input.source.cutoffAt) as {
-        n: number;
-      }
-    ).n;
     const totalTradeEvents = (
       database
         .prepare('SELECT COUNT(*) AS n FROM public_trade_stream_events WHERE observed_at <= ?')

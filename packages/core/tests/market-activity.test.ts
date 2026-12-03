@@ -89,7 +89,6 @@ describe('MarketActivityTracker', () => {
   });
 });
 
-
 describe('MarketActivityTracker turnover-relative liveness', () => {
   it('keeps a thin but actively trading book live', () => {
     // 300 USDT/day is far below any absolute "10 USDT per 60 s" floor

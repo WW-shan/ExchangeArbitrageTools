@@ -54,7 +54,11 @@ interface VenueNetwork {
   minWithdrawAmount?: string;
 }
 
-function networksFor(venueId: string, currencies: readonly CurrencyMetadata[], symbol: string): VenueNetwork[] {
+function networksFor(
+  venueId: string,
+  currencies: readonly CurrencyMetadata[],
+  symbol: string,
+): VenueNetwork[] {
   const wanted = symbol.trim().toUpperCase();
   const rows: VenueNetwork[] = [];
   for (const currency of currencies) {
@@ -169,4 +173,3 @@ export function assessTransferability(input: {
 export function requiresRoundTrip(result: TransferabilityResult): boolean {
   return result.verdict === 'transferable';
 }
-

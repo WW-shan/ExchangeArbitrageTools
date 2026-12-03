@@ -62,7 +62,10 @@ async function main(): Promise<void> {
   const results: Array<Record<string, unknown>> = [];
   for (const venueId of venueIds) {
     const runtime = createPublicRuntime(2);
-    const adapter: CexAdapter = createCexAdapter(venueId, runtime, { readOnly: true });
+    const adapter: CexAdapter = createCexAdapter(venueId, runtime, {
+      readOnly: true,
+      timeoutMs,
+    });
     const row: Record<string, unknown> = { venueId };
     try {
       const started = Date.now();

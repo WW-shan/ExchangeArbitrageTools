@@ -148,4 +148,3 @@ export function loadDislocationConfig(path: string): DislocationConfig {
   if (proxyUrl) config.proxyUrl = proxyUrl;
   return config;
 }
-

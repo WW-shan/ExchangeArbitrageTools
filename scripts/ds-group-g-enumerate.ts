@@ -18,8 +18,6 @@ import {
   parseBookLevels,
   planCycle,
   type Book,
-  type CycleExecution,
-  type CyclePlan,
   type DirectionEvent,
   type PairFill,
   type VenueId,
@@ -44,7 +42,6 @@ const STRICT_MIN_CLIP_USD = new Decimal(3);
 const MIN_TRADES = 50;
 const MIN_SPLIT_DURATION_MS = 30 * 60 * 1_000;
 const MIN_TRADE_NOTIONAL_USD = new Decimal('0.01');
-const TRANSFER_TIME_ASSUMPTION_MS = 90_000;
 const STRICT_PASS = false;
 
 interface CandidateRow {
@@ -66,7 +63,16 @@ interface PublicTradeSummary {
   dedupKey: 'venue_id|trade_key';
   totalRows: number;
   uniqueTrades: number;
-  byVenue: Record<string, { rows: number; unique: number; buyAggressor: number; sellAggressor: number; unknownAggressor: number }>;
+  byVenue: Record<
+    string,
+    {
+      rows: number;
+      unique: number;
+      buyAggressor: number;
+      sellAggressor: number;
+      unknownAggressor: number;
+    }
+  >;
 }
 
 interface AssetData {
@@ -80,7 +86,10 @@ interface AssetData {
   invalidRows: number;
   firstAt: number;
   lastAt: number;
-  coverage: Record<string, { books: number; firstAt: number | null; lastAt: number | null; maxGapMs: number | null }>;
+  coverage: Record<
+    string,
+    { books: number; firstAt: number | null; lastAt: number | null; maxGapMs: number | null }
+  >;
   publicTrades: PublicTradeSummary;
 }
 
@@ -125,7 +134,11 @@ interface RunResult {
   directionCounts: Record<string, number>;
   directionTransitions: number;
   bidirectionalTradeClusters: number;
-  rawSignalClusters: { samples: number; byDirection: Record<string, number>; bidirectionalClusters: number };
+  rawSignalClusters: {
+    samples: number;
+    byDirection: Record<string, number>;
+    bidirectionalClusters: number;
+  };
   rejections: Record<string, number>;
   unknown: string[];
   initialFeesUsd: Decimal;
@@ -258,22 +271,39 @@ function findTransferRoute(
   fromVenueId: VenueId,
   toVenueId: VenueId,
   code: string,
-): { network: string; withdrawFee: string | null; minWithdrawAmount: string | null; sourceNetwork: TransferNetworkMeta; targetNetwork: TransferNetworkMeta } | null {
+): {
+  network: string;
+  withdrawFee: string | null;
+  minWithdrawAmount: string | null;
+  sourceNetwork: TransferNetworkMeta;
+  targetNetwork: TransferNetworkMeta;
+} | null {
   const source = metadata.venues[fromVenueId]?.selected?.[code.toUpperCase()];
   const target = metadata.venues[toVenueId]?.selected?.[code.toUpperCase()];
   if (!source || !target) return null;
-  const routes: Array<{ network: string; sourceNetwork: TransferNetworkMeta; targetNetwork: TransferNetworkMeta }> = [];
+  const routes: Array<{
+    network: string;
+    sourceNetwork: TransferNetworkMeta;
+    targetNetwork: TransferNetworkMeta;
+  }> = [];
   for (const sourceNetwork of source.networks) {
     if (!sourceNetwork.withdrawEnabled) continue;
     for (const targetNetwork of target.networks) {
       if (!targetNetwork.depositEnabled) continue;
-      if (normalizeNetwork(sourceNetwork.network) !== normalizeNetwork(targetNetwork.network)) continue;
+      if (normalizeNetwork(sourceNetwork.network) !== normalizeNetwork(targetNetwork.network))
+        continue;
       routes.push({ network: sourceNetwork.network, sourceNetwork, targetNetwork });
     }
   }
   routes.sort((left, right) => {
-    const leftKnown = left.sourceNetwork.withdrawFee !== null && left.sourceNetwork.minWithdrawAmount !== null ? 1 : 0;
-    const rightKnown = right.sourceNetwork.withdrawFee !== null && right.sourceNetwork.minWithdrawAmount !== null ? 1 : 0;
+    const leftKnown =
+      left.sourceNetwork.withdrawFee !== null && left.sourceNetwork.minWithdrawAmount !== null
+        ? 1
+        : 0;
+    const rightKnown =
+      right.sourceNetwork.withdrawFee !== null && right.sourceNetwork.minWithdrawAmount !== null
+        ? 1
+        : 0;
     return rightKnown - leftKnown || left.network.localeCompare(right.network);
   });
   const selected = routes[0];
@@ -298,11 +328,12 @@ function buildTransferRouteAudit(
     .filter((book): book is Book => Boolean(book));
   const lastMark = lastBooks.length > 0 ? midPrice(lastBooks[0]!) : null;
   const baseAmount = lastMark && lastMark.gt(0) ? INITIAL_BASE_USD.div(lastMark) : null;
-  const segmentsSpec: Array<{ from: VenueId; to: VenueId; code: string; amount: Decimal | null }> = [
-    { from: cycle[0], to: cycle[1], code: asset.base, amount: baseAmount },
-    { from: cycle[1], to: cycle[2], code: 'USDT', amount: INITIAL_CASH_USD },
-    { from: cycle[2], to: cycle[0], code: asset.base, amount: baseAmount },
-  ];
+  const segmentsSpec: Array<{ from: VenueId; to: VenueId; code: string; amount: Decimal | null }> =
+    [
+      { from: cycle[0], to: cycle[1], code: asset.base, amount: baseAmount },
+      { from: cycle[1], to: cycle[2], code: 'USDT', amount: INITIAL_CASH_USD },
+      { from: cycle[2], to: cycle[0], code: asset.base, amount: baseAmount },
+    ];
   const segments: Array<Record<string, unknown>> = [];
   let knownFeeUsd = ZERO;
   let allFeesKnown = true;
@@ -323,7 +354,8 @@ function buildTransferRouteAudit(
     }
     const fee = route.withdrawFee === null ? null : new Decimal(route.withdrawFee);
     const minimum = route.minWithdrawAmount === null ? null : new Decimal(route.minWithdrawAmount);
-    const feeUsd = fee === null ? null : segment.code === 'USDT' ? fee : lastMark ? fee.mul(lastMark) : null;
+    const feeUsd =
+      fee === null ? null : segment.code === 'USDT' ? fee : lastMark ? fee.mul(lastMark) : null;
     if (feeUsd !== null) knownFeeUsd = knownFeeUsd.plus(feeUsd);
     else allFeesKnown = false;
     const belowMinimum = minimum !== null && segment.amount !== null && segment.amount.lt(minimum);
@@ -357,7 +389,8 @@ function buildTransferRouteAudit(
   } else if (knownFeeBps.gte(bestSignalBps)) {
     verdict = 'FEE_REJECTED_KNOWN_LOWER_BOUND';
     reasons.push('KNOWN_WITHDRAWAL_FEES_ALONE_EXCEED_BEST_OBSERVED_EDGE');
-    if (!allFeesKnown) reasons.push('GATE_OR_OTHER_FEE_STILL_UNKNOWN_BUT_LOWER_BOUND_ALREADY_REJECTS');
+    if (!allFeesKnown)
+      reasons.push('GATE_OR_OTHER_FEE_STILL_UNKNOWN_BUT_LOWER_BOUND_ALREADY_REJECTS');
   } else if (!allFeesKnown) {
     verdict = 'UNKNOWN_WITHDRAWAL_FEE';
     reasons.push('AT_LEAST_ONE_WITHDRAWAL_FEE_UNKNOWN');
@@ -373,7 +406,9 @@ function buildTransferRouteAudit(
     knownWithdrawalFeeUsdLowerBound: decimalString(knownFeeUsd),
     knownWithdrawalFeeBpsAt5Usd: decimalString(knownFeeBps, 6),
     bestPairSignalNetBps: decimalString(bestSignalBps, 8),
-    bestPairSignalUsdAt5Usd: decimalString(bestSignalBps ? bestSignalBps.div(TEN_THOUSAND).mul(INITIAL_BASE_USD) : null),
+    bestPairSignalUsdAt5Usd: decimalString(
+      bestSignalBps ? bestSignalBps.div(TEN_THOUSAND).mul(INITIAL_BASE_USD) : null,
+    ),
     transferArrivalMs: null,
     transferTimeStatus: 'UNKNOWN_NO_PUBLIC_ETA_OR_HISTORICAL_LATENCY',
     verdict,
@@ -464,7 +499,11 @@ function cycleComboRow(combo: CycleCombo): Record<string, unknown> {
   };
 }
 
-function selectedTradeRows(base: string, mode: 'pair' | 'cycle', run: RunResult): Array<Record<string, unknown>> {
+function selectedTradeRows(
+  base: string,
+  mode: 'pair' | 'cycle',
+  run: RunResult,
+): Array<Record<string, unknown>> {
   return run.trades.map((trade) => {
     const serialized = serializeTrade(trade);
     return {
@@ -510,7 +549,8 @@ function main(): void {
   const wallClock = new Date().toISOString();
   const db = new DatabaseSync(dbPath, { readOnly: true });
   db.exec('PRAGMA query_only = ON');
-  const dataVersionStart = (db.prepare('PRAGMA data_version').get() as Record<string, unknown>)?.data_version ?? null;
+  const dataVersionStart =
+    (db.prepare('PRAGMA data_version').get() as Record<string, unknown>)?.data_version ?? null;
   db.exec('BEGIN');
   try {
     const cutoffRow = db
@@ -523,7 +563,9 @@ function main(): void {
     const cutoff = Number(cutoffRow.cutoff);
     if (!Number.isFinite(cutoff) || cutoff <= 0) throw new Error('missing book cutoff');
     const candidates = loadCandidates(db).filter(
-      (candidate) => candidate.venueIds.length >= 2 && (basesFilter.size === 0 || basesFilter.has(candidate.base)),
+      (candidate) =>
+        candidate.venueIds.length >= 2 &&
+        (basesFilter.size === 0 || basesFilter.has(candidate.base)),
     );
     if (candidates.length === 0) throw new Error('no matching candidates');
     const transferMetadata = loadTransferMetadata(TRANSFER_METADATA_PATH);
@@ -547,11 +589,14 @@ function main(): void {
         tradeRows.push(...selectedTradeRows(candidate.base, 'pair', result.selectedPairContinuous));
       }
       if (result.selectedCycleContinuous) {
-        tradeRows.push(...selectedTradeRows(candidate.base, 'cycle', result.selectedCycleContinuous));
+        tradeRows.push(
+          ...selectedTradeRows(candidate.base, 'cycle', result.selectedCycleContinuous),
+        );
       }
       if (result.trumpAudit) trumpAudit = result.trumpAudit;
     }
-    const dataVersionEnd = (db.prepare('PRAGMA data_version').get() as Record<string, unknown>)?.data_version ?? null;
+    const dataVersionEnd =
+      (db.prepare('PRAGMA data_version').get() as Record<string, unknown>)?.data_version ?? null;
     db.exec('COMMIT');
     db.close();
 
@@ -609,29 +654,33 @@ function main(): void {
         unknown_aggressor: summary.unknownAggressor,
       }));
     });
-    const trumpSignalRows: Array<Record<string, unknown>> = (trumpAudit?.signals ?? []).map((signal) => ({
-      at: signal.at,
-      at_iso: signal.atIso,
-      direction: signal.direction,
-      signal_net_bps: signal.signalNetBps,
-      signal_gross_bps: signal.signalGrossBps,
-      signal_base_amount: signal.signalBaseAmount,
-      execution_net_bps: signal.executionNetBps,
-      execution_status: signal.executionStatus,
-      execution_buy_book_at: signal.executionBuyBookAt,
-      execution_sell_book_at: signal.executionSellBookAt,
-    }));
-    const trumpEpisodeRows: Array<Record<string, unknown>> = (trumpAudit?.episodes ?? []).map((episode) => ({
-      direction: episode.direction,
-      start_at: episode.startAt,
-      start_at_iso: episode.startAtIso,
-      end_at: episode.endAt,
-      end_at_iso: episode.endAtIso,
-      samples: episode.samples,
-      peak_signal_net_bps: episode.peakSignalNetBps,
-      peak_execution_net_bps: episode.peakExecutionNetBps,
-      execution_positive_samples: episode.executionPositiveSamples,
-    }));
+    const trumpSignalRows: Array<Record<string, unknown>> = (trumpAudit?.signals ?? []).map(
+      (signal) => ({
+        at: signal.at,
+        at_iso: signal.atIso,
+        direction: signal.direction,
+        signal_net_bps: signal.signalNetBps,
+        signal_gross_bps: signal.signalGrossBps,
+        signal_base_amount: signal.signalBaseAmount,
+        execution_net_bps: signal.executionNetBps,
+        execution_status: signal.executionStatus,
+        execution_buy_book_at: signal.executionBuyBookAt,
+        execution_sell_book_at: signal.executionSellBookAt,
+      }),
+    );
+    const trumpEpisodeRows: Array<Record<string, unknown>> = (trumpAudit?.episodes ?? []).map(
+      (episode) => ({
+        direction: episode.direction,
+        start_at: episode.startAt,
+        start_at_iso: episode.startAtIso,
+        end_at: episode.endAt,
+        end_at_iso: episode.endAtIso,
+        samples: episode.samples,
+        peak_signal_net_bps: episode.peakSignalNetBps,
+        peak_execution_net_bps: episode.peakExecutionNetBps,
+        execution_positive_samples: episode.executionPositiveSamples,
+      }),
+    );
     const transferRows = transferRoutes.flatMap((route) =>
       route.segments.map((segment, index) => ({
         base: route.base,
@@ -656,40 +705,150 @@ function main(): void {
         reasons: route.reasons.join('|'),
       })),
     );
-    writeCsv(resolve(outDir, 'pair-combos.csv'), [
-      'base','venue_pair','clip_usd','min_net_bps','selected_on_train','status',
-      'train_status','train_pnl_usd','train_buy_hold_usd','train_samples','train_failure_reasons',
-      'test_status','test_pnl_usd','test_buy_hold_usd','test_samples','test_failure_reasons',
-    ], pairRows);
-    writeCsv(resolve(outDir, 'cross3-combos.csv'), [
-      'base','cycle','min_net_bps','selected_on_train','status','train_status','train_pnl_usd',
-      'train_buy_hold_usd','train_closed_cycles','train_samples','train_failure_reasons',
-      'test_status','test_pnl_usd','test_buy_hold_usd','test_closed_cycles','test_samples','test_failure_reasons',
-    ], cycleRows);
-    writeCsv(resolve(outDir, 'selected-trades.csv'), [
-      'base','mode','at','at_iso','decision_at','trigger_venue','direction','base_quantity',
-      'buy_quote_usd','buy_fee_usd','sell_quote_usd','sell_fee_usd','cash_flow_usd',
-      'cumulative_cash_flow_usd','equity_mark_pnl_usd','partial','buy_book_at','sell_book_at',
-      'book_skew_ms','cycle_closed','cycle_partial_reason','post_balances_json',
-    ], tradeRows);
+    writeCsv(
+      resolve(outDir, 'pair-combos.csv'),
+      [
+        'base',
+        'venue_pair',
+        'clip_usd',
+        'min_net_bps',
+        'selected_on_train',
+        'status',
+        'train_status',
+        'train_pnl_usd',
+        'train_buy_hold_usd',
+        'train_samples',
+        'train_failure_reasons',
+        'test_status',
+        'test_pnl_usd',
+        'test_buy_hold_usd',
+        'test_samples',
+        'test_failure_reasons',
+      ],
+      pairRows,
+    );
+    writeCsv(
+      resolve(outDir, 'cross3-combos.csv'),
+      [
+        'base',
+        'cycle',
+        'min_net_bps',
+        'selected_on_train',
+        'status',
+        'train_status',
+        'train_pnl_usd',
+        'train_buy_hold_usd',
+        'train_closed_cycles',
+        'train_samples',
+        'train_failure_reasons',
+        'test_status',
+        'test_pnl_usd',
+        'test_buy_hold_usd',
+        'test_closed_cycles',
+        'test_samples',
+        'test_failure_reasons',
+      ],
+      cycleRows,
+    );
+    writeCsv(
+      resolve(outDir, 'selected-trades.csv'),
+      [
+        'base',
+        'mode',
+        'at',
+        'at_iso',
+        'decision_at',
+        'trigger_venue',
+        'direction',
+        'base_quantity',
+        'buy_quote_usd',
+        'buy_fee_usd',
+        'sell_quote_usd',
+        'sell_fee_usd',
+        'cash_flow_usd',
+        'cumulative_cash_flow_usd',
+        'equity_mark_pnl_usd',
+        'partial',
+        'buy_book_at',
+        'sell_book_at',
+        'book_skew_ms',
+        'cycle_closed',
+        'cycle_partial_reason',
+        'post_balances_json',
+      ],
+      tradeRows,
+    );
     writeCsv(resolve(outDir, 'asset-summary.csv'), Object.keys(assetRows[0] ?? {}), assetRows);
-    writeCsv(resolve(outDir, 'public-trades.csv'), [
-      'base','venue_id','rows','unique_trades','buy_aggressor','sell_aggressor','unknown_aggressor',
-    ], publicTradeRows);
-    writeCsv(resolve(outDir, 'trump-signals.csv'), [
-      'at','at_iso','direction','signal_net_bps','signal_gross_bps','signal_base_amount',
-      'execution_net_bps','execution_status','execution_buy_book_at','execution_sell_book_at',
-    ], trumpSignalRows);
-    writeCsv(resolve(outDir, 'trump-episodes.csv'), [
-      'direction','start_at','start_at_iso','end_at','end_at_iso','samples','peak_signal_net_bps',
-      'peak_execution_net_bps','execution_positive_samples',
-    ], trumpEpisodeRows);
-    writeCsv(resolve(outDir, 'transfer-routes.csv'), [
-      'base','cycle','segment_index','from','to','code','network','amount','withdraw_fee',
-      'min_withdraw','fee_usd_at_last_mark','below_minimum','fee_status','route_verdict',
-      'known_fee_usd_lower_bound','known_fee_bps_at_5_usd','best_pair_signal_net_bps',
-      'transfer_arrival_ms','transfer_time_status','reasons',
-    ], transferRows);
+    writeCsv(
+      resolve(outDir, 'public-trades.csv'),
+      [
+        'base',
+        'venue_id',
+        'rows',
+        'unique_trades',
+        'buy_aggressor',
+        'sell_aggressor',
+        'unknown_aggressor',
+      ],
+      publicTradeRows,
+    );
+    writeCsv(
+      resolve(outDir, 'trump-signals.csv'),
+      [
+        'at',
+        'at_iso',
+        'direction',
+        'signal_net_bps',
+        'signal_gross_bps',
+        'signal_base_amount',
+        'execution_net_bps',
+        'execution_status',
+        'execution_buy_book_at',
+        'execution_sell_book_at',
+      ],
+      trumpSignalRows,
+    );
+    writeCsv(
+      resolve(outDir, 'trump-episodes.csv'),
+      [
+        'direction',
+        'start_at',
+        'start_at_iso',
+        'end_at',
+        'end_at_iso',
+        'samples',
+        'peak_signal_net_bps',
+        'peak_execution_net_bps',
+        'execution_positive_samples',
+      ],
+      trumpEpisodeRows,
+    );
+    writeCsv(
+      resolve(outDir, 'transfer-routes.csv'),
+      [
+        'base',
+        'cycle',
+        'segment_index',
+        'from',
+        'to',
+        'code',
+        'network',
+        'amount',
+        'withdraw_fee',
+        'min_withdraw',
+        'fee_usd_at_last_mark',
+        'below_minimum',
+        'fee_status',
+        'route_verdict',
+        'known_fee_usd_lower_bound',
+        'known_fee_bps_at_5_usd',
+        'best_pair_signal_net_bps',
+        'transfer_arrival_ms',
+        'transfer_time_status',
+        'reasons',
+      ],
+      transferRows,
+    );
 
     const payload = {
       generatedAt: new Date().toISOString(),
@@ -715,18 +874,28 @@ function main(): void {
         depthLevels: DEPTH_LEVELS,
         evalTriggers: 'union_of_each_venue_book_received_at_timestamps',
         duplicateExecutionPolicy: 'one_execution_per_unique_composite_book_fingerprint',
-        publicTradePolicy: 'public trades are deduplicated by venue_id|trade_key and are never counted twice; they are activity evidence only, not taker fills',
-        feePolicy: 'Gate 2.97bps and Bitget 2bps are historical account-fee assumptions; KuCoin 30bps is a public fallback assumption; unknown fees are rejected, never treated as zero',
-        initialBalances: '5 USDT cash + 5 USDT-equivalent base per venue, independently reset for train and test',
+        publicTradePolicy:
+          'public trades are deduplicated by venue_id|trade_key and are never counted twice; they are activity evidence only, not taker fills',
+        feePolicy:
+          'Gate 2.97bps and Bitget 2bps are historical account-fee assumptions; KuCoin 30bps is a public fallback assumption; unknown fees are rejected, never treated as zero',
+        initialBalances:
+          '5 USDT cash + 5 USDT-equivalent base per venue, independently reset for train and test',
         clipGridUsd: CLIPS.map((value) => value.toFixed(2)),
         strictMinimumClipUsd: STRICT_MIN_CLIP_USD.toFixed(2),
         trainFraction: TRAIN_FRACTION,
-        selectionPolicy: 'parameters are selected only on train strategyPnlUsd; test is frozen and never used for selection or tie-break',
-        terminalPolicy: 'all residual base is sold at final as-of bid depth with taker fee; same-initial-inventory buy-hold is liquidated identically',
+        selectionPolicy:
+          'parameters are selected only on train strategyPnlUsd; test is frozen and never used for selection or tie-break',
+        terminalPolicy:
+          'all residual base is sold at final as-of bid depth with taker fee; same-initial-inventory buy-hold is liquidated identically',
         noNegativeBalances: true,
-        crossThreeInventoryCycle: 'A->B, B->C, C->A common-base cycle with pre-positioned cash/base on all three venues; sequential IOC sells then buys; abort remaining legs after first partial; no atomic cross-venue assumption',
-        transferPath: 'three-transfer cycle audited with public live fee/min metadata; arrival time is UNKNOWN, missing fees are UNKNOWN, and unfilled legs are not simulated because no route passed the known-fee lower bound',
-        insufficientThresholds: { minTradesPerSplit: MIN_TRADES, minSplitDurationMs: MIN_SPLIT_DURATION_MS },
+        crossThreeInventoryCycle:
+          'A->B, B->C, C->A common-base cycle with pre-positioned cash/base on all three venues; sequential IOC sells then buys; abort remaining legs after first partial; no atomic cross-venue assumption',
+        transferPath:
+          'three-transfer cycle audited with public live fee/min metadata; arrival time is UNKNOWN, missing fees are UNKNOWN, and unfilled legs are not simulated because no route passed the known-fee lower bound',
+        insufficientThresholds: {
+          minTradesPerSplit: MIN_TRADES,
+          minSplitDurationMs: MIN_SPLIT_DURATION_MS,
+        },
       },
       dataCoverage: assets,
       pairEnumeration: {
@@ -753,7 +922,10 @@ function main(): void {
         positiveCycleContinuousCount: assets.filter((asset) => {
           const cycles = asset.crossThreeInventoryCycle as Record<string, unknown>;
           const continuous = cycles.continuous as Record<string, unknown> | null;
-          return Number(continuous?.strategy_pnl_usd ?? 0) > 0 && Number(continuous?.closed_cycles ?? 0) > 0;
+          return (
+            Number(continuous?.strategy_pnl_usd ?? 0) > 0 &&
+            Number(continuous?.closed_cycles ?? 0) > 0
+          );
         }).length,
         strictPass: STRICT_PASS,
         strictBlockers: [
@@ -776,28 +948,40 @@ function main(): void {
     mkdirSync(resolve(outPath, '..'), { recursive: true });
     writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
     process.stdout.write(
-      `${JSON.stringify({
-        out: outPath,
-        outDir,
-        assetCount: assets.length,
-        pairComboCount: pairCombos.length,
-        crossThreeComboCount: cycleCombos.length,
-        selectedPairCount: pairCombos.filter((combo) => combo.selectedOnTrain).length,
-        selectedCycleCount: cycleCombos.filter((combo) => combo.selectedOnTrain).length,
-        trumpVerdict: trumpAudit?.verdict ?? null,
-        transferVerdicts: transferRoutes.map((route) => ({
-          base: route.base,
-          cycle: route.cycle,
-          verdict: route.verdict,
-        })),
-        assets: assetRows,
-      }, null, 2)}\n`,
+      `${JSON.stringify(
+        {
+          out: outPath,
+          outDir,
+          assetCount: assets.length,
+          pairComboCount: pairCombos.length,
+          crossThreeComboCount: cycleCombos.length,
+          selectedPairCount: pairCombos.filter((combo) => combo.selectedOnTrain).length,
+          selectedCycleCount: cycleCombos.filter((combo) => combo.selectedOnTrain).length,
+          trumpVerdict: trumpAudit?.verdict ?? null,
+          transferVerdicts: transferRoutes.map((route) => ({
+            base: route.base,
+            cycle: route.cycle,
+            verdict: route.verdict,
+          })),
+          assets: assetRows,
+        },
+        null,
+        2,
+      )}\n`,
     );
   } catch (error) {
-    try { db.exec('ROLLBACK'); } catch { /* no active transaction */ }
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* no active transaction */
+    }
     throw error;
   } finally {
-    try { db.close(); } catch { /* already closed */ }
+    try {
+      db.close();
+    } catch {
+      /* already closed */
+    }
   }
 }
 
@@ -845,10 +1029,16 @@ function analyzePairs(asset: AssetData): PairAnalysis {
         });
         for (const run of [train, test]) {
           if (run.maxReferenceNetBps !== null) {
-            bestReferenceNetBps = bestReferenceNetBps === null ? run.maxReferenceNetBps : Decimal.max(bestReferenceNetBps, run.maxReferenceNetBps);
+            bestReferenceNetBps =
+              bestReferenceNetBps === null
+                ? run.maxReferenceNetBps
+                : Decimal.max(bestReferenceNetBps, run.maxReferenceNetBps);
           }
           if (run.maxActualNetBps !== null) {
-            bestActualNetBps = bestActualNetBps === null ? run.maxActualNetBps : Decimal.max(bestActualNetBps, run.maxActualNetBps);
+            bestActualNetBps =
+              bestActualNetBps === null
+                ? run.maxActualNetBps
+                : Decimal.max(bestActualNetBps, run.maxActualNetBps);
           }
         }
         combos.push({
@@ -894,8 +1084,16 @@ function analyzePairs(asset: AssetData): PairAnalysis {
         minNetBps: selected.minNetBps,
       });
       for (const run of [continuous]) {
-        if (run.maxReferenceNetBps !== null) bestReferenceNetBps = bestReferenceNetBps === null ? run.maxReferenceNetBps : Decimal.max(bestReferenceNetBps, run.maxReferenceNetBps);
-        if (run.maxActualNetBps !== null) bestActualNetBps = bestActualNetBps === null ? run.maxActualNetBps : Decimal.max(bestActualNetBps, run.maxActualNetBps);
+        if (run.maxReferenceNetBps !== null)
+          bestReferenceNetBps =
+            bestReferenceNetBps === null
+              ? run.maxReferenceNetBps
+              : Decimal.max(bestReferenceNetBps, run.maxReferenceNetBps);
+        if (run.maxActualNetBps !== null)
+          bestActualNetBps =
+            bestActualNetBps === null
+              ? run.maxActualNetBps
+              : Decimal.max(bestActualNetBps, run.maxActualNetBps);
       }
     }
     selection = {
@@ -912,12 +1110,16 @@ function analyzePairs(asset: AssetData): PairAnalysis {
     };
   }
   const failureReasons = selected
-    ? [...new Set([
-        ...selected.train.failureReasons,
-        ...selected.test.failureReasons,
-        ...(continuous?.failureReasons ?? []),
-        ...(continuous && continuous.status !== 'POSITIVE_NOT_STRICT' ? ['NO_QUALIFYING_POSITIVE_CONTINUOUS_CURVE'] : []),
-      ])]
+    ? [
+        ...new Set([
+          ...selected.train.failureReasons,
+          ...selected.test.failureReasons,
+          ...(continuous?.failureReasons ?? []),
+          ...(continuous && continuous.status !== 'POSITIVE_NOT_STRICT'
+            ? ['NO_QUALIFYING_POSITIVE_CONTINUOUS_CURVE']
+            : []),
+        ]),
+      ]
     : ['NO_ELIGIBLE_TRAIN_COMBO'];
   return {
     combos,
@@ -1036,12 +1238,14 @@ function analyzeCycles(asset: AssetData): CycleAnalysis {
     };
   }
   const failureReasons = selected
-    ? [...new Set([
-        ...selected.train.failureReasons,
-        ...selected.test.failureReasons,
-        ...(continuous?.failureReasons ?? []),
-        ...(continuous?.closedCycles === 0 ? ['NO_CLOSED_THREE_VENUE_CYCLE'] : []),
-      ])]
+    ? [
+        ...new Set([
+          ...selected.train.failureReasons,
+          ...selected.test.failureReasons,
+          ...(continuous?.failureReasons ?? []),
+          ...(continuous?.closedCycles === 0 ? ['NO_CLOSED_THREE_VENUE_CYCLE'] : []),
+        ]),
+      ]
     : ['NO_ELIGIBLE_CLOSED_CYCLE_ON_TRAIN'];
   return {
     combos,
@@ -1087,8 +1291,7 @@ function analyzeAsset(
       }
     }
   }
-  const trumpAudit =
-    asset.base === 'TRUMP' ? buildTrumpAudit(db, asset, pair.continuous) : null;
+  const trumpAudit = asset.base === 'TRUMP' ? buildTrumpAudit(db, asset, pair.continuous) : null;
   const summary = {
     base: asset.base,
     identityKey: asset.identityKey,
@@ -1168,7 +1371,10 @@ function buildTrumpAudit(
       let executionNetBps: Decimal | null = null;
       let executionStatus = 'MISSING_EXECUTION_BOOK';
       if (buyBook && sellBook) {
-        if (execAt - buyBook.receivedAt > MAX_BOOK_AGE_MS || execAt - sellBook.receivedAt > MAX_BOOK_AGE_MS) {
+        if (
+          execAt - buyBook.receivedAt > MAX_BOOK_AGE_MS ||
+          execAt - sellBook.receivedAt > MAX_BOOK_AGE_MS
+        ) {
           executionStatus = 'STALE_EXECUTION_BOOK';
         } else if (Math.abs(buyBook.receivedAt - sellBook.receivedAt) > MAX_PAIR_SKEW_MS) {
           executionStatus = 'EXECUTION_SKEW';
@@ -1210,14 +1416,23 @@ function buildTrumpAudit(
     const matching = signals.filter((signal) => signal.direction === direction);
     directionSummary[direction] = {
       positiveSignalCount: matching.length,
-      executionPositiveCount: matching.filter((signal) => Number(signal.executionNetBps) > 0).length,
+      executionPositiveCount: matching.filter((signal) => Number(signal.executionNetBps) > 0)
+        .length,
       peakSignalNetBps: matching.length
-        ? matching.reduce((peak, signal) => Decimal.max(peak, new Decimal(signal.signalNetBps)), new Decimal('-Infinity')).toFixed(8)
+        ? matching
+            .reduce(
+              (peak, signal) => Decimal.max(peak, new Decimal(signal.signalNetBps)),
+              new Decimal('-Infinity'),
+            )
+            .toFixed(8)
         : null,
       peakExecutionNetBps: matching.some((signal) => signal.executionNetBps !== null)
         ? matching
             .filter((signal) => signal.executionNetBps !== null)
-            .reduce((peak, signal) => Decimal.max(peak, new Decimal(signal.executionNetBps!)), new Decimal('-Infinity'))
+            .reduce(
+              (peak, signal) => Decimal.max(peak, new Decimal(signal.executionNetBps!)),
+              new Decimal('-Infinity'),
+            )
             .toFixed(8)
         : null,
     };
@@ -1249,7 +1464,8 @@ function buildTrumpAudit(
         peakExecutionNetBps: executionValues.length
           ? executionValues.reduce((peak, value) => Decimal.max(peak, value)).toFixed(8)
           : null,
-        executionPositiveSamples: current.filter((signal) => Number(signal.executionNetBps) > 0).length,
+        executionPositiveSamples: current.filter((signal) => Number(signal.executionNetBps) > 0)
+          .length,
       });
       current = [];
     };
@@ -1261,7 +1477,9 @@ function buildTrumpAudit(
     }
     flush();
   }
-  episodes.sort((left, right) => left.startAt - right.startAt || left.direction.localeCompare(right.direction));
+  episodes.sort(
+    (left, right) => left.startAt - right.startAt || left.direction.localeCompare(right.direction),
+  );
 
   const forwards = episodes.filter((episode) => episode.direction === 'gateio->bitget');
   const reverses = episodes.filter((episode) => episode.direction === 'bitget->gateio');
@@ -1269,16 +1487,6 @@ function buildTrumpAudit(
     if (left.endAt < right.startAt) return right.startAt - left.endAt;
     if (right.endAt < left.startAt) return left.startAt - right.endAt;
     return 0;
-  };
-  const minGap = (from: TrumpEpisode[], to: TrumpEpisode[]): number | null => {
-    let best: number | null = null;
-    for (const left of from) {
-      for (const right of to) {
-        const gap = gapsBetween(left, right);
-        best = best === null ? gap : Math.min(best, gap);
-      }
-    }
-    return best;
   };
   const forwardAfterReverse = forwards.flatMap((forward) =>
     reverses
@@ -1292,8 +1500,12 @@ function buildTrumpAudit(
       .map((forward) => ({ forward, reverse, gap: reverse.startAt - forward.endAt })),
   );
   reverseAfterForward.sort((left, right) => left.gap - right.gap);
-  const bidirectionalWithin10s = forwards.some((forward) => reverses.some((reverse) => gapsBetween(forward, reverse) <= 10_000));
-  const bidirectionalWithin120s = forwards.some((forward) => reverses.some((reverse) => gapsBetween(forward, reverse) <= 120_000));
+  const bidirectionalWithin10s = forwards.some((forward) =>
+    reverses.some((reverse) => gapsBetween(forward, reverse) <= 10_000),
+  );
+  const bidirectionalWithin120s = forwards.some((forward) =>
+    reverses.some((reverse) => gapsBetween(forward, reverse) <= 120_000),
+  );
   const executableOppositeWithin120s = forwards.some((forward) =>
     reverses.some(
       (reverse) =>
@@ -1345,10 +1557,6 @@ function buildTrumpAudit(
 
 function increment(counter: Record<string, number>, key: string): void {
   counter[key] = (counter[key] ?? 0) + 1;
-}
-
-function isFinitePositive(value: Decimal | null): value is Decimal {
-  return value !== null && value.isFinite() && value.gt(0);
 }
 
 function arg(name: string, fallback: string): string {
@@ -1408,8 +1616,7 @@ function loadFeeMap(
     if (!bps.isFinite() || bps.lt(0)) continue;
     fees[venueId] = {
       bps,
-      status:
-        venueId === 'kucoin' ? 'PUBLIC_FALLBACK_ASSUMPTION' : 'ACCOUNT_FEE_ASSUMPTION',
+      status: venueId === 'kucoin' ? 'PUBLIC_FALLBACK_ASSUMPTION' : 'ACCOUNT_FEE_ASSUMPTION',
       source,
     };
   }
@@ -1418,7 +1625,6 @@ function loadFeeMap(
 
 function publicTradeSummary(
   db: DatabaseSync,
-  identityKey: string,
   base: string,
   startAt: number,
   endAt: number,
@@ -1459,11 +1665,7 @@ function publicTradeSummary(
   };
 }
 
-function loadAsset(
-  db: DatabaseSync,
-  candidate: CandidateRow,
-  cutoff: number,
-): AssetData {
+function loadAsset(db: DatabaseSync, candidate: CandidateRow, cutoff: number): AssetData {
   const books = new Map<VenueId, Book[]>();
   for (const venueId of candidate.venueIds) books.set(venueId, []);
   let rowsRead = 0;
@@ -1474,7 +1676,11 @@ function loadAsset(
      WHERE session_id=? AND identity_key=? AND received_at<=?
      ORDER BY venue_id, received_at, id`,
   );
-  for (const row of statement.iterate(candidate.sessionId, candidate.identityKey, cutoff) as IterableIterator<Record<string, unknown>>) {
+  for (const row of statement.iterate(
+    candidate.sessionId,
+    candidate.identityKey,
+    cutoff,
+  ) as IterableIterator<Record<string, unknown>>) {
     const venueId = String(row.venue_id).toLowerCase() as VenueId;
     const target = books.get(venueId);
     if (!target) continue;
@@ -1531,11 +1737,14 @@ function loadAsset(
     firstAt,
     lastAt,
     coverage,
-    publicTrades: publicTradeSummary(db, candidate.identityKey, candidate.base, firstAt, lastAt),
+    publicTrades: publicTradeSummary(db, candidate.base, firstAt, lastAt),
   };
 }
 
-function commonWindow(asset: AssetData, venues: readonly VenueId[]): { startAt: number; endAt: number } | null {
+function commonWindow(
+  asset: AssetData,
+  venues: readonly VenueId[],
+): { startAt: number; endAt: number } | null {
   const lists = venues.map((venueId) => asset.books.get(venueId) ?? []);
   if (lists.some((list) => list.length === 0)) return null;
   const startAt = Math.max(...lists.map((list) => list[0]!.receivedAt));
@@ -1737,7 +1946,11 @@ function classifyRun(run: RunResult, mode: 'pair' | 'cycle'): void {
   const reasons: string[] = [];
   if (run.unknown.length > 0) reasons.push('UNKNOWN_PRESENT');
   if (run.trades.length === 0) reasons.push('NO_TRADES');
-  if (mode === 'pair' && run.trades.length > 0 && Object.values(run.directionCounts).filter((count) => count > 0).length < 2) {
+  if (
+    mode === 'pair' &&
+    run.trades.length > 0 &&
+    Object.values(run.directionCounts).filter((count) => count > 0).length < 2
+  ) {
     reasons.push('ONE_WAY_ONLY');
   }
   if (mode === 'cycle' && run.trades.length > 0 && run.closedCycles === 0) {
@@ -1747,7 +1960,11 @@ function classifyRun(run: RunResult, mode: 'pair' | 'cycle'): void {
   if (run.durationMs < MIN_SPLIT_DURATION_MS) reasons.push('INSUFFICIENT_DURATION');
   if (run.strategyPnlUsd === null) reasons.push('PNL_UNKNOWN');
   else if (run.strategyPnlUsd.lte(0)) reasons.push('NON_POSITIVE_PNL');
-  if (run.strategyPnlUsd !== null && run.buyHoldPnlUsd !== null && run.strategyPnlUsd.lte(run.buyHoldPnlUsd)) {
+  if (
+    run.strategyPnlUsd !== null &&
+    run.buyHoldPnlUsd !== null &&
+    run.strategyPnlUsd.lte(run.buyHoldPnlUsd)
+  ) {
     reasons.push('DOES_NOT_BEAT_BUY_HOLD');
   }
   if (mode === 'pair' && run.bidirectionalTradeClusters === 0) {
@@ -1821,8 +2038,10 @@ function runPairReplay(input: {
   let maxActualNetBps: Decimal | null = null;
 
   if (input.venues.every((venueId) => states[venueId])) {
-    const triggers = [...(input.asset.books.get(input.venues[0]) ?? []), ...(input.asset.books.get(input.venues[1]) ?? [])]
-      .sort((left, right) => left.receivedAt - right.receivedAt || left.id - right.id);
+    const triggers = [
+      ...(input.asset.books.get(input.venues[0]) ?? []),
+      ...(input.asset.books.get(input.venues[1]) ?? []),
+    ].sort((left, right) => left.receivedAt - right.receivedAt || left.id - right.id);
     for (const trigger of triggers) {
       const decisionAt = trigger.receivedAt;
       const execAt = decisionAt + LATENCY_MS;
@@ -1845,7 +2064,10 @@ function runPairReplay(input: {
         decisionBooks.set(venueId, book);
       }
       if (!referenceValid) continue;
-      const decisionSkew = Math.abs(decisionBooks.get(input.venues[0])!.receivedAt - decisionBooks.get(input.venues[1])!.receivedAt);
+      const decisionSkew = Math.abs(
+        decisionBooks.get(input.venues[0])!.receivedAt -
+          decisionBooks.get(input.venues[1])!.receivedAt,
+      );
       if (decisionSkew > MAX_PAIR_SKEW_MS) {
         increment(rejections, 'reference_pair_skew');
         continue;
@@ -1881,7 +2103,10 @@ function runPairReplay(input: {
           increment(rejections, 'reference_below_min_notional');
           continue;
         }
-        maxReferenceNetBps = maxReferenceNetBps === null ? reference.netBps : Decimal.max(maxReferenceNetBps, reference.netBps);
+        maxReferenceNetBps =
+          maxReferenceNetBps === null
+            ? reference.netBps
+            : Decimal.max(maxReferenceNetBps, reference.netBps);
         if (reference.netBps.lte(input.minNetBps)) {
           increment(rejections, 'below_min_net');
           continue;
@@ -1948,7 +2173,8 @@ function runPairReplay(input: {
           increment(rejections, 'execution_below_min_net');
           continue;
         }
-        maxActualNetBps = maxActualNetBps === null ? actual.netBps : Decimal.max(maxActualNetBps, actual.netBps);
+        maxActualNetBps =
+          maxActualNetBps === null ? actual.netBps : Decimal.max(maxActualNetBps, actual.netBps);
         const nextBuyCash = buyState.cash.minus(actual.buyQuote).minus(actual.buyFee);
         const nextBuyBase = buyState.base.plus(actual.buyBase);
         const nextSellCash = sellState.cash.plus(actual.sellQuote).minus(actual.sellFee);
@@ -2025,7 +2251,10 @@ function runPairReplay(input: {
     incompleteCycles: 0,
     directionCounts,
     directionTransitions: countDirectionTransitions(directionSequence),
-    bidirectionalTradeClusters: clusterDirectionEvents(trades.map((trade) => ({ at: trade.at, direction: trade.direction })), EPISODE_GAP_MS).bidirectionalClusters,
+    bidirectionalTradeClusters: clusterDirectionEvents(
+      trades.map((trade) => ({ at: trade.at, direction: trade.direction })),
+      EPISODE_GAP_MS,
+    ).bidirectionalClusters,
     rawSignalClusters: clusterDirectionEvents(signalEvents, EPISODE_GAP_MS),
     rejections,
     unknown,
@@ -2173,7 +2402,9 @@ function runCycleReplay(input: {
         increment(rejections, 'execution_three_venue_skew');
         continue;
       }
-      const executionKey = input.venues.map((venueId) => `${venueId}:${executionBooks[venueId]!.fingerprint}`).join('|');
+      const executionKey = input.venues
+        .map((venueId) => `${venueId}:${executionBooks[venueId]!.fingerprint}`)
+        .join('|');
       if (usedExecutionStates.has(executionKey)) {
         increment(rejections, 'duplicate_execution_state');
         continue;
@@ -2191,12 +2422,17 @@ function runCycleReplay(input: {
         continue;
       }
       const actualPlan = actualPlanResult.plan;
-      if (actualPlan.netBps.lte(input.minNetBps) || actualPlan.buyQuoteTotal.lt(MIN_TRADE_NOTIONAL_USD.mul(3))) {
+      if (
+        actualPlan.netBps.lte(input.minNetBps) ||
+        actualPlan.buyQuoteTotal.lt(MIN_TRADE_NOTIONAL_USD.mul(3))
+      ) {
         increment(rejections, 'execution_below_min_net');
         continue;
       }
       maxActualNetBps =
-        maxActualNetBps === null ? actualPlan.netBps : Decimal.max(maxActualNetBps, actualPlan.netBps);
+        maxActualNetBps === null
+          ? actualPlan.netBps
+          : Decimal.max(maxActualNetBps, actualPlan.netBps);
       const execution = executeCyclePlan({
         plan: actualPlan,
         books: executionBooks as Record<VenueId, Book>,
@@ -2239,9 +2475,7 @@ function runCycleReplay(input: {
         bookSkewMs: maxSkew(executionBookList),
         cycleClosed: execution.closed,
         cyclePartialReason: execution.partialReason,
-        cycleLegs: cycleLegs(input.venues).map(
-          (leg) => `${leg.buyVenueId}->${leg.sellVenueId}`,
-        ),
+        cycleLegs: cycleLegs(input.venues).map((leg) => `${leg.buyVenueId}->${leg.sellVenueId}`),
         postBalances: Object.fromEntries(
           input.venues.map((venueId) => [
             venueId,
@@ -2333,7 +2567,12 @@ function comboStatus(train: RunResult, test: RunResult, mode: 'pair' | 'cycle'):
   if (train.trades.length === 0 && test.trades.length === 0) return 'NO_TRADES';
   if (mode === 'cycle') {
     if (train.closedCycles === 0 && test.closedCycles === 0) return 'NO_CLOSED_CYCLE';
-    if (train.strategyPnlUsd !== null && test.strategyPnlUsd !== null && train.strategyPnlUsd.gt(0) && test.strategyPnlUsd.gt(0)) {
+    if (
+      train.strategyPnlUsd !== null &&
+      test.strategyPnlUsd !== null &&
+      train.strategyPnlUsd.gt(0) &&
+      test.strategyPnlUsd.gt(0)
+    ) {
       return 'POSITIVE_BOTH_NOT_STRICT';
     }
     return 'NEGATIVE_OR_MIXED';

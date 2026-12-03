@@ -52,7 +52,7 @@ function createHarness(
   const manager = new RealtimeTradeStreamManager({
     database,
     store,
-    exchangeFactory,
+    ...(exchangeFactory === undefined ? {} : { exchangeFactory }),
     firstBatchTimeoutMs: 100,
     reconnectMinMs: 10,
     reconnectMaxMs: 20,

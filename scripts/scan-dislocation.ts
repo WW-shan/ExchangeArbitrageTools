@@ -27,7 +27,7 @@ import {
 } from '@arb/core';
 import { createCexAdapter, createPublicRuntime } from '@arb/venues-cex';
 import type { CurrencyMetadata } from '@arb/core';
-import { loadDislocationConfig, type DislocationConfig } from '../apps/scanner/src/dislocation-config.js';
+import { loadDislocationConfig } from '../apps/scanner/src/dislocation-config.js';
 
 function arg(name: string, fallback: string): string {
   const at = process.argv.indexOf(name);
@@ -148,7 +148,9 @@ async function loadUniverse(): Promise<void> {
         const ticker = bySymbol.get(market.exchangeSymbol);
         const quoteVolume =
           ticker?.quoteVolume ??
-          (ticker?.baseVolume && ticker?.last ? ticker.baseVolume.mul(ticker.last) : new Decimal(0));
+          (ticker?.baseVolume && ticker?.last
+            ? ticker.baseVolume.mul(ticker.last)
+            : new Decimal(0));
         if (!Number.isFinite(quoteVolume.toNumber())) continue;
         if (quoteVolume.lt(config.minLegQuoteVolumeUsd)) continue;
         if (quoteVolume.gt(config.maxLegQuoteVolumeUsd)) continue;
@@ -272,15 +274,28 @@ async function scanRound(round: number, bases: readonly string[]): Promise<void>
         lagMs,
       });
       observations.set(key, rows);
-      liveness.observe(venueId, ticker.exchangeSymbol, ticker.bid.toString(), ticker.ask.toString(), now);
+      liveness.observe(
+        venueId,
+        ticker.exchangeSymbol,
+        ticker.bid.toString(),
+        ticker.ask.toString(),
+        now,
+      );
       activity.observe(venueId, ticker.exchangeSymbol, ticker.quoteVolume, now);
-      const baselines = state.baselines.get(ticker.exchangeSymbol) ?? new RollingMedian(config.detection.baselineCapacity);
+      const baselines =
+        state.baselines.get(ticker.exchangeSymbol) ??
+        new RollingMedian(config.detection.baselineCapacity);
       baselines.push(ticker.bid.plus(ticker.ask).div(2), now);
       state.baselines.set(ticker.exchangeSymbol, baselines);
     }
   }
 
-  const candidates: { symbol: string; left: Observation; right: Observation; signal: DislocationSignal }[] = [];
+  const candidates: {
+    symbol: string;
+    left: Observation;
+    right: Observation;
+    signal: DislocationSignal;
+  }[] = [];
   for (const base of bases) {
     const rows = (observations.get(base) ?? []).filter((row) => {
       const state = states.get(row.venueId);
@@ -294,9 +309,12 @@ async function scanRound(round: number, bases: readonly string[]): Promise<void>
         const right = live[j]!;
         const leftState = states.get(left.venueId)!;
         const rightState = states.get(right.venueId)!;
-          // A venue whose feed lags by minutes is not a price source. Skip the
+        // A venue whose feed lags by minutes is not a price source. Skip the
         // pair, but keep evaluating the other venues for this base.
-        if (left.lagMs > config.detection.maxQuoteAgeMs || right.lagMs > config.detection.maxQuoteAgeMs) {
+        if (
+          left.lagMs > config.detection.maxQuoteAgeMs ||
+          right.lagMs > config.detection.maxQuoteAgeMs
+        ) {
           bump('rejected_venue_lag');
           continue;
         }
@@ -321,23 +339,29 @@ async function scanRound(round: number, bases: readonly string[]): Promise<void>
           bump('rejected_no_volume');
           continue;
         }
+        const leftBaseline = baselineFor(leftState, left.symbol, now);
+        const rightBaseline = baselineFor(rightState, right.symbol, now);
         const signal = detectDislocation({
           left: {
             venueId: left.venueId,
             bid: left.bid,
             ask: left.ask,
             timestamp: left.at,
-            repeatCount: liveness.repeatCount(left.venueId, left.symbol),
+            ...(liveness.repeatCount(left.venueId, left.symbol) === undefined
+              ? {}
+              : { repeatCount: liveness.repeatCount(left.venueId, left.symbol)! }),
           },
           right: {
             venueId: right.venueId,
             bid: right.bid,
             ask: right.ask,
             timestamp: right.at,
-            repeatCount: liveness.repeatCount(right.venueId, right.symbol),
+            ...(liveness.repeatCount(right.venueId, right.symbol) === undefined
+              ? {}
+              : { repeatCount: liveness.repeatCount(right.venueId, right.symbol)! }),
           },
-          leftBaseline: baselineFor(leftState, left.symbol, now),
-          rightBaseline: baselineFor(rightState, right.symbol, now),
+          ...(leftBaseline ? { leftBaseline } : {}),
+          ...(rightBaseline ? { rightBaseline } : {}),
           now,
           settings: {
             minDislocationBps: config.detection.minDislocationBps,
@@ -369,8 +393,18 @@ async function scanRound(round: number, bases: readonly string[]): Promise<void>
     if (!buy || !sell) continue;
     try {
       const [buyBook, sellBook] = await Promise.all([
-        buy.fetchOrderBook(candidate.left.venueId === candidate.signal.venueBuy ? candidate.left.symbol : candidate.right.symbol, config.sampling.orderbookDepth),
-        sell.fetchOrderBook(candidate.left.venueId === candidate.signal.venueSell ? candidate.left.symbol : candidate.right.symbol, config.sampling.orderbookDepth),
+        buy.fetchOrderBook(
+          candidate.left.venueId === candidate.signal.venueBuy
+            ? candidate.left.symbol
+            : candidate.right.symbol,
+          config.sampling.orderbookDepth,
+        ),
+        sell.fetchOrderBook(
+          candidate.left.venueId === candidate.signal.venueSell
+            ? candidate.left.symbol
+            : candidate.right.symbol,
+          config.sampling.orderbookDepth,
+        ),
       ]);
       const requested = new Decimal(20);
       let spend = requested;
@@ -419,7 +453,7 @@ async function scanRound(round: number, bases: readonly string[]): Promise<void>
       const median = sorted[Math.floor(sorted.length / 2)] ?? 0;
       delay.p50 = median;
       delay.lastLagMs = sorted[sorted.length - 1] ?? 0;
-      const frozen = [...states.get(venueId)?.markets.values() ?? []].filter((market) =>
+      const frozen = [...(states.get(venueId)?.markets.values() ?? [])].filter((market) =>
         liveness.isFrozen(venueId, market.symbol),
       ).length;
       let quiet = 0;
@@ -439,7 +473,10 @@ async function scanRound(round: number, bases: readonly string[]): Promise<void>
     if (top.length > 0) {
       console.log(
         `round ${round}: ${top
-          .map((ep) => `${ep.symbol} ${ep.kind} ${ep.venueBuy}->${ep.venueSell} ${ep.bestBps.toFixed(0)}bps/${ep.bestExecutableUsd.toFixed(0)}U`)
+          .map(
+            (ep) =>
+              `${ep.symbol} ${ep.kind} ${ep.venueBuy}->${ep.venueSell} ${ep.bestBps.toFixed(0)}bps/${ep.bestExecutableUsd.toFixed(0)}U`,
+          )
           .join(' | ')}`,
       );
     }
@@ -464,17 +501,24 @@ function persist(summary: boolean): void {
     })),
     liveness: liveness.snapshot(),
   };
-  writeFileSync(resolve(config.output.dir, `round-${stamp}.json`), JSON.stringify(payload, null, 2));
+  writeFileSync(
+    resolve(config.output.dir, `round-${stamp}.json`),
+    JSON.stringify(payload, null, 2),
+  );
   if (summary) {
     writeFileSync(resolve(config.output.dir, 'latest.json'), JSON.stringify(payload, null, 2));
   }
 }
 
 async function main(): Promise<void> {
-  console.log(`dislocation scanner: venues=${config.venues.join(',')} min=${config.detection.minDislocationBps}bps`);
+  console.log(
+    `dislocation scanner: venues=${config.venues.join(',')} min=${config.detection.minDislocationBps}bps`,
+  );
   await loadUniverse();
   const bases = candidateBases();
-  console.log(`${bases.length} bases listed on at least two venues: ${bases.slice(0, 20).join(', ')}...`);
+  console.log(
+    `${bases.length} bases listed on at least two venues: ${bases.slice(0, 20).join(', ')}...`,
+  );
   if (bases.length === 0) throw new Error('no cross-venue bases after filtering');
 
   for (let round = 1; round <= rounds; round += 1) {
@@ -492,10 +536,7 @@ async function main(): Promise<void> {
 try {
   await main();
 } finally {
-  await Promise.all([...adapters.values()].map((adapter) => adapter.close?.().catch(() => undefined)));
+  await Promise.all(
+    [...adapters.values()].map((adapter) => adapter.close?.().catch(() => undefined)),
+  );
 }
-
-
-
-
-

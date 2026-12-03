@@ -814,10 +814,6 @@ export function simulateBardTraining(input: BardSimulationInput): BardSimulation
       const strategyBaseValue = strategyEquity.minus(
         [...accounts.values()].reduce((sum, account) => sum.plus(account.cash), ZERO),
       );
-      const buyHoldCash = [...accounts.values()].reduce(
-        (sum, account) => sum.plus(account.initialCashAfterBuild),
-        ZERO,
-      );
       curve.push({
         at,
         strategyCashUsd: strategyEquity.minus(strategyBaseValue),

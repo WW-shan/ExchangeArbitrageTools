@@ -59,8 +59,14 @@ const plainBook = (value) => ({
 
 const decBook = (value) => ({
   ...value,
-  asks: (value.asks ?? []).map((l) => ({ price: new Decimal(String(l.price)), amount: new Decimal(String(l.amount)) })),
-  bids: (value.bids ?? []).map((l) => ({ price: new Decimal(String(l.price)), amount: new Decimal(String(l.amount)) })),
+  asks: (value.asks ?? []).map((l) => ({
+    price: new Decimal(String(l.price)),
+    amount: new Decimal(String(l.amount)),
+  })),
+  bids: (value.bids ?? []).map((l) => ({
+    price: new Decimal(String(l.price)),
+    amount: new Decimal(String(l.amount)),
+  })),
 });
 
 const dec = (value) => new Decimal(String(value));
@@ -153,9 +159,8 @@ for (let i = 0; i < cases.length; i += 1) {
 for (const [fn, stat] of byFn) {
   console.log(`  ${fn}: ${stat.total - stat.bad}/${stat.total} identical`);
 }
-console.log(`\n${cases.length} cases in ${elapsedMs.toFixed(0)} ms (${(elapsedMs / cases.length * 1000).toFixed(1)} us/case)`);
+console.log(
+  `\n${cases.length} cases in ${elapsedMs.toFixed(0)} ms (${((elapsedMs / cases.length) * 1000).toFixed(1)} us/case)`,
+);
 console.log(mismatches === 0 ? 'RESULT: identical' : `RESULT: ${mismatches} mismatches`);
 process.exitCode = mismatches === 0 ? 0 : 1;
-
-
-

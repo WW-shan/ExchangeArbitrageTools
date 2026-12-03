@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { Decimal, TEN_THOUSAND } from '@arb/core';
 import { loadMakerQueueData } from './lib/maker-queue.js';
@@ -22,6 +23,26 @@ import {
 } from './lib/taker-fill-budget.js';
 
 type SplitName = 'train' | 'test' | 'continuous';
+
+type JsonObject = Record<string, unknown>;
+
+const LEGACY_GROUP_H_REASONS = [
+  'SUPERSEDED_QUOTE_FEE_LEDGER',
+  'TERMINAL_DEPTH_NOT_CONSUMPTION_BOUND',
+] as const;
+
+export function legacyGroupHStrictReasons(_payload: JsonObject): string[] {
+  return [...LEGACY_GROUP_H_REASONS];
+}
+
+export function classifyLegacyGroupHReplay(payload: JsonObject): JsonObject {
+  return {
+    strictReady: false,
+    strictPositiveReturn: false,
+    status: 'DIAGNOSTIC_ONLY',
+    reasons: legacyGroupHStrictReasons(payload),
+  };
+}
 
 interface VenueState {
   usdt: Decimal;
@@ -1153,7 +1174,8 @@ function main(): void {
     },
     splits: { train, test },
     continuous,
-    strict: evaluateStrictReadiness(train, test),
+    legacyStrict: evaluateStrictReadiness(train, test),
+    strict: classifyLegacyGroupHReplay({}),
     combined: {
       note: 'train and test are independent reset runs and their PnLs are not summed; continuous is the single-inventory full-sample path',
       sumOfIndependentStrategyPnlUsd:
@@ -1244,9 +1266,12 @@ function main(): void {
   );
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(error);
-  process.exitCode = 1;
+const invokedPath = process.argv[1];
+if (invokedPath !== undefined && import.meta.url === pathToFileURL(resolve(invokedPath)).href) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error);
+    process.exitCode = 1;
+  }
 }

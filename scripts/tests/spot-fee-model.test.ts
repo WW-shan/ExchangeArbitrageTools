@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Decimal } from '@arb/core';
 import {
@@ -82,6 +86,32 @@ describe('ordinary spot base-buy / quote-sell fee model', () => {
     expect(fill.cashFlowUsd.eq(fill.sellNetQuoteUsd.minus(fill.buyQuoteUsd))).toBe(true);
     expect(fill.partial).toBe(true);
     expect(fill.partialReasons).toContain('sell_inventory');
+  });
+
+  it('rounds the gross buy down to its amount step while keeping the sell quantity executable', () => {
+    const integerBuy: TakerOrderConstraint = {
+      amountStep: new Decimal('1'),
+      minAmount: new Decimal('1'),
+      minNotional: new Decimal('0'),
+    };
+    const planned = planOrdinarySpotMatchedFill({
+      buyAsks: levels([['1', '1000']]),
+      sellBids: levels([['1.1', '1000']]),
+      buyConstraint: integerBuy,
+      sellConstraint: constraint,
+      buyFeeBps: new Decimal('100'),
+      sellFeeBps: new Decimal('0'),
+      buyCashUsd: new Decimal('102'),
+      sellInventoryBase: new Decimal('200'),
+      clipQuoteUsd: new Decimal('102'),
+    });
+
+    expect(planned.ok).toBe(true);
+    if (!planned.ok) return;
+    expect(planned.fill.grossBuyBaseQty.toFixed()).toBe('102');
+    expect(planned.fill.grossBuyBaseQty.div(integerBuy.amountStep).isInteger()).toBe(true);
+    expect(planned.fill.netBuyBaseQty.toFixed()).toBe('100.98');
+    expect(planned.fill.soldBaseQty.toFixed()).toBe('100.98');
   });
 
   it('keeps cash debit at gross quote and inventory at net base for equal-fee venues', () => {
@@ -250,8 +280,8 @@ describe('ordinary spot seed planning with received-asset buy fees', () => {
     expect(seed.quoteBudgetDifferenceUsd.toFixed()).toBe('0.05');
     expect(seed.quoteBudgetOverrunUsd.toFixed()).toBe('0.05');
     expect(seed.quoteBudgetUnderfillUsd.toFixed()).toBe('0');
-    expect(seed.minimumSellableBaseQty.toFixed()).toBe('51');
-    expect(seed.minimumGrossBaseQty.toFixed()).toBe('52');
+    expect(seed.minimumSellableBaseQty.toFixed()).toBe('50');
+    expect(seed.minimumGrossBaseQty.toFixed()).toBe('51');
     expect(seed.initialSellGrossQuoteUsd.toFixed()).toBe('5.94');
     expect(seed.initialSellNetQuoteUsd.toFixed()).toBe('5.8806');
     expect(seed.partial).toBe(false);
@@ -266,15 +296,64 @@ describe('ordinary spot seed planning with received-asset buy fees', () => {
       buyFeeBps: new Decimal(100),
       sellFeeBps: new Decimal(100),
       availableCashUsd: new Decimal(10),
-      targetQuoteBudgetUsd: new Decimal('4.99'),
+      targetQuoteBudgetUsd: new Decimal('3.99'),
     });
 
     expect(planned.ok).toBe(false);
     if (planned.ok) return;
     expect(planned.reason).toBe('target_budget_below_minimum_legal_inventory');
-    expect(planned.minimumSellableBaseQty?.toFixed()).toBe('4');
-    expect(planned.minimumGrossBaseQty?.toFixed()).toBe('5');
-    expect(planned.minimumBuildQuoteUsd?.toFixed()).toBe('5');
+    expect(planned.minimumSellableBaseQty?.toFixed()).toBe('3');
+    expect(planned.minimumGrossBaseQty?.toFixed()).toBe('4');
+    expect(planned.minimumBuildQuoteUsd?.toFixed()).toBe('4');
+  });
+
+  it('allows a seed sell whose gross notional reaches the venue minimum before fees', () => {
+    const planned = planOrdinarySpotSeed({
+      asks: levels([['1', '1000']]),
+      bids: levels([['1', '1000']]),
+      buyConstraint: {
+        amountStep: new Decimal('1'),
+        minAmount: new Decimal('1'),
+        minNotional: new Decimal('3'),
+      },
+      sellConstraint: {
+        amountStep: new Decimal('1'),
+        minAmount: new Decimal('1'),
+        minNotional: new Decimal('3'),
+      },
+      buyFeeBps: new Decimal('0'),
+      sellFeeBps: new Decimal('100'),
+      availableCashUsd: new Decimal('10'),
+      targetQuoteBudgetUsd: new Decimal('3'),
+    });
+
+    expect(planned.ok).toBe(true);
+    if (!planned.ok) return;
+    expect(planned.seed.initialSellGrossQuoteUsd.toFixed()).toBe('3');
+    expect(planned.seed.initialSellNetQuoteUsd.toFixed()).toBe('2.97');
+  });
+
+  it('rejects a seed budget that cannot submit the buy venue minimum order', () => {
+    const planned = planOrdinarySpotSeed({
+      asks: levels([['1', '1000']]),
+      bids: levels([['1', '1000']]),
+      buyConstraint: {
+        amountStep: new Decimal('0.001'),
+        minAmount: new Decimal('10'),
+        minNotional: new Decimal('10'),
+      },
+      sellConstraint: constraint,
+      buyFeeBps: new Decimal('0'),
+      sellFeeBps: new Decimal('0'),
+      availableCashUsd: new Decimal('20'),
+      targetQuoteBudgetUsd: new Decimal('1'),
+    });
+
+    expect(planned.ok).toBe(false);
+    if (planned.ok) return;
+    expect(planned.reason).toBe('target_budget_below_minimum_legal_inventory');
+    expect(planned.minimumGrossBaseQty?.toFixed()).toBe('10');
+    expect(planned.minimumBuildQuoteUsd?.toFixed()).toBe('10');
   });
 
   it('builds a partial but sellable seed when real depth cannot absorb the full budget', () => {
@@ -306,6 +385,63 @@ describe('ordinary spot seed planning with received-asset buy fees', () => {
 });
 
 describe('ordinary spot fee-currency verification', () => {
+  it('requires structured portable evidence before historical assumptions become strict eligible', () => {
+    const verification = verifyOrdinarySpotReceivedAssetFeeModel({
+      venues: ['gateio', 'bitget'],
+      feesBps: { gateio: new Decimal('2.97'), bitget: new Decimal('2') },
+    });
+    expect(verification.verified).toBe(true);
+    expect(verification.strictEligible).toBe(false);
+    expect(verification.reasons).toContain('portable_fee_currency_evidence_unavailable');
+
+    const root = mkdtempSync(join(tmpdir(), 'spot-fee-evidence-'));
+    try {
+      const evidencePath = join(root, 'report.json');
+      writeFileSync(evidencePath, JSON.stringify({ orders: [] }));
+      expect(
+        verifyOrdinarySpotReceivedAssetFeeModel({
+          venues: ['gateio', 'bitget'],
+          feesBps: { gateio: new Decimal('2.97'), bitget: new Decimal('2') },
+          evidencePath,
+        }).strictEligible,
+      ).toBe(false);
+
+      const venues = Object.fromEntries(
+        [
+          ['gateio', '2.97', 57, 49],
+          ['bitget', '2', 28, 17],
+        ].map(([venueId, feeBps, buyOrders, sellOrders]) => [
+          venueId,
+          {
+            takerBps: feeBps,
+            orders: Number(buyOrders) + Number(sellOrders),
+            buyOrders,
+            sellOrders,
+            buyFeeCurrency: 'base',
+            sellFeeCurrency: 'quote',
+            exclusions: ['coupon', 'platform_token', 'point_card', 'account_rebate'],
+          },
+        ]),
+      );
+      const evidenceBody = { schemaVersion: 1, product: 'ordinary_spot', venues };
+      writeFileSync(
+        evidencePath,
+        JSON.stringify({
+          ...evidenceBody,
+          evidenceSha256: createHash('sha256').update(JSON.stringify(evidenceBody)).digest('hex'),
+        }),
+      );
+      const verified = verifyOrdinarySpotReceivedAssetFeeModel({
+        venues: ['gateio', 'bitget'],
+        feesBps: { gateio: new Decimal('2.97'), bitget: new Decimal('2') },
+        evidencePath,
+      });
+      expect(verified.strictEligible).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('verifies non-zero ordinary spot fees from evidence rather than fee waivers', () => {
     const verified = verifyOrdinarySpotReceivedAssetFeeModel({
       venues: ['gateio', 'bitget'],
@@ -329,6 +465,22 @@ describe('ordinary spot fee-currency verification', () => {
     expect(zeroFeeUnknown.verified).toBe(false);
     expect(zeroFeeUnknown.reasons).toContain(
       'ordinary_spot_fee_currency_evidence_missing:unknown_venue',
+    );
+  });
+
+  it('treats a known-venue zero fee as a diagnostic assumption, not strict evidence', () => {
+    const zeroFee = verifyOrdinarySpotReceivedAssetFeeModel({
+      venues: ['gateio', 'bitget'],
+      feesBps: { gateio: new Decimal('0'), bitget: new Decimal('0') },
+    });
+
+    expect(zeroFee.verified).toBe(true);
+    expect(zeroFee.strictEligible).toBe(false);
+    expect(zeroFee.reasons).toEqual(
+      expect.arrayContaining([
+        'hypothetical_zero_fee_not_strict_eligible:gateio',
+        'hypothetical_zero_fee_not_strict_eligible:bitget',
+      ]),
     );
   });
 

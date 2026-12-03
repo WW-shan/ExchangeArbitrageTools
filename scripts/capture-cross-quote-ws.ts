@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { mkdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, resolve } from 'node:path';

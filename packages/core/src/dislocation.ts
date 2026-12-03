@@ -299,9 +299,7 @@ export class RollingMedian {
     const sorted = fresh.map((row) => row.price).sort((a, b) => a.comparedTo(b));
     const middle = Math.floor(sorted.length / 2);
     const median =
-      sorted.length % 2 === 1
-        ? sorted[middle]!
-        : sorted[middle - 1]!.plus(sorted[middle]!).div(2);
+      sorted.length % 2 === 1 ? sorted[middle]! : sorted[middle - 1]!.plus(sorted[middle]!).div(2);
     return {
       median,
       samples: fresh.length,
@@ -313,5 +311,3 @@ export class RollingMedian {
     return this.#values.length;
   }
 }
-
-

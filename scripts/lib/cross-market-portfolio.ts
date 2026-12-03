@@ -46,6 +46,7 @@ export interface CrossMarketPortfolioInput {
   latencyMs?: number;
   feesBps: Readonly<Record<string, Decimal>>;
   feeCurrencyPolicy?: SpotFeeCurrencyPolicy;
+  feeEvidencePath?: string;
   initialUsdtByVenue: Readonly<Record<string, Decimal>>;
   initialBaseByVenueSymbol: Readonly<Record<string, Readonly<Record<string, Decimal>>>>;
   initialBaseBudgetUsd?: Decimal;
@@ -1060,6 +1061,23 @@ function eventGroups(
   return groups;
 }
 
+function unconsumedLevels(input: {
+  ledger: ReadonlyMap<string, Decimal>;
+  venueId: string;
+  symbol: string;
+  side: BookSide;
+  levels: readonly BookLevel[];
+}): BookLevel[] {
+  return input.levels
+    .map((level) => {
+      const consumed =
+        input.ledger.get(sideLevelKey(input.venueId, input.symbol, input.side, level.price)) ??
+        new Decimal(0);
+      return { ...level, amount: Decimal.max(level.amount.minus(consumed), new Decimal(0)) };
+    })
+    .filter((level) => level.amount.gt(0));
+}
+
 function liquidatePortfolio(input: {
   endAt: number;
   venues: readonly string[];
@@ -1067,6 +1085,7 @@ function liquidatePortfolio(input: {
   markets: ReadonlyMap<string, PreparedMarket>;
   latest: ReadonlyMap<string, PreparedBook>;
   states: Map<string, MutableVenueState>;
+  sideConsumption: ReadonlyMap<string, Decimal>;
   maxBookAgeMs: number;
 }): {
   rows: CrossMarketLiquidationRow[];
@@ -1146,7 +1165,13 @@ function liquidatePortfolio(input: {
       const terminal = liquidateTakerTerminalInventory({
         cashUsd: state.cashUsd,
         baseQty: before,
-        bids: book.bids,
+        bids: unconsumedLevels({
+          ledger: input.sideConsumption,
+          venueId,
+          symbol,
+          side: 'bids',
+          levels: book.bids,
+        }),
         constraint: market.constraint,
         feeBps: market.feeBps,
       });
@@ -1472,6 +1497,7 @@ function runSplit(input: {
     markets: input.markets,
     latest: finalLatest,
     states,
+    sideConsumption,
     maxBookAgeMs: input.config.maxBookAgeMs,
   });
   for (const reason of liquidation.unknown) if (!unknown.includes(reason)) unknown.push(reason);
@@ -1767,8 +1793,9 @@ export function runCrossMarketPortfolioReplay(
     venues,
     feesBps,
     feeCurrencyPolicy,
+    ...(input.feeEvidencePath === undefined ? {} : { evidencePath: input.feeEvidencePath }),
   });
-  const feeCurrencyVerified = feeVerification.verified;
+  const feeCurrencyVerified = feeVerification.strictEligible;
   const markets = buildPreparedMarkets(input.markets, venues, symbols, feesBps);
   const books = prepareBooks(input.books, markets);
   const booksByKey = buildBooksByKey(books, venues, symbols);
@@ -1844,6 +1871,7 @@ export function runCrossMarketPortfolioReplay(
       venues,
       feesBps,
       feeCurrencyPolicy,
+      ...(input.feeEvidencePath === undefined ? {} : { evidencePath: input.feeEvidencePath }),
     }),
     unknown,
   };

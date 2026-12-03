@@ -151,6 +151,21 @@ describe('taker replay audit', () => {
     expect(result.reasons).toContain('residual_liquidation_rounding');
   });
 
+  it('rejects a terminal sale that exceeds the unconsumed bid depth', () => {
+    const result = liquidateTakerTerminalInventory({
+      cashUsd: new Decimal('5'),
+      baseQty: new Decimal('2'),
+      bids: [{ price: new Decimal('1.1'), amount: new Decimal('1') }],
+      constraint: constraint('0.001', '0.001', '0'),
+      feeBps: new Decimal('0'),
+    });
+
+    expect(result.complete).toBe(false);
+    expect(result.soldBaseQty.toFixed()).toBe('1');
+    expect(result.residualBaseQty.toFixed()).toBe('1');
+    expect(result.reasons).toContain('insufficient_end_depth');
+  });
+
   it('conserves cash and base through a valid full terminal liquidation', () => {
     const cashBefore = new Decimal('10');
     const baseBefore = new Decimal('2');

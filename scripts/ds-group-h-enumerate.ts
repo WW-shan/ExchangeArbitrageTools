@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import { legacyGroupHStrictReasons } from './ds-group-h-replay.js';
 
 type Json = Record<string, any>;
 
@@ -43,12 +44,7 @@ const REPLAY = resolve('scripts/ds-group-h-replay.ts');
 const MAIN_REPLAY = resolve('scripts/replay-taker-inventory.ts');
 const TSX_CLI = resolve('node_modules/tsx/dist/cli.mjs');
 
-const MARKETS: readonly MarketConfig[] = [
-  'AEON',
-  'IR',
-  'KAT',
-  'KNC',
-].map((base) => ({
+const MARKETS: readonly MarketConfig[] = ['AEON', 'IR', 'KAT', 'KNC'].map((base) => ({
   base,
   symbol: `${base}/USDT`,
   sourceDb: SOURCE_DB,
@@ -289,9 +285,7 @@ function splitSummary(split: Json | null, name: 'train' | 'test' | 'continuous')
     actualNetMinBps: actualNetValues.length > 0 ? Math.min(...actualNetValues) : null,
     strategyPnlUsd: finiteNumber(split.liquidation?.strategyPnlUsd),
     buyHoldLiquidationPnlUsd: finiteNumber(split.buyHold?.liquidationPnlUsd),
-    strategyVsBuyHoldLiquidationPnlUsd: finiteNumber(
-      split.strategyVsBuyHoldLiquidationPnlUsd,
-    ),
+    strategyVsBuyHoldLiquidationPnlUsd: finiteNumber(split.strategyVsBuyHoldLiquidationPnlUsd),
     liquidationComplete: split.liquidation?.complete === true,
     buyHoldComplete: split.buyHold?.complete === true,
     feesUsd: finiteNumber(split.liquidation?.totalFeesUsd),
@@ -318,7 +312,7 @@ function nonNegativeBalances(split: Json | null): boolean {
 }
 
 function strictReasons(run: RunRecord): string[] {
-  const reasons = new Set<string>();
+  const reasons = new Set<string>(legacyGroupHStrictReasons(run.payload ?? {}));
   if (run.error) reasons.add('REPLAY_ERROR');
   if (!run.train || !run.test || !run.continuous) reasons.add('RESULT_MISSING');
   if (!run.train || !run.test) return [...reasons];
@@ -326,7 +320,8 @@ function strictReasons(run: RunRecord): string[] {
   const test = splitSummary(run.test, 'test');
   const continuous = splitSummary(run.continuous, 'continuous');
   if (train.unknown.length > 0 || test.unknown.length > 0) reasons.add('UNKNOWN_PRESENT');
-  if (!train.liquidationComplete || !test.liquidationComplete) reasons.add('LIQUIDATION_INCOMPLETE');
+  if (!train.liquidationComplete || !test.liquidationComplete)
+    reasons.add('LIQUIDATION_INCOMPLETE');
   if (!nonNegativeBalances(run.train) || !nonNegativeBalances(run.test)) {
     reasons.add('NEGATIVE_BALANCE');
   }
@@ -545,7 +540,7 @@ async function main(): Promise<void> {
         selected: selectedSummary,
       },
       strictVerdict: {
-        status: strictPositive ? 'STRICT_POSITIVE_CANDIDATE' : 'FAIL',
+        status: 'DIAGNOSTIC_ONLY',
         strictPositive,
         reasons,
       },
@@ -559,7 +554,7 @@ async function main(): Promise<void> {
     simulationOnly: true,
     invalidatedPriorOutputs: true,
     invalidationReason:
-      'Prior files were produced by a replay copy that predated group I actual-fill net and content-fingerprint dedupe; they are not evidence.',
+      'DS-H uses a superseded quote-fee ledger and unbound terminal book depth; its reports are diagnostic-only. Use replay-taker-inventory with portable asset/fee evidence for strict research.',
     objective: 'Find strict out-of-sample positive inventory-aware taker candidates',
     sourceDb: SOURCE_DB,
     outputDir: OUT_DIR,
@@ -575,6 +570,7 @@ async function main(): Promise<void> {
       minNetBps: MIN_NET_BPS,
       feesBps: { gateio: 2.97, bitget: 2 },
       feeRegime: 'ACCOUNT_FEE_ASSUMPTION_NOT_FRESH_PRIVATE_PROOF',
+      strictEligibility: 'SUPERSEDED_DIAGNOSTIC_ONLY',
       exactTakerWalk: true,
       actualFillNetThresholdEnforced: true,
       executionBookContentFingerprintDedupe: true,
@@ -582,7 +578,7 @@ async function main(): Promise<void> {
       executionBookSideReuse: 'FORBIDDEN',
       nonNegativeCashAndInventory: true,
       unknownPolicy: 'KEEP_UNKNOWN_AND_FAIL',
-      terminalLiquidation: 'walk final bids with taker fees',
+      terminalLiquidation: 'LEGACY_UNBOUND_FINAL_BIDS_NOT_STRICT',
       buyHoldBenchmark: 'same initial inventory and terminal liquidation',
       trainingSelection: 'MAX_TRAIN_LIQUIDATION_PNL_ONLY',
       frozenTest: true,
@@ -612,7 +608,7 @@ async function main(): Promise<void> {
       runsWithReplayError: runs.filter((run) => run.error !== null).length,
       marketsWithSelectedTrainingRun: selectedCount,
       strictPositiveMarkets: strictPositiveCount,
-      verdict: strictPositiveCount > 0 ? 'STRICT_POSITIVE_FOUND' : 'NO_STRICT_POSITIVE_RETURN',
+      verdict: 'NO_STRICT_POSITIVE_RETURN',
     },
     coins,
   };
@@ -633,8 +629,7 @@ async function main(): Promise<void> {
               testTrades: selected.test?.trades ?? null,
               testPnlUsd: selected.test?.strategyPnlUsd ?? null,
               testBuyHoldUsd: selected.test?.buyHoldLiquidationPnlUsd ?? null,
-              testVsBuyHoldUsd:
-                selected.test?.strategyVsBuyHoldLiquidationPnlUsd ?? null,
+              testVsBuyHoldUsd: selected.test?.strategyVsBuyHoldLiquidationPnlUsd ?? null,
               unknown: selected.test?.unknown ?? [],
             }
           : null,

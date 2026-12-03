@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { Decimal } from '@arb/core';
+import { inspectReplayAssetIdentity } from './lib/replay-asset-identity.js';
 
 export type Json = Record<string, any>;
 export type RunMode = 'DIAGNOSTIC' | 'FINAL';
@@ -74,7 +75,11 @@ const ENGINE_SOURCES = [
   resolve('scripts/lib/taker-replay-audit.ts'),
   resolve('scripts/lib/taker-fill-budget.ts'),
   resolve('scripts/lib/tick-backtest.ts'),
+  resolve('scripts/lib/spot-fee-model.ts'),
+  resolve('scripts/lib/replay-asset-identity.ts'),
+  resolve('packages/core/src/asset-identity.ts'),
   resolve('packages/core/src/market-units.ts'),
+  resolve('packages/core/src/precision.ts'),
   resolve('packages/core/src/money.ts'),
   resolve('packages/core/src/types.ts'),
 ] as const;
@@ -176,11 +181,15 @@ export function computeExecutionFingerprint(input: {
   maxBookAgeMs: number;
   depth: number;
   metadataSha256: string;
+  feeEvidenceSha256: string | null;
+  booksSha256: string;
+  tradesSha256: string;
+  feeCurrencyPolicy: string;
   engineSha256: string;
 }): string {
   return sha256(
     JSON.stringify({
-      schemaVersion: 2,
+      schemaVersion: 4,
       symbol: input.symbol.trim().toUpperCase(),
       venues: [...new Set(input.venues.map((venue) => venue.trim().toLowerCase()))].sort(),
       fees: canonicalFeeIdentity(input.fees),
@@ -190,6 +199,10 @@ export function computeExecutionFingerprint(input: {
       maxBookAgeMs: input.maxBookAgeMs,
       depth: input.depth,
       metadataSha256: input.metadataSha256,
+      feeEvidenceSha256: input.feeEvidenceSha256,
+      booksSha256: input.booksSha256,
+      tradesSha256: input.tradesSha256,
+      feeCurrencyPolicy: input.feeCurrencyPolicy,
       engineSha256: input.engineSha256,
     }),
   );
@@ -422,6 +435,7 @@ export function evaluateVerdict(input: {
   selected: boolean;
   replayError: string | null;
   feeCurrencyVerified: boolean;
+  assetIdentityVerified: boolean;
   train: Json | null;
   test: Json | null;
   continuous: Json | null;
@@ -474,6 +488,7 @@ export function evaluateVerdict(input: {
   if (train.unknown.length || test.unknown.length) reasons.add('UNKNOWN_PRESENT');
   if (continuous.unknown.length) reasons.add('CONTINUOUS_UNKNOWN_PRESENT');
   if (!input.feeCurrencyVerified) reasons.add('FEE_CURRENCY_UNVERIFIED');
+  if (!input.assetIdentityVerified) reasons.add('ASSET_IDENTITY_UNVERIFIED');
   if (!trainPnlPositive) reasons.add('TRAIN_PNL_NOT_POSITIVE');
   if (!trainBeatsBuyHold) reasons.add('TRAIN_DOES_NOT_BEAT_BUY_HOLD');
   if (!testPnlPositive) reasons.add('TEST_PNL_NOT_POSITIVE');
@@ -510,6 +525,7 @@ export function evaluateVerdict(input: {
     continuousBidirectional,
     unknownFree,
     feeCurrencyVerified: input.feeCurrencyVerified,
+    assetIdentityVerified: input.assetIdentityVerified,
     nonNegative,
     trainBuyHoldComplete,
     testBuyHoldComplete,
@@ -542,6 +558,7 @@ export function evaluateVerdict(input: {
   const unknownFailure =
     !unknownFree ||
     !input.feeCurrencyVerified ||
+    !input.assetIdentityVerified ||
     !trainBuyHoldComplete ||
     !testBuyHoldComplete ||
     !continuousBuyHoldComplete ||
@@ -561,6 +578,7 @@ export function evaluateVerdict(input: {
     continuousBidirectional &&
     unknownFree &&
     input.feeCurrencyVerified &&
+    input.assetIdentityVerified &&
     nonNegative &&
     trainPnlPositive &&
     testPnlPositive &&
@@ -664,6 +682,31 @@ function removeSqliteFiles(path: string): void {
   }
 }
 
+export function freezeSqliteSnapshot(
+  sourcePath: string,
+  destinationPath: string,
+): {
+  path: string;
+  sha256: string;
+} {
+  if (!existsSync(sourcePath)) throw new Error(`snapshot source missing: ${sourcePath}`);
+  mkdirSync(resolve(destinationPath, '..'), { recursive: true });
+  const temporary = `${destinationPath}.${process.pid}.${Date.now()}.tmp`;
+  removeSqliteFiles(temporary);
+  const source = new DatabaseSync(sourcePath, { readOnly: true });
+  try {
+    source.exec('PRAGMA busy_timeout = 30000');
+    source.exec(`VACUUM INTO ${sqlString(temporary)}`);
+  } finally {
+    source.close();
+  }
+  const digest = sha256File(temporary);
+  const finalPath = `${destinationPath}.${digest}`;
+  if (!existsSync(finalPath)) renameSync(temporary, finalPath);
+  else removeSqliteFiles(temporary);
+  return { path: finalPath, sha256: digest };
+}
+
 function prepareMarketDatabase(input: {
   destPath: string;
   wsDbPath: string;
@@ -725,6 +768,39 @@ interface RunResult {
   stderr: string;
 }
 
+export function decideTestRecordHistoryAction(
+  history: readonly TestRecord[],
+  request: TestRecordRequest,
+): TestRecordAction {
+  for (const previous of history) {
+    if (previous.ok === false) continue;
+    const sameWindow =
+      previous.mode === request.mode &&
+      previous.snapshotStartAt === request.snapshotStartAt &&
+      previous.snapshotEndAt === request.snapshotEndAt &&
+      previous.testStartAt === request.testStartAt &&
+      previous.testEndAt === request.testEndAt &&
+      numberValue(previous.clipUsd) === numberValue(request.clipUsd) &&
+      numberValue(previous.minNetBps) === numberValue(request.minNetBps);
+    if (sameWindow) {
+      if (
+        typeof previous.executionFingerprint !== 'string' ||
+        previous.executionFingerprint.trim() === ''
+      ) {
+        return { action: 'reject', reason: 'TEST_RECORD_INCOMPATIBLE' };
+      }
+      if (previous.executionFingerprint !== request.executionFingerprint) {
+        return { action: 'reject', reason: 'TEST_EXECUTION_FINGERPRINT_MISMATCH' };
+      }
+      return { action: 'reuse' };
+    }
+    if (previous.testStartAt <= request.testEndAt && request.testStartAt <= previous.testEndAt) {
+      return { action: 'reject', reason: 'TEST_WINDOW_ALREADY_EVALUATED' };
+    }
+  }
+  return { action: 'run' };
+}
+
 function runProcess(command: string, args: readonly string[]): Promise<RunResult> {
   return new Promise((resolvePromise) => {
     const child = spawn(command, [...args], {
@@ -751,6 +827,7 @@ function replayArgs(input: {
   dbPath: string;
   market: MarketConfig;
   metadataPath: string;
+  feeEvidencePath: string | null;
   fees: string;
   latencyMs: number;
   maxBookAgeMs: number;
@@ -798,6 +875,7 @@ function replayArgs(input: {
     String(input.depth),
     '--market-metadata',
     input.metadataPath,
+    ...(input.feeEvidencePath === null ? [] : ['--fee-evidence', input.feeEvidencePath]),
     '--out',
     input.outPath,
   ];
@@ -863,16 +941,39 @@ async function workerMain(args: readonly string[]): Promise<Json> {
   );
   const runMode = option(args, '--run-mode', 'DIAGNOSTIC')!.toUpperCase() as RunMode;
   const market: MarketConfig = { base, quote: symbol.split('/')[1] ?? 'USDT', symbol, venues };
+  const workerRunId = requiredOption(args, '--worker-run-id');
+  const booksSnapshotSha256 = requiredOption(args, '--books-sha256');
+  const tradesSnapshotSha256 = requiredOption(args, '--trades-sha256');
+  const feeCurrencyPolicy = option(args, '--fee-currency-policy', 'received_asset')!;
+  const feeEvidencePathRaw = option(args, '--fee-evidence', '');
+  const feeEvidencePath = feeEvidencePathRaw ? resolve(feeEvidencePathRaw) : null;
+  if (
+    sha256File(dbPath) !== booksSnapshotSha256 ||
+    sha256File(tradesDbPath) !== tradesSnapshotSha256
+  ) {
+    throw new Error('worker input snapshot hash mismatch');
+  }
   if (market.quote !== 'USDT') throw new Error(`only USDT-quoted markets are supported: ${symbol}`);
   const coinDir = resolve(outDir, 'coins', coinSlug(base));
   const workDir = resolve(coinDir, 'work');
   mkdirSync(coinDir, { recursive: true });
   const keepWork = args.includes('--keep-work');
   const finish = (result: Json): Json => {
-    writeJson(resolve(coinDir, 'summary.json'), result);
+    const summary = {
+      workerRunId,
+      base,
+      symbol,
+      window: {
+        snapshotStartAt,
+        snapshotEndAt,
+      },
+      ...result,
+    };
+    writeJson(resolve(coinDir, 'summary.json'), summary);
     if (!keepWork) rmSync(workDir, { recursive: true, force: true });
-    return result;
+    return summary;
   };
+  const assetIdentity = inspectReplayAssetIdentity(readJson(metadataPath), venues, symbol);
   const fixedWindow = computeFixedReplayWindow(snapshotStartAt, snapshotEndAt, trainFraction);
   const cutoffAt = fixedWindow.cutoffAt;
   const window = coinWindow(dbPath, market, snapshotStartAt, snapshotEndAt);
@@ -927,6 +1028,7 @@ async function workerMain(args: readonly string[]): Promise<Json> {
         dbPath: trainDb.path,
         market,
         metadataPath,
+        feeEvidencePath,
         fees,
         latencyMs,
         maxBookAgeMs,
@@ -1023,6 +1125,7 @@ async function workerMain(args: readonly string[]): Promise<Json> {
         trainTickRows: trainWindow.tickRows,
       },
       selection: selectionSummary,
+      assetIdentity,
       frozenTest: null,
     });
   }
@@ -1039,6 +1142,10 @@ async function workerMain(args: readonly string[]): Promise<Json> {
     maxBookAgeMs,
     depth,
     metadataSha256: sha256File(metadataPath),
+    feeEvidenceSha256: feeEvidencePath === null ? null : sha256File(feeEvidencePath),
+    booksSha256: booksSnapshotSha256,
+    tradesSha256: tradesSnapshotSha256,
+    feeCurrencyPolicy,
     engineSha256: replayEngineSha256(),
   });
   const request = {
@@ -1053,10 +1160,22 @@ async function workerMain(args: readonly string[]): Promise<Json> {
     minNetBps: selected.minNetBps,
     executionFingerprint,
   };
-  const previous = existsSync(testRecordPath)
-    ? (readJson(testRecordPath) as unknown as TestRecord)
-    : undefined;
-  const action = decideTestRecordAction(previous, request);
+  const manifestPath = resolve(outDir, 'frozen-tests.json');
+  const history = existsSync(manifestPath) ? readJson(manifestPath) : { records: [] };
+  const historicalRecords = Array.isArray(history.records)
+    ? (history.records as TestRecord[]).filter((record) => record.base === base)
+    : [];
+  const previous = historicalRecords.find(
+    (record) =>
+      record.mode === request.mode &&
+      record.snapshotStartAt === request.snapshotStartAt &&
+      record.snapshotEndAt === request.snapshotEndAt &&
+      record.testStartAt === request.testStartAt &&
+      record.testEndAt === request.testEndAt &&
+      numberValue(record.clipUsd) === numberValue(request.clipUsd) &&
+      numberValue(record.minNetBps) === numberValue(request.minNetBps),
+  );
+  const action = decideTestRecordHistoryAction(historicalRecords, request);
   if (action.action === 'reject') {
     return finish({
       base,
@@ -1065,12 +1184,25 @@ async function workerMain(args: readonly string[]): Promise<Json> {
       strictPositive: false,
       reasons: [action.reason],
       selection: selectionSummary,
+      assetIdentity,
       frozenTest: null,
     });
   }
   let payload: Json | null = null;
   let reused = false;
   let completedTestRecord: TestRecord | null = null;
+  if (action.action === 'reuse' && !existsSync(frozenTestPath)) {
+    return finish({
+      base,
+      symbol,
+      status: 'UNKNOWN',
+      strictPositive: false,
+      reasons: ['FROZEN_TEST_PAYLOAD_MISSING'],
+      selection: selectionSummary,
+      assetIdentity,
+      frozenTest: null,
+    });
+  }
   if (action.action === 'reuse' && existsSync(frozenTestPath)) {
     const frozenPayloadSha256 = sha256File(frozenTestPath);
     if (previous?.frozenPayloadSha256 !== frozenPayloadSha256) {
@@ -1092,6 +1224,7 @@ async function workerMain(args: readonly string[]): Promise<Json> {
       dbPath: fullDb.path,
       market,
       metadataPath,
+      feeEvidencePath,
       fees,
       latencyMs,
       maxBookAgeMs,
@@ -1138,7 +1271,8 @@ async function workerMain(args: readonly string[]): Promise<Json> {
     mode: runMode,
     selected: true,
     replayError: null,
-    feeCurrencyVerified: payload.feeModel?.verified === true,
+    feeCurrencyVerified: payload.feeModel?.strictEligible === true,
+    assetIdentityVerified: assetIdentity.verified,
     train,
     test,
     continuous,
@@ -1146,12 +1280,11 @@ async function workerMain(args: readonly string[]): Promise<Json> {
   const curvePath = resolve(coinDir, 'continuous-curve.csv');
   writeCurveCsv(continuous, curvePath);
   const summary = {
-    base,
-    symbol,
     status: verdict.status,
     strictPositive: verdict.strictPositive,
     reasons: verdict.reasons,
     checks: verdict.checks,
+    assetIdentity,
     window: {
       snapshotStartAt,
       snapshotEndAt,
@@ -1224,12 +1357,21 @@ async function masterMain(args: readonly string[]): Promise<void> {
   const clips = list(option(args, '--clips', DEFAULT_CLIPS.join(','))!);
   const minNetBps = list(option(args, '--min-net-bps', DEFAULT_MIN_NET_BPS.join(','))!);
   const parallel = numberArg(option(args, '--parallel', '6')!, '--parallel', 1);
+  const feeCurrencyPolicy = option(args, '--fee-currency-policy', 'received_asset')!;
+  const feeEvidencePathRaw = option(args, '--fee-evidence', '');
+  const feeEvidencePath = feeEvidencePathRaw ? resolve(feeEvidencePathRaw) : null;
   const requestedMode = parseMode(option(args, '--mode', 'auto'));
   if (!existsSync(dbPath)) throw new Error(`database missing: ${dbPath}`);
   if (!existsSync(tradesDbPath)) throw new Error(`trades database missing: ${tradesDbPath}`);
   if (!existsSync(metadataPath)) throw new Error(`metadata missing: ${metadataPath}`);
   if (!existsSync(TSX_CLI)) throw new Error(`tsx CLI missing: ${TSX_CLI}`);
-  const range = snapshotRange(dbPath, venues);
+  const snapshotDir = resolve(option(args, '--snapshot-dir', resolve(outDir, '.snapshots'))!);
+  const books = freezeSqliteSnapshot(dbPath, resolve(snapshotDir, 'books.sqlite'));
+  const trades = freezeSqliteSnapshot(tradesDbPath, resolve(snapshotDir, 'trades.sqlite'));
+  const workerRunId = createHash('sha256')
+    .update(`${process.pid}:${Date.now()}:${Math.random()}`)
+    .digest('hex');
+  const range = snapshotRange(books.path, venues);
   const snapshotStartAt =
     option(args, '--snapshot-start') !== undefined
       ? Math.trunc(numberArg(option(args, '--snapshot-start')!, '--snapshot-start'))
@@ -1239,12 +1381,12 @@ async function masterMain(args: readonly string[]): Promise<void> {
       ? Math.trunc(numberArg(option(args, '--snapshot-end')!, '--snapshot-end'))
       : range.lastAt;
   if (snapshotStartAt >= snapshotEndAt) throw new Error('snapshot start must be before end');
-  const markets = discoverMarkets(dbPath, venues, symbols);
+  const markets = discoverMarkets(books.path, venues, symbols);
   if (markets.length === 0) throw new Error('no shared markets found');
   const fixedWindow = computeFixedReplayWindow(snapshotStartAt, snapshotEndAt, trainFraction);
   const windows = markets.map((market) => {
-    const window = coinWindow(dbPath, market, snapshotStartAt, snapshotEndAt);
-    const trainWindow = coinWindow(dbPath, market, snapshotStartAt, fixedWindow.cutoffAt);
+    const window = coinWindow(books.path, market, snapshotStartAt, snapshotEndAt);
+    const trainWindow = coinWindow(books.path, market, snapshotStartAt, fixedWindow.cutoffAt);
     return {
       market,
       ...window,
@@ -1290,9 +1432,9 @@ async function masterMain(args: readonly string[]): Promise<void> {
         '--symbol',
         market.symbol,
         '--db',
-        dbPath,
+        books.path,
         '--trades-db',
-        tradesDbPath,
+        trades.path,
         '--out',
         outDir,
         '--market-metadata',
@@ -1323,14 +1465,31 @@ async function masterMain(args: readonly string[]): Promise<void> {
         String(snapshotEndAt),
         '--run-mode',
         effectiveMode,
+        '--worker-run-id',
+        workerRunId,
+        '--books-sha256',
+        books.sha256,
+        '--trades-sha256',
+        trades.sha256,
+        '--fee-currency-policy',
+        'received_asset',
+        ...(feeEvidencePath === null ? [] : ['--fee-evidence', feeEvidencePath]),
         ...(args.includes('--keep-work') ? ['--keep-work'] : []),
       ];
       const result = await runProcess(process.execPath, [TSX_CLI, ...childArgs]);
       const summaryPath = resolve(outDir, 'coins', coinSlug(market.base), 'summary.json');
-      if (existsSync(summaryPath)) {
+      if (result.ok && existsSync(summaryPath)) {
         try {
-          results.set(market.base, readJson(summaryPath));
-          continue;
+          const summary = readJson(summaryPath);
+          if (
+            summary.workerRunId === workerRunId &&
+            summary.base === market.base &&
+            summary.window?.snapshotStartAt === snapshotStartAt &&
+            summary.window?.snapshotEndAt === snapshotEndAt
+          ) {
+            results.set(market.base, summary);
+            continue;
+          }
         } catch {
           // fall through
         }
@@ -1365,12 +1524,21 @@ async function masterMain(args: readonly string[]): Promise<void> {
     simulationOnly: true,
     mode: effectiveMode,
     source: {
-      db: dbPath,
-      tradesDb: tradesDbPath,
+      db: books.path,
+      tradesDb: trades.path,
+      originalDb: dbPath,
+      originalTradesDb: tradesDbPath,
+      booksSha256: books.sha256,
+      tradesSha256: trades.sha256,
+      snapshotPolicy: 'single_sqlite_vacuum_into_before_any_market_query',
+      feeCurrencyPolicy,
       marketMetadata: metadataPath,
+      feeEvidencePath,
+      feeEvidenceSha256: feeEvidencePath === null ? null : sha256File(feeEvidencePath),
       mainReplay: MAIN_REPLAY,
       mainReplaySha256: createHash('sha256').update(readFileSync(MAIN_REPLAY)).digest('hex'),
       engineSha256: replayEngineSha256(),
+      executionFingerprintSchemaVersion: 4,
     },
     snapshot: {
       startAt: snapshotStartAt,
@@ -1506,25 +1674,22 @@ async function masterMain(args: readonly string[]): Promise<void> {
   );
   const manifestPath = resolve(outDir, 'frozen-tests.json');
   const prior = existsSync(manifestPath) ? readJson(manifestPath) : { version: 1, records: [] };
-  const records = Array.isArray(prior.records)
-    ? (prior.records as TestRecord[]).filter(
-        (record) =>
-          typeof record.executionFingerprint === 'string' &&
-          record.executionFingerprint.trim() !== '' &&
-          typeof record.frozenPayloadSha256 === 'string',
-      )
-    : [];
+  const records = Array.isArray(prior.records) ? (prior.records as TestRecord[]) : [];
   for (const coin of coins) {
     const record = coin.testRecord as TestRecord | null;
     if (!record || typeof record !== 'object') continue;
     const index = records.findIndex(
       (entry) =>
         entry.base === record.base &&
+        entry.snapshotStartAt === record.snapshotStartAt &&
+        entry.snapshotEndAt === record.snapshotEndAt &&
         entry.testStartAt === record.testStartAt &&
-        entry.testEndAt === record.testEndAt,
+        entry.testEndAt === record.testEndAt &&
+        entry.clipUsd === record.clipUsd &&
+        entry.minNetBps === record.minNetBps &&
+        entry.executionFingerprint === record.executionFingerprint,
     );
-    if (index >= 0) records[index] = record;
-    else records.push(record);
+    if (index < 0) records.push(record);
   }
   writeJson(manifestPath, { version: 2, updatedAt: new Date().toISOString(), records });
   for (const coin of coins)

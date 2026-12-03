@@ -37,6 +37,7 @@ import {
   verifyOrdinarySpotReceivedAssetFeeModel,
   type SpotFeeCurrencyPolicy,
 } from './lib/spot-fee-model.js';
+import { inspectReplayAssetIdentity } from './lib/replay-asset-identity.js';
 
 type SplitName = 'train' | 'test' | 'continuous';
 
@@ -400,6 +401,23 @@ function allocateBidConsumption(
   return result;
 }
 
+export function unconsumedBookLevels(input: {
+  ledger: ReadonlyMap<string, Decimal>;
+  venueId: string;
+  symbol: string;
+  side: 'asks' | 'bids';
+  levels: readonly BookLevel[];
+}): BookLevel[] {
+  return input.levels
+    .map((level) => {
+      const consumed =
+        input.ledger.get(sideLevelKey(input.venueId, input.symbol, input.side, level.price)) ??
+        new Decimal(0);
+      return { ...level, amount: Decimal.max(level.amount.minus(consumed), new Decimal(0)) };
+    })
+    .filter((level) => level.amount.gt(0));
+}
+
 function sideHasAvailableDepth(input: {
   ledger: ReadonlyMap<string, Decimal>;
   venueId: string;
@@ -458,6 +476,7 @@ function evaluateStrictReadiness(
   train: SplitResult,
   test: SplitResult,
   feeCurrencyVerified: boolean,
+  assetIdentityVerified: boolean,
 ): Record<string, unknown> {
   const trainPnl = asNumberOrNull(train.liquidation.strategyPnlUsd);
   const testPnl = asNumberOrNull(test.liquidation.strategyPnlUsd);
@@ -508,6 +527,7 @@ function evaluateStrictReadiness(
   if (!unknownFree) reasons.push('unknown_present');
   if (!nonNegativeBalances) reasons.push('negative_balance_present');
   if (!feeCurrencyVerified) reasons.push('fee_currency_unverified');
+  if (!assetIdentityVerified) reasons.push('asset_identity_unverified');
   if (!testPnlPositive) reasons.push('test_pnl_not_positive');
   if (!testBeatsBuyHold) reasons.push('test_not_better_than_buyhold_liquidation');
   const strictReady = reasons.length === 0;
@@ -524,6 +544,7 @@ function evaluateStrictReadiness(
       unknownFree,
       nonNegativeBalances,
       feeCurrencyVerified,
+      assetIdentityVerified,
       testPnlPositive,
       testBeatsBuyHold,
       trainPnlUsd: trainPnl,
@@ -1103,7 +1124,13 @@ function runSplit(input: {
     const terminal = liquidateTakerTerminalInventory({
       cashUsd: state.usdt,
       baseQty: preBase,
-      bids: finalBook.bids,
+      bids: unconsumedBookLevels({
+        ledger: sideConsumption,
+        venueId,
+        symbol: finalBook.unifiedSymbol,
+        side: 'bids',
+        levels: finalBook.bids,
+      }),
       constraint: input.constraints.get(venueId)!,
       feeBps: input.fees[venueId] ?? new Decimal(0),
     });
@@ -1504,12 +1531,14 @@ function main(): void {
   }
   const feeCurrencyPolicy: SpotFeeCurrencyPolicy = feeCurrencyPolicyRaw;
 
+  const feeEvidencePathRaw = arg('--fee-evidence', '');
+  const feeEvidencePath = feeEvidencePathRaw === '' ? undefined : resolve(feeEvidencePathRaw);
   const metadataPath = resolve(arg('--market-metadata', 'data/backtests/dislocation-markets.json'));
-  const metadata = parseMarketMetadataBundle(
-    JSON.parse(readFileSync(metadataPath, 'utf8').replace(/^\uFEFF/, '')),
-    venues,
-    [symbol],
-  );
+  const metadataDocument = JSON.parse(
+    readFileSync(metadataPath, 'utf8').replace(/^\uFEFF/, ''),
+  ) as unknown;
+  const assetIdentity = inspectReplayAssetIdentity(metadataDocument, venues, symbol);
+  const metadata = parseMarketMetadataBundle(metadataDocument, venues, [symbol]);
   const constraints = new Map<string, TakerOrderConstraint>();
   const normalizedMarkets = new Map<string, ReturnType<typeof canonicalMarketForEvaluation>>();
   const rawMarkets = new Map<string, MarketMetadata>();
@@ -1566,8 +1595,8 @@ function main(): void {
   const lastAt = allBooks[allBooks.length - 1]?.fetchedAt ?? null;
   const snapshotStartRaw = arg('--snapshot-start', '');
   const snapshotEndRaw = arg('--snapshot-end', '');
-  const snapshotStartValue = snapshotStartRaw === undefined ? firstAt : Number(snapshotStartRaw);
-  const snapshotEndValue = snapshotEndRaw === undefined ? lastAt : Number(snapshotEndRaw);
+  const snapshotStartValue = snapshotStartRaw === '' ? firstAt : Number(snapshotStartRaw);
+  const snapshotEndValue = snapshotEndRaw === '' ? lastAt : Number(snapshotEndRaw);
   const cutoffOverrideRaw = arg('--cutoff-at', '');
   if (
     typeof snapshotStartValue !== 'number' ||
@@ -1585,7 +1614,7 @@ function main(): void {
       `requested snapshot must be an ordered interval: start=${snapshotStart} end=${snapshotEnd} cutoff=${cutoffOverrideRaw} last=${lastAt}`,
     );
   const cutoffAt =
-    cutoffOverrideRaw === undefined
+    cutoffOverrideRaw === ''
       ? snapshotStart + Math.floor((snapshotEnd - snapshotStart) * trainFraction)
       : Number(cutoffOverrideRaw);
   if (!Number.isInteger(cutoffAt) || cutoffAt <= snapshotStart || cutoffAt > snapshotEnd)
@@ -1661,8 +1690,10 @@ function main(): void {
     venues,
     feesBps: fees,
     feeCurrencyPolicy,
+    ...(feeEvidencePath === undefined ? {} : { evidencePath: feeEvidencePath }),
   });
-  const feeCurrencyVerified = feeVerification.verified;
+  const assetIdentityVerified = assetIdentity.verified;
+  const feeCurrencyVerified = feeVerification.strictEligible;
   const curve = [...train.trades, ...test.trades];
   const payload = {
     generatedAt: new Date().toISOString(),
@@ -1675,10 +1706,12 @@ function main(): void {
     venues,
     symbol,
     feesBps: Object.fromEntries(venues.map((venueId) => [venueId, numberJson(fees[venueId]!)])),
+    assetIdentity,
     feeModel: buildOrdinarySpotFeeModelPayload({
       venues,
       feesBps: fees,
       feeCurrencyPolicy,
+      ...(feeEvidencePath === undefined ? {} : { evidencePath: feeEvidencePath }),
     }),
     latencyMs,
     maxBookAgeMs,
@@ -1726,7 +1759,7 @@ function main(): void {
     },
     splits: { train, test },
     continuous,
-    strict: evaluateStrictReadiness(train, test, feeCurrencyVerified),
+    strict: evaluateStrictReadiness(train, test, feeCurrencyVerified, assetIdentityVerified),
     combined: {
       note: 'train and test are independent reset runs and their PnLs are not summed; continuous is the single-inventory full-sample path',
       trainInitialNavUsd: train.initialNavUsd,

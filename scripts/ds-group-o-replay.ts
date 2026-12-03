@@ -19,7 +19,6 @@ import {
   buildSplitPreseed,
   finalizeSplit,
   loadTwoWayMarketData,
-  queueDiagnostics,
   type CandidateEligibility,
   type EligibleMarket,
   type FinalizedSplit,
@@ -417,7 +416,8 @@ function runMarket(input: {
 }): MarketRun {
   const makerBooks = input.data.books.filter((book) => book.venueId === input.meta.makerVenueId);
   const hedgeBooks = input.data.books.filter((book) => book.venueId === input.meta.hedgeVenueId);
-  if (makerBooks.length === 0 || hedgeBooks.length === 0) throw new Error(`${input.meta.base}: missing venue books`);
+  if (makerBooks.length === 0 || hedgeBooks.length === 0)
+    throw new Error(`${input.meta.base}: missing venue books`);
   const start = Math.max(makerBooks[0]!.availableAt, hedgeBooks[0]!.availableAt);
   const captureEnd = Math.min(
     makerBooks[makerBooks.length - 1]!.availableAt,

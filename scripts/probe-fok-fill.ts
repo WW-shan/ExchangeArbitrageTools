@@ -68,10 +68,7 @@ async function main(): Promise<void> {
         `(${bestBid.price.mul(bestBid.amount).toFixed(2)} USDT), ask ${bookBefore.asks[0]?.price.toString()}`,
     );
 
-    const amount = Decimal.min(
-      baseBalance.free,
-      targetUsd.div(bestBid.price),
-    );
+    const amount = Decimal.min(baseBalance.free, targetUsd.div(bestBid.price));
     const step = market.amountStep ?? new Decimal('0.01');
     const aligned = amount.div(step).floor().mul(step);
     if (!aligned.gt(0)) throw new Error('amount rounds to zero');
@@ -118,7 +115,7 @@ async function main(): Promise<void> {
     console.log(
       verdict === 'ZERO_FILL'
         ? 'A visible bid at our limit did not fill. That is a real execution barrier, ' +
-          'not just latency, and atomic submission would not have helped.'
+            'not just latency, and atomic submission would not have helped.'
         : 'FOK filled against the visible bid. Atomic submission is viable.',
     );
   } finally {

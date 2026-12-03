@@ -58,7 +58,9 @@ describe('cross-venue asset identity', () => {
     const result = matchAssetAcrossVenues({
       symbol: 'RAIN',
       left: [currency('RAIN', [{ network: 'ETH', address: '0x' + '11'.repeat(20) }])],
-      right: [currency('RAIN', [{ network: 'SOL', address: 'RainTokenAddressXXXXXXXXXXXXXXXXXXXXXX' }])],
+      right: [
+        currency('RAIN', [{ network: 'SOL', address: 'RainTokenAddressXXXXXXXXXXXXXXXXXXXXXX' }]),
+      ],
     });
     expect(result.kind).toBe('different-asset');
     expect(result.reasons).toContain('no_shared_chain_and_address');

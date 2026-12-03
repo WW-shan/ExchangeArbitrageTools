@@ -4,6 +4,7 @@ import {
   Decimal,
   marketBaseMultiplier,
   marketExchangeBase,
+  type CurrencyMetadata,
   type OrderBookSnapshot,
   type TickerSnapshot,
 } from '@arb/core';
@@ -26,6 +27,7 @@ import {
   type LongTailCandidate,
   type LongTailVenueInput,
 } from '../apps/scanner/src/universe.js';
+import { assessDiscoveryAsset } from '../apps/scanner/src/discovery-assets.js';
 
 function arg(name: string, fallback: string): string {
   const index = process.argv.indexOf(name);
@@ -111,6 +113,7 @@ function actualScenario(route: CapacityRouteAnalysis): CapacityRouteAnalysis['sc
 }
 
 const CRITICAL_FLAGS = new Set([
+  'asset_identity_unknown',
   'price_outlier',
   'stale_book',
   'invalid_book',
@@ -195,6 +198,7 @@ async function main(): Promise<void> {
   const output = resolve(arg('--out', 'data/longtail-scan.json'));
   const topCount = Math.max(1, Number(arg('--top', '20')));
   const detailCount = Math.max(0, Number(arg('--detail', '5')));
+  const allowUnknownAssets = process.argv.includes('--allow-unknown-assets');
   const takerBpsArg = arg('--taker-bps', '');
 
   const feeOverrides = mergeAccountFeeFile(config.fees, config.scanner.feeFile);
@@ -215,7 +219,9 @@ async function main(): Promise<void> {
   const adapters = new Map<string, ReturnType<typeof createCexAdapter>>();
   const marketCounts: Record<string, number> = {};
   const tickerCounts: Record<string, number> = {};
+  const currencyCounts: Record<string, number> = {};
   const loadErrors: Record<string, string> = {};
+  const currenciesByVenue = new Map<string, readonly CurrencyMetadata[]>();
   let balanceRepository: ArbitrageRepository | undefined;
   let balances: ReturnType<ArbitrageRepository['latestBalances']> = [];
   try {
@@ -239,7 +245,7 @@ async function main(): Promise<void> {
   try {
     for (const venueId of venues) {
       const runtime = createPublicRuntime(rps);
-      const adapter = createCexAdapter(venueId, runtime, { readOnly: true });
+      const adapter = createCexAdapter(venueId, runtime, { readOnly: true, timeoutMs });
       adapters.set(venueId, adapter);
       try {
         const markets = await withTimeout(adapter.loadMarkets(), timeoutMs, venueId + ' markets');
@@ -248,9 +254,23 @@ async function main(): Promise<void> {
         if (adapter.fetchTickers) {
           tickers = await withTimeout(adapter.fetchTickers(), timeoutMs, venueId + ' tickers');
         }
+        let currencies: CurrencyMetadata[] = [];
+        if (adapter.fetchCurrencies) {
+          try {
+            currencies = await withTimeout(
+              adapter.fetchCurrencies(),
+              timeoutMs,
+              venueId + ' currencies',
+            );
+            currenciesByVenue.set(venueId, currencies);
+          } catch (error) {
+            loadErrors[venueId + ':currencies'] = String(error);
+          }
+        }
         venueInputs.push({ venueId, markets: priced, tickers });
         marketCounts[venueId] = priced.length;
         tickerCounts[venueId] = tickers.length;
+        currencyCounts[venueId] = currencies.length;
       } catch (error) {
         loadErrors[venueId] = String(error);
       }
@@ -284,6 +304,7 @@ async function main(): Promise<void> {
         quotes,
         marketCounts,
         tickerCounts,
+        currencyCounts,
         loadErrors,
         minVolume: minVolume.toFixed(),
         maxVolume: maxVolume.toFixed(),
@@ -299,6 +320,12 @@ async function main(): Promise<void> {
     const settings = costSettings(config.scanner);
     const routes: CapacityRouteAnalysis[] = [];
     const routeVolumesByKey: Record<string, Record<string, string>> = {};
+    const assetIdentity = {
+      sameAsset: 0,
+      differentAsset: 0,
+      unknownRejected: 0,
+      unknownAllowed: 0,
+    };
     const analyzeCandidate = (candidate: LongTailCandidate, analysisNow: number): void => {
       const candidateBooks = new Map<string, OrderBookSnapshot>();
       for (const venue of candidate.venues) {
@@ -312,6 +339,25 @@ async function main(): Promise<void> {
           const buyBook = candidateBooks.get(buy.venueId);
           const sellBook = candidateBooks.get(sell.venueId);
           if (!buyBook || !sellBook) continue;
+          const identity = assessDiscoveryAsset({
+            symbol: candidate.base,
+            buyVenue: buy.venueId,
+            sellVenue: sell.venueId,
+            currenciesByVenue,
+          });
+          if (identity.status === 'different-asset') {
+            assetIdentity.differentAsset += 1;
+            continue;
+          }
+          if (identity.status === 'unknown') {
+            if (!allowUnknownAssets) {
+              assetIdentity.unknownRejected += 1;
+              continue;
+            }
+            assetIdentity.unknownAllowed += 1;
+          } else {
+            assetIdentity.sameAsset += 1;
+          }
           const actualBuyFee = buy.market.feeTakerBps ?? new Decimal(0);
           const actualSellFee = sell.market.feeTakerBps ?? new Decimal(0);
           const scenarios: CapacityFeeScenario[] = [
@@ -356,6 +402,9 @@ async function main(): Promise<void> {
           }
           if (buyQuoteFree?.lte(0) || sellBaseFree?.lte(0)) {
             route.flags.push('balance_zero');
+          }
+          if (identity.status === 'unknown') {
+            route.flags.push('asset_identity_unknown');
           }
           routes.push(route);
           routeVolumesByKey[routeKey(candidate.base, candidate.quote, buy.venueId, sell.venueId)] =
@@ -441,6 +490,7 @@ async function main(): Promise<void> {
         cleanRoutes: cleanRoutes.length,
         reviewRoutes: reviewRoutes.length,
         bookErrors: bookErrors.length,
+        assetIdentity,
       }),
     );
     console.log(
@@ -521,12 +571,15 @@ async function main(): Promise<void> {
         feeScenarios: scenarioBps.map((fee) => fee.toFixed()),
         balanceRows: balances.length,
         requireBalances,
+        allowUnknownAssets,
         balanceMaxAgeMs,
         depth,
       },
       marketCounts,
       tickerCounts,
+      currencyCounts,
       loadErrors,
+      assetIdentity,
       candidates: candidates.map((candidate) => ({
         base: candidate.base,
         quote: candidate.quote,

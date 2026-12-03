@@ -9,6 +9,7 @@ import {
   computeCoverageWindow,
   deriveFunnelVerdict,
   evaluateDepthProbe,
+  buildInitialStates,
   rankCoinResults,
   snapshotSqliteDatabase,
   walkRawBuyAsks,
@@ -178,9 +179,10 @@ describe('ds-l signal funnel executable depth', () => {
     });
     expect(probe.ok).toBe(true);
     expect(probe.reason).toBeNull();
-    expect(probe.baseAmount.toFixed()).toBe('0.05');
+    expect(probe.baseAmount.toFixed()).toBe('0.04998515');
     expect(probe.buyQuoteUsd.toFixed()).toBe('5');
-    expect(probe.sellQuoteUsd.toFixed()).toBe('5.1');
+    expect(probe.sellQuoteUsd.toFixed()).toBe(D('0.04998515').mul(D('102')).toFixed());
+    expect(probe.netBps!.toFixed(8)).toBe('194.93120588');
     expect(probe.netBps!.gt(D('190'))).toBe(true);
   });
 
@@ -204,6 +206,46 @@ describe('ds-l signal funnel executable depth', () => {
     const sell = walkRawSellBids([['101', '0.005']], D('0.01'));
     expect(sell.filled).toBe(false);
     expect(sell.baseAmount.toFixed()).toBe('0.005');
+  });
+});
+
+describe('ds-l received-asset seed accounting', () => {
+  it('builds net base inventory and does not charge the buy fee from cash', () => {
+    const built = buildInitialStates({
+      symbol: 'AAA/USDT',
+      venues: ['gateio'],
+      latest: new Map([
+        [
+          'gateio',
+          {
+            id: 1,
+            venueId: 'gateio',
+            exchangeSymbol: 'AAAUSDT',
+            fetchedAt: 1_000,
+            bids: [['99', '100']],
+            asks: [['100', '100']],
+            topBid: D('99'),
+            topAsk: D('100'),
+          },
+        ],
+      ]),
+      startAt: 1_000,
+      maxBookAgeMs: 1_000,
+      fees: { gateio: D('100') },
+      constraints: new Map([
+        ['gateio', { amountStep: D('0.001'), minAmount: D('0.001'), minNotional: D('0') }],
+      ]),
+      initialUsdt: D('5'),
+      initialBaseUsd: D('5'),
+      unknown: [],
+    });
+
+    expect(built.initialNavUsd.toFixed()).toBe('10');
+    expect(built.cashAfterInitialBuild.toFixed()).toBe('5');
+    expect(built.states.get('gateio')?.base.toFixed()).toBe('0.0495');
+    expect(built.venueState.gateio?.buildGrossBaseQty).toBe('0.05');
+    expect(built.venueState.gateio?.buildBuyFeeBaseQty).toBe('0.0005');
+    expect(built.venueState.gateio?.usdtUsd).toBe(5);
   });
 });
 

@@ -110,6 +110,78 @@ describe('CCXT adapter construction', () => {
     expect(verified.capabilities.fok).toBe(false);
   });
 
+  it('uses an explicit request timeout for slow public venues such as WEEX', () => {
+    const adapter = createCcxtAdapter('weex', createPublicRuntime(1), { timeoutMs: 60_000 });
+    expect((adapter as unknown as { requestTimeoutMs?: number }).requestTimeoutMs).toBe(60_000);
+    expect(() => createCcxtAdapter('weex', createPublicRuntime(1), { timeoutMs: 999 })).toThrow(
+      /timeoutMs/,
+    );
+  });
+
+  it('extracts contract identity from CCXT network raw info', async () => {
+    const gatePrototype = (ccxt.gate as unknown as { prototype: Record<string, unknown> })
+      .prototype;
+    const bitgetPrototype = (ccxt.bitget as unknown as { prototype: Record<string, unknown> })
+      .prototype;
+    const weexPrototype = (ccxt.weex as unknown as { prototype: Record<string, unknown> })
+      .prototype;
+    const originalGate = gatePrototype.fetchCurrencies;
+    const originalBitget = bitgetPrototype.fetchCurrencies;
+    const originalWeex = weexPrototype.fetchCurrencies;
+    gatePrototype.fetchCurrencies = async () => ({
+      RAVE: {
+        code: 'RAVE',
+        networks: {
+          ERC20: {
+            network: 'ERC20',
+            deposit: false,
+            withdraw: true,
+            info: { addr: '0x17205fab260a7a6383a81452ce6315a39370db97' },
+          },
+        },
+      },
+    });
+    bitgetPrototype.fetchCurrencies = async () => ({
+      RAVE: {
+        code: 'RAVE',
+        networks: {
+          ERC20: {
+            network: 'ERC20',
+            deposit: false,
+            withdraw: true,
+            info: { contractAddress: '0x17205fab260a7a6383a81452ce6315a39370db97' },
+          },
+        },
+      },
+    });
+    weexPrototype.fetchCurrencies = async () => ({
+      RAVE: {
+        code: 'RAVE',
+        networks: {
+          ERC20: {
+            network: 'ERC20',
+            deposit: true,
+            withdraw: true,
+            info: { contractAddress: '0x17205fab260a7a6383a81452ce6315a39370db97' },
+          },
+        },
+      },
+    });
+    try {
+      for (const venue of ['gateio', 'bitget', 'weex']) {
+        const adapter = createCcxtAdapter(venue, createPublicRuntime(1));
+        const currencies = await adapter.fetchCurrencies!();
+        expect(currencies[0]?.networks[0]?.address).toBe(
+          '0x17205fab260a7a6383a81452ce6315a39370db97',
+        );
+      }
+    } finally {
+      gatePrototype.fetchCurrencies = originalGate;
+      bitgetPrototype.fetchCurrencies = originalBitget;
+      weexPrototype.fetchCurrencies = originalWeex;
+    }
+  });
+
   it('fetches and normalizes open orders for a symbol', async () => {
     const prototype = (ccxt.gate as unknown as { prototype: Record<string, unknown> }).prototype;
     const original = prototype.fetchOpenOrders;
