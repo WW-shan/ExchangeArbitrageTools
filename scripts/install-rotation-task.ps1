@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
   [string]$TaskName = 'ExchangeArbitrageTools-Rotation',
-  [string]$Config = 'config/live-rotation.toml'
+  [string]$Config = 'config/live-test.toml'
 )
 
 $ErrorActionPreference = 'Stop'

@@ -1,17 +1,21 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { Decimal } from 'decimal.js';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { loadExecutorConfig } from '../src/config.js';
+import { loadExecutorConfig, validateLiveCapitalBounds } from '../src/config.js';
 
 const directories: string[] = [];
 
-function configWith(replacement: [string, string]): string {
+type Replacements = ReadonlyArray<readonly [string, string]>;
+
+function configWith(replacements: Replacements): string {
   const directory = mkdtempSync(join(tmpdir(), 'arb-executor-config-'));
   directories.push(directory);
-  const source = readFileSync(resolve('config/default.toml'), 'utf8');
+  let source = readFileSync(resolve('config/default.toml'), 'utf8');
+  for (const [from, to] of replacements) source = source.replace(from, to);
   const path = join(directory, 'config.toml');
-  writeFileSync(path, source.replace(replacement[0], replacement[1]));
+  writeFileSync(path, source);
   return path;
 }
 
@@ -29,7 +33,7 @@ function configWithLiveTransfers(appendix: string): string {
   directories.push(directory);
   const source = readFileSync(resolve('config/default.toml'), 'utf8')
     .replace('[transfers]\nenabled = false', '[transfers]\nenabled = true')
-    .replace('live_enabled = false', 'live_enabled = true')
+    .replace('live_enabled = false', 'live_enabled = true\ndedicated_capital_usd = "1000"')
     .replace('kill_switch = true', 'kill_switch = false');
   const path = join(directory, 'config.toml');
   writeFileSync(path, `${source}\n${appendix}\n`);
@@ -84,9 +88,13 @@ describe('executor configuration', () => {
   });
 
   it('allows an explicitly configured live flag but still requires manual confirmation and one batch', () => {
-    const path = configWith(['live_enabled = false', 'live_enabled = true']);
+    const path = configWith([
+      ['live_enabled = false', 'live_enabled = true'],
+      ['daily_max_loss_usd = "20"', 'daily_max_loss_usd = "20"\ndedicated_capital_usd = "1000"'],
+    ]);
     const config = loadExecutorConfig(path, { ARB_SECRET_STORE_PATH: 'custom/secrets.json' });
     expect(config.liveEnabled).toBe(true);
+    expect(config.dedicatedCapitalUsd?.toFixed()).toBe('1000');
     expect(config.secretStorePath).toBe('custom/secrets.json');
     expect(config.manualConfirmation).toBe(true);
     expect(config.maxOpenBatches).toBe(1);
@@ -94,36 +102,36 @@ describe('executor configuration', () => {
 
   it('rejects unsafe or ambiguous execution limits', () => {
     expect(() =>
-      loadExecutorConfig(configWith(['max_open_batches = 1', 'max_open_batches = 2']), {}),
+      loadExecutorConfig(configWith([['max_open_batches = 1', 'max_open_batches = 2']]), {}),
     ).toThrow('max_open_batches');
     expect(() =>
       loadExecutorConfig(
-        configWith(['manual_confirmation = true', 'manual_confirmation = false']),
+        configWith([['manual_confirmation = true', 'manual_confirmation = false']]),
         {},
       ),
     ).toThrow('manual_confirmation');
     expect(() =>
       loadExecutorConfig(
-        configWith(['max_order_notional = "30"', 'max_order_notional = "31"']),
+        configWith([['max_order_notional = "30"', 'max_order_notional = "31"']]),
         {},
       ),
     ).toThrow('30 USDT');
     expect(() =>
       loadExecutorConfig(
-        configWith(['daily_max_loss_usd = "20"', 'daily_max_loss_usd = "21"']),
+        configWith([['daily_max_loss_usd = "20"', 'daily_max_loss_usd = "21"']]),
         {},
       ),
     ).toThrow('20 USDT');
     expect(() =>
-      loadExecutorConfig(configWith([`leg_mode = 'serial'`, `leg_mode = 'parallel'`]), {}),
+      loadExecutorConfig(configWith([[`leg_mode = 'serial'`, `leg_mode = 'parallel'`]]), {}),
     ).toThrow('serial, parallel_fok, or maker_taker');
     expect(() =>
-      loadExecutorConfig(configWith(['max_open_batches = 1', 'requests_per_second = 0']), {}),
+      loadExecutorConfig(configWith([['max_open_batches = 1', 'requests_per_second = 0']]), {}),
     ).toThrow('requests_per_second');
   });
 
   it('accepts an explicitly selected parallel FOK mode', () => {
-    const path = configWith([`leg_mode = 'serial'`, `leg_mode = 'parallel_fok'`]);
+    const path = configWith([[`leg_mode = 'serial'`, `leg_mode = 'parallel_fok'`]]);
     expect(loadExecutorConfig(path, {}).legMode).toBe('parallel_fok');
   });
 
@@ -419,12 +427,12 @@ daily_max_amount = '20'
     expect(() => loadExecutorConfig(duplicate, {})).toThrow('duplicate transfer allowlist');
     expect(() =>
       loadExecutorConfig(
-        configWith(['[transfers]\nenabled = false', '[transfers]\nenabled = true']),
+        configWith([['[transfers]\nenabled = false', '[transfers]\nenabled = true']]),
         {},
       ),
     ).toThrow('live_enabled');
     expect(() =>
-      loadExecutorConfig(configWith(['max_legs_per_batch = 2', 'max_legs_per_batch = 3']), {}),
+      loadExecutorConfig(configWith([['max_legs_per_batch = 2', 'max_legs_per_batch = 3']]), {}),
     ).toThrow('max_legs_per_batch');
   });
 
@@ -447,5 +455,51 @@ withdraw_fee = '1'
     expect(config.killSwitch).toBe(false);
     expect(config.transfers.allowlist).toHaveLength(1);
     expect(() => loadExecutorConfig(configWithLiveTransfers(''), {})).toThrow('allowlist');
+  });
+});
+
+describe('live capital bounds', () => {
+  it('requires dedicated capital for live execution', () => {
+    expect(() =>
+      validateLiveCapitalBounds({
+        liveEnabled: true,
+        dedicatedCapitalUsd: null,
+        dailyMaxLossUsd: new Decimal('5'),
+        maxRebalanceLossUsd: new Decimal('0.25'),
+      }),
+    ).toThrow('dedicated_capital_usd');
+  });
+
+  it('rejects daily loss above two percent of dedicated capital', () => {
+    expect(() =>
+      validateLiveCapitalBounds({
+        liveEnabled: true,
+        dedicatedCapitalUsd: new Decimal('100'),
+        dailyMaxLossUsd: new Decimal('3'),
+        maxRebalanceLossUsd: new Decimal('0.25'),
+      }),
+    ).toThrow('2%');
+  });
+
+  it('rejects rebalance loss above one percent of dedicated capital', () => {
+    expect(() =>
+      validateLiveCapitalBounds({
+        liveEnabled: true,
+        dedicatedCapitalUsd: new Decimal('100'),
+        dailyMaxLossUsd: new Decimal('2'),
+        maxRebalanceLossUsd: new Decimal('1.01'),
+      }),
+    ).toThrow('1%');
+  });
+
+  it('does not impose capital bounds on a non-live profile', () => {
+    expect(() =>
+      validateLiveCapitalBounds({
+        liveEnabled: false,
+        dedicatedCapitalUsd: null,
+        dailyMaxLossUsd: new Decimal('20'),
+        maxRebalanceLossUsd: new Decimal('5'),
+      }),
+    ).not.toThrow();
   });
 });

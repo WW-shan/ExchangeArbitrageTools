@@ -106,15 +106,22 @@ export async function buildServer(options: DashboardServerOptions = {}): Promise
         return reply.code(400).send({ error: 'active boolean is required' });
       }
       const active = request.body.active;
+      if (!active) {
+        repo.recordRiskEvent(
+          'warning',
+          'dashboard_kill_switch_release_blocked',
+          'kill switch release requires reconciliation-aware operator CLI',
+        );
+        return reply.code(409).send({
+          error:
+            'kill switch release is blocked here; run npm run rotation:release after reconciliation',
+        });
+      }
       repo.setSetting('kill_switch', String(active));
-      repo.recordAudit('operator', active ? 'kill_switch_on' : 'kill_switch_off', {
+      repo.recordAudit('operator', 'kill_switch_on', {
         reason: request.body.reason ?? '',
       });
-      repo.recordRiskEvent(
-        active ? 'critical' : 'info',
-        'manual_kill_switch',
-        active ? 'kill switch enabled manually' : 'kill switch disabled manually',
-      );
+      repo.recordRiskEvent('critical', 'manual_kill_switch', 'kill switch enabled manually');
       return { active };
     },
   );

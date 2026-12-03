@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [string]$Config = 'config/live-rotation.toml',
+  [string]$Config = 'config/live-test.toml',
   [switch]$NoScanner,
   [switch]$Foreground,
   [int]$WaitForExitSeconds = 180
