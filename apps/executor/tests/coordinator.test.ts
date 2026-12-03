@@ -3,6 +3,7 @@ import { Decimal } from 'decimal.js';
 import {
   ExecutionGate,
   evaluateS1Direction,
+  evaluateS1InventoryRecovery,
   evaluateS1Preparation,
   type CostSettings,
   type MarketMetadata,
@@ -137,6 +138,7 @@ interface FakeOptions {
   concurrency?: { active: number; max: number };
   orderFeeRate?: Decimal;
   orderFeeCurrency?: string | ((isBuy: boolean) => string);
+  postOnly?: boolean;
   openOrders?: OrderState[];
   openOrdersError?: Error;
   sellAmountTransform?: (amount: Decimal) => Decimal;
@@ -197,6 +199,7 @@ function fakeAdapter(venueId: string, options: FakeOptions = {}) {
       websocket: false,
       ioc: true,
       fok: false,
+      postOnly: options.postOnly ?? false,
     },
     loadMarkets: async () => [market(venueId)],
     fetchOrderBook: async () => {
@@ -267,7 +270,9 @@ function fakeAdapter(venueId: string, options: FakeOptions = {}) {
         options.queryNotFound &&
         (!options.queryNotFoundSide || (options.queryNotFoundSide === 'buy') === isBuy)
       ) {
-        throw new Error('Hotcoin API 40010: \u59d4\u5355\u4e0d\u5b58\u5728\uff0c\u8bf7\u786e\u8ba4AccessKeyId\u6216id\u662f\u5426\u6b63\u786e');
+        throw new Error(
+          'Hotcoin API 40010: \u59d4\u5355\u4e0d\u5b58\u5728\uff0c\u8bf7\u786e\u8ba4AccessKeyId\u6216id\u662f\u5426\u6b63\u786e',
+        );
       }
       if (
         options.queryUnknown &&
@@ -308,7 +313,7 @@ function fakeAdapter(venueId: string, options: FakeOptions = {}) {
 
 function setup(
   options: FakeOptions = {},
-  legMode: 'serial' | 'parallel_fok' = 'serial',
+  legMode: 'serial' | 'parallel_fok' | 'maker_taker' = 'serial',
   extras: {
     preflightCache?: PreflightCache;
     settings?: CexLiveExecutorOptions['settings'];
@@ -362,6 +367,40 @@ function request(
     sell,
     confirmedBatchId: batchId,
   };
+}
+
+const recoverySettings: CostSettings = {
+  ...settings,
+  minProfitUsd: new Decimal(0),
+  safetyBufferBps: new Decimal(0),
+  minNetProfitBps: new Decimal(0),
+};
+const recoveryBudget = {
+  minCycleNetBps: new Decimal('100'),
+  minRecoveryNetBps: new Decimal('-50'),
+  maxRecoveryLossBps: new Decimal('50'),
+  maxRecoveryLossUsd: new Decimal('0.20'),
+};
+
+function reverseRecoveryOpportunity(): OpportunityResult {
+  return evaluateS1InventoryRecovery(
+    {
+      base: 'CAKE',
+      quote: 'USDT',
+      buyMarket: market('mexc'),
+      sellMarket: market('gateio'),
+      buyBook: book('mexc', '2.500', '2.490'),
+      sellBook: book('gateio', '2.501', '2.500'),
+      requestedNotional: new Decimal('30'),
+      settings: recoverySettings,
+      now,
+      venueHealth: { gateio: 'A', mexc: 'A' },
+    },
+    {
+      entryNetBps: new Decimal('140'),
+      ...recoveryBudget,
+    },
+  );
 }
 
 describe('live executor safety gates', () => {
@@ -850,7 +889,7 @@ describe('live executor safety gates', () => {
       bids: [{ price: new Decimal('8.900'), amount: new Decimal('100') }],
       source: 'websocket',
     });
-    const result = await new CexLiveExecutor({
+    await new CexLiveExecutor({
       repository: repo,
       gate: new ExecutionGate(limits),
       limits,
@@ -891,9 +930,7 @@ describe('live executor safety gates', () => {
         sellFetches += 1;
         // First fetch prices the original opportunity; the second is the
         // post-fill re-fetch and has collapsed below the buy price.
-        return sellFetches === 1
-          ? { ask: '2.560', bid: '2.550' }
-          : { ask: '2.510', bid: '2.500' };
+        return sellFetches === 1 ? { ask: '2.560', bid: '2.550' } : { ask: '2.510', bid: '2.500' };
       },
     });
     const result = await new CexLiveExecutor({
@@ -1038,6 +1075,522 @@ describe('live executor safety gates', () => {
       .prepare('SELECT strategy, status FROM executions WHERE batch_id = ?')
       .get('prep-batch') as { strategy: string; status: string };
     expect(row).toMatchObject({ strategy: 'PREP', status: 'CLOSED' });
+    repo.close();
+  });
+
+  it('opens an inventory cycle after a fully hedged entry closes', async () => {
+    const { db, repo, buy, sell } = setup();
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      settings,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      ...request(
+        { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+        { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      ),
+      cycleEntry: { maxHoldMs: 14_400_000 },
+    });
+
+    expect(result.outcome).toBe('CLOSED');
+    const cycles = repo.openInventoryCycles();
+    expect(cycles).toHaveLength(1);
+    expect(cycles[0]).toMatchObject({
+      entryBatchId: 'exec-batch',
+      status: 'OPEN',
+    });
+    expect(cycles[0]?.entryExecutionId).not.toBeNull();
+    const execution = db
+      .prepare('SELECT metadata_json FROM executions WHERE batch_id = ?')
+      .get('exec-batch') as { metadata_json: string };
+    expect(JSON.parse(execution.metadata_json)).toMatchObject({ cycleId: cycles[0]?.id });
+    repo.close();
+  });
+
+  it('opens an inventory cycle after a maker-taker entry closes', async () => {
+    const { db, repo, buy, sell } = setup({ postOnly: true }, 'maker_taker');
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      legMode: 'maker_taker',
+      settings,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      ...request(
+        { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+        { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      ),
+      cycleEntry: { maxHoldMs: 14_400_000 },
+    });
+
+    expect(result.outcome).toBe('CLOSED');
+    const cycles = repo.openInventoryCycles();
+    expect(cycles).toHaveLength(1);
+    expect(cycles[0]).toMatchObject({
+      entryBatchId: 'exec-batch',
+      status: 'OPEN',
+    });
+    const execution = db
+      .prepare('SELECT metadata_json FROM executions WHERE batch_id = ?')
+      .get('exec-batch') as { metadata_json: string };
+    expect(JSON.parse(execution.metadata_json)).toMatchObject({ cycleId: cycles[0]?.id });
+    repo.close();
+  });
+
+  it('executes a negative reverse leg only as the recovery of an open inventory cycle', async () => {
+    const recoverySettings = {
+      ...settings,
+      minProfitUsd: new Decimal(0),
+      safetyBufferBps: new Decimal(0),
+      minNetProfitBps: new Decimal(0),
+    };
+    const { repo, buy, sell } = setup(
+      {
+        bookQuote: (venueId) =>
+          venueId === 'mexc' ? { ask: '2.500', bid: '2.490' } : { ask: '2.501', bid: '2.500' },
+      },
+      'serial',
+      { settings: recoverySettings },
+    );
+    const cycleId = repo.createInventoryCycle({
+      base: 'CAKE',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'mexc',
+      entryBatchId: 'cycle-entry-batch',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('30'),
+      holdMs: 14_400_000,
+      createdAt: now,
+    });
+    repo.activateInventoryCycle(cycleId, 41, new Decimal('12'), now + 1000);
+    const recoveryOpportunity = evaluateS1InventoryRecovery(
+      {
+        base: 'CAKE',
+        quote: 'USDT',
+        buyMarket: market('mexc'),
+        sellMarket: market('gateio'),
+        buyBook: book('mexc', '2.500', '2.490'),
+        sellBook: book('gateio', '2.501', '2.500'),
+        requestedNotional: new Decimal('30'),
+        settings: recoverySettings,
+        now,
+        venueHealth: { gateio: 'A', mexc: 'A' },
+      },
+      {
+        entryNetBps: new Decimal('140'),
+        minCycleNetBps: new Decimal('100'),
+        minRecoveryNetBps: new Decimal('-50'),
+        maxRecoveryLossBps: new Decimal('50'),
+        maxRecoveryLossUsd: new Decimal('0.20'),
+      },
+    );
+    expect(recoveryOpportunity.valid).toBe(true);
+
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      settings: recoverySettings,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      batchId: 'cycle-recovery-batch',
+      opportunity: recoveryOpportunity,
+      buy: { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      sell: { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+      confirmedBatchId: 'cycle-recovery-batch',
+      intent: 'inventory_recovery',
+      cycleRecovery: {
+        cycleId,
+        minCycleNetBps: new Decimal('100'),
+        minRecoveryNetBps: new Decimal('-50'),
+        maxRecoveryLossBps: new Decimal('50'),
+        maxRecoveryLossUsd: new Decimal('0.20'),
+      },
+    });
+
+    expect(result.outcome).toBe('CLOSED');
+    expect(repo.inventoryCycle(cycleId)).toMatchObject({
+      status: 'CLOSED',
+      recoveryBatchId: 'cycle-recovery-batch',
+    });
+    repo.close();
+  });
+
+  it('caps a recovery order at the cycle base amount rather than the signal notional', async () => {
+    const recoverySettings = {
+      ...settings,
+      minProfitUsd: new Decimal(0),
+      safetyBufferBps: new Decimal(0),
+      minNetProfitBps: new Decimal(0),
+    };
+    const { repo, buy, sell } = setup(
+      {
+        bookQuote: (venueId) =>
+          venueId === 'mexc' ? { ask: '2.500', bid: '2.490' } : { ask: '2.501', bid: '2.500' },
+      },
+      'serial',
+      { settings: recoverySettings },
+    );
+    const cycleId = repo.createInventoryCycle({
+      base: 'CAKE',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'mexc',
+      entryBatchId: 'sized-cycle-entry',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('30'),
+      holdMs: 14_400_000,
+      createdAt: now,
+    });
+    repo.activateInventoryCycle(cycleId, 44, new Decimal('4'), now + 1000);
+    const recoveryOpportunity = evaluateS1InventoryRecovery(
+      {
+        base: 'CAKE',
+        quote: 'USDT',
+        buyMarket: market('mexc'),
+        sellMarket: market('gateio'),
+        buyBook: book('mexc', '2.500', '2.490'),
+        sellBook: book('gateio', '2.501', '2.500'),
+        requestedNotional: new Decimal('30'),
+        settings: recoverySettings,
+        now,
+        venueHealth: { gateio: 'A', mexc: 'A' },
+      },
+      {
+        entryNetBps: new Decimal('140'),
+        minCycleNetBps: new Decimal('100'),
+        minRecoveryNetBps: new Decimal('-50'),
+        maxRecoveryLossBps: new Decimal('50'),
+        maxRecoveryLossUsd: new Decimal('0.20'),
+      },
+    );
+    expect(recoveryOpportunity.valid).toBe(true);
+
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      settings: recoverySettings,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      batchId: 'sized-cycle-recovery',
+      opportunity: recoveryOpportunity,
+      buy: { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      sell: { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+      confirmedBatchId: 'sized-cycle-recovery',
+      intent: 'inventory_recovery',
+      cycleRecovery: {
+        cycleId,
+        minCycleNetBps: new Decimal('100'),
+        minRecoveryNetBps: new Decimal('-50'),
+        maxRecoveryLossBps: new Decimal('50'),
+        maxRecoveryLossUsd: new Decimal('0.03'),
+      },
+    });
+
+    expect(result.outcome).toBe('CLOSED');
+    expect(sell.state.createdAmounts.buy.toFixed()).toBe('4');
+    expect(buy.state.createdAmounts.sell.toFixed()).toBe('4');
+    expect(repo.inventoryCycle(cycleId)?.status).toBe('CLOSED');
+    repo.close();
+  });
+
+  it('voids an entry cycle when submission preflight fails before any fill', async () => {
+    const preflightCache = new PreflightCache();
+    const preflightSettings: CexLiveExecutorOptions['settings'] = {
+      ...settings,
+      preflightBalanceMaxAgeMs: 3000,
+      preflightOpenOrderMaxAgeMs: 3000,
+      preflightHotBookMaxAgeMs: 3000,
+    };
+    const { repo, buy, sell } = setup(
+      { bookError: new Error('REST book should not be called') },
+      'serial',
+      { preflightCache, settings: preflightSettings },
+    );
+    const staleFetchedAt = now - 2000;
+    repo.recordHotOrderbook({
+      ...book('gateio', '2.500', '2.490'),
+      fetchedAt: staleFetchedAt,
+      source: 'websocket',
+    });
+    repo.recordHotOrderbook({
+      ...book('mexc', '2.560', '2.550'),
+      fetchedAt: staleFetchedAt,
+      source: 'websocket',
+    });
+    preflightCache.recordBalances([...balances('gateio'), ...balances('mexc')]);
+    preflightCache.recordOpenOrders(
+      ['gateio|CAKE/USDT', 'mexc|CAKE/USDT'],
+      { ok: true, orders: [], errors: [] },
+      now,
+    );
+
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      settings: preflightSettings,
+      preflightCache,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      ...request(
+        { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+        { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      ),
+      cycleEntry: { maxHoldMs: 14_400_000 },
+    });
+
+    expect(result.outcome).toBe('PREFLIGHT_FAILED');
+    expect(buy.state.createCalls).toBe(0);
+    expect(sell.state.createCalls).toBe(0);
+    expect(repo.inventoryCyclesByStatus(['PENDING', 'OPEN'])).toHaveLength(0);
+    expect(repo.inventoryCyclesByStatus(['VOID'])).toHaveLength(1);
+    repo.close();
+  });
+
+  it('marks an entry cycle unknown when the second leg leaves an unhedged position', async () => {
+    const { repo, buy, sell } = setup({ leg2FillRatio: new Decimal(0) });
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      settings,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      ...request(
+        { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+        { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      ),
+      cycleEntry: { maxHoldMs: 14_400_000 },
+    });
+
+    expect(result.outcome).toBe('SAFE_STOP');
+    expect(repo.inventoryCyclesByStatus(['OPEN'])).toHaveLength(0);
+    const unknown = repo.inventoryCyclesByStatus(['UNKNOWN']);
+    expect(unknown).toHaveLength(1);
+    expect(unknown[0]?.entryBaseAmount).toBeNull();
+    repo.close();
+  });
+
+  it('releases a recovery claim when submission preflight fails without a fill', async () => {
+    const preflightCache = new PreflightCache();
+    const preflightSettings: CexLiveExecutorOptions['settings'] = {
+      ...recoverySettings,
+      preflightBalanceMaxAgeMs: 3000,
+      preflightOpenOrderMaxAgeMs: 3000,
+      preflightHotBookMaxAgeMs: 3000,
+    };
+    const { repo, buy, sell } = setup(
+      { bookError: new Error('REST book should not be called') },
+      'serial',
+      { preflightCache, settings: preflightSettings },
+    );
+    const cycleId = repo.createInventoryCycle({
+      base: 'CAKE',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'mexc',
+      entryBatchId: 'release-cycle-entry',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('30'),
+      holdMs: 14_400_000,
+      createdAt: now - 2000,
+    });
+    repo.activateInventoryCycle(cycleId, 45, new Decimal('12'), now - 1000);
+    const staleFetchedAt = now - 2000;
+    repo.recordHotOrderbook({
+      ...book('mexc', '2.500', '2.490'),
+      fetchedAt: staleFetchedAt,
+      source: 'websocket',
+    });
+    repo.recordHotOrderbook({
+      ...book('gateio', '2.501', '2.500'),
+      fetchedAt: staleFetchedAt,
+      source: 'websocket',
+    });
+    preflightCache.recordBalances([...balances('gateio'), ...balances('mexc')]);
+    preflightCache.recordOpenOrders(
+      ['gateio|CAKE/USDT', 'mexc|CAKE/USDT'],
+      { ok: true, orders: [], errors: [] },
+      now,
+    );
+
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      settings: preflightSettings,
+      preflightCache,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      batchId: 'release-cycle-recovery',
+      opportunity: reverseRecoveryOpportunity(),
+      buy: { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      sell: { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+      confirmedBatchId: 'release-cycle-recovery',
+      intent: 'inventory_recovery',
+      cycleRecovery: { cycleId, ...recoveryBudget },
+    });
+
+    expect(result.outcome).toBe('PREFLIGHT_FAILED');
+    expect(buy.state.createCalls).toBe(0);
+    expect(sell.state.createCalls).toBe(0);
+    expect(repo.inventoryCycle(cycleId)).toMatchObject({
+      status: 'OPEN',
+      recoveryBatchId: null,
+    });
+    repo.close();
+  });
+
+  it('keeps a recovery cycle unknown after a safe stop', async () => {
+    const { repo, buy, sell } = setup({
+      createError: new Error('socket hang up'),
+      createErrorSide: 'buy',
+      queryUnknown: true,
+      queryUnknownSide: 'buy',
+      bookQuote: (venueId) =>
+        venueId === 'mexc' ? { ask: '2.500', bid: '2.490' } : { ask: '2.501', bid: '2.500' },
+    });
+    const cycleId = repo.createInventoryCycle({
+      base: 'CAKE',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'mexc',
+      entryBatchId: 'unknown-cycle-entry',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('30'),
+      holdMs: 14_400_000,
+      createdAt: now,
+    });
+    repo.activateInventoryCycle(cycleId, 46, new Decimal('12'), now);
+
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      settings: recoverySettings,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      batchId: 'unknown-cycle-recovery',
+      opportunity: reverseRecoveryOpportunity(),
+      buy: { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      sell: { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+      confirmedBatchId: 'unknown-cycle-recovery',
+      intent: 'inventory_recovery',
+      cycleRecovery: { cycleId, ...recoveryBudget },
+    });
+
+    expect(result.outcome).toBe('SAFE_STOP');
+    expect(repo.inventoryCycle(cycleId)).toMatchObject({
+      status: 'UNKNOWN',
+      recoveryBatchId: 'unknown-cycle-recovery',
+    });
+    repo.close();
+  });
+
+  it('rejects a recovery for an expired cycle before submitting anything', async () => {
+    const { repo, buy, sell } = setup({}, 'serial', { settings: recoverySettings });
+    const cycleId = repo.createInventoryCycle({
+      base: 'CAKE',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'mexc',
+      entryBatchId: 'expired-cycle-entry',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('30'),
+      holdMs: 1000,
+      createdAt: now - 2000,
+    });
+    repo.activateInventoryCycle(cycleId, 47, new Decimal('12'), now - 1900);
+
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      settings: recoverySettings,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      batchId: 'expired-cycle-recovery',
+      opportunity: reverseRecoveryOpportunity(),
+      buy: { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      sell: { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+      confirmedBatchId: 'expired-cycle-recovery',
+      intent: 'inventory_recovery',
+      cycleRecovery: { cycleId, ...recoveryBudget },
+    });
+
+    expect(result.outcome).toBe('BLOCKED');
+    expect(result.reasons).toContain('cycle_recovery_expired');
+    expect(buy.state.createCalls).toBe(0);
+    expect(sell.state.createCalls).toBe(0);
+    expect(repo.inventoryCycle(cycleId)?.status).toBe('OPEN');
+    repo.close();
+  });
+
+  it('rejects a recovery that repeats the entry route', async () => {
+    const { repo, buy, sell } = setup({}, 'serial', { settings: recoverySettings });
+    const cycleId = repo.createInventoryCycle({
+      base: 'CAKE',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'mexc',
+      entryBatchId: 'wrong-route-cycle-entry',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('30'),
+      holdMs: 14_400_000,
+      createdAt: now,
+    });
+    repo.activateInventoryCycle(cycleId, 48, new Decimal('12'), now);
+
+    const result = await new CexLiveExecutor({
+      repository: repo,
+      gate: new ExecutionGate(limits),
+      limits,
+      liveEnabled: true,
+      settings: recoverySettings,
+      sleep: async () => {},
+      clock: () => now,
+    }).execute({
+      batchId: 'wrong-route-cycle-recovery',
+      opportunity: opportunity(),
+      buy: { adapter: buy.adapter, market: market('gateio'), credentials: keys, healthState: 'A' },
+      sell: { adapter: sell.adapter, market: market('mexc'), credentials: keys, healthState: 'A' },
+      confirmedBatchId: 'wrong-route-cycle-recovery',
+      intent: 'inventory_recovery',
+      cycleRecovery: { cycleId, ...recoveryBudget },
+    });
+
+    expect(result.outcome).toBe('BLOCKED');
+    expect(result.reasons).toContain('cycle_recovery_route_mismatch');
+    expect(buy.state.createCalls).toBe(0);
+    expect(sell.state.createCalls).toBe(0);
+    expect(repo.inventoryCycle(cycleId)).toMatchObject({
+      status: 'OPEN',
+      recoveryBatchId: null,
+    });
     repo.close();
   });
 
@@ -2121,16 +2674,11 @@ describe('parallel FOK two-leg execution', () => {
   });
 });
 
-
-
-
 describe('dislocation execution path', () => {
   it('executes a DISLOCATION opportunity and records it under its own strategy', async () => {
     // Reproduces the IR/USDT case: a >1,000 bps spike that S1 would reject as
     // suspicious. The executor must not re-apply the S1 guard at preflight.
     const { repo, buy, sell } = setup();
-    const sellBook = book('mexc', '3.060', '3.050');
-    const buyBook = book('gateio', '2.500', '2.490');
     const base = opportunity();
     const spike: OpportunityResult = {
       ...base,
@@ -2149,7 +2697,7 @@ describe('dislocation execution path', () => {
       gate: new ExecutionGate(limits),
       limits,
       liveEnabled: true,
-      settings: { ...settings, suspiciousSpreadBps: new Decimal(1000) },
+      settings,
       sleep: async () => {},
       clock: () => now,
     }).execute({

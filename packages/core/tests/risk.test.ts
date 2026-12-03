@@ -120,6 +120,45 @@ describe('execution risk gate', () => {
     expect(rejected.reasons).toContain('preparation_cost_above_limit');
   });
 
+  it('evaluates recovery against the combined cycle edge instead of standalone profit', () => {
+    const gate = new ExecutionGate({
+      maxOrderNotional: new Decimal(30),
+      dailyMaxLoss: new Decimal(20),
+      maxOpenBatches: 1,
+      minNetProfitBps: new Decimal(20),
+      maxStaleOrderbookMs: 3000,
+      maxSlippageBps: new Decimal(50),
+      killSwitchDefault: false,
+    });
+    const cycleRecovery = {
+      projectedCycleNetBps: new Decimal(115),
+      minCycleNetBps: new Decimal(100),
+      minRecoveryNetBps: new Decimal(-50),
+      maxRecoveryLossBps: new Decimal(50),
+      maxRecoveryLossUsd: new Decimal('0.2'),
+    };
+    const allowed = gate.preflight({
+      ...validCheck,
+      requestedNotional: new Decimal(30),
+      expectedNetProfit: new Decimal('-0.075'),
+      expectedNetProfitBps: new Decimal(-25),
+      cycleRecovery,
+    });
+    expect(allowed.allowed).toBe(true);
+
+    const rejected = gate.preflight({
+      ...validCheck,
+      expectedNetProfit: new Decimal('-0.2'),
+      expectedNetProfitBps: new Decimal('-70'),
+      cycleRecovery: {
+        ...cycleRecovery,
+        projectedCycleNetBps: new Decimal(70),
+      },
+    });
+    expect(rejected.allowed).toBe(false);
+    expect(rejected.reasons).toContain('cycle_recovery_below_threshold');
+  });
+
   it('fails closed when risk values or limits are non-finite', () => {
     const gate = new ExecutionGate({
       maxOrderNotional: new Decimal(30),

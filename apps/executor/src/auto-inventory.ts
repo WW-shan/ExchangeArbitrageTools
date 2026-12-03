@@ -452,6 +452,12 @@ export function planAutomaticInventorySeed(input: {
   if (firstUseful && secondUseful) {
     return { action: 'NOOP', reasons: ['inventory_sufficient'] };
   }
+  if (pair.maxNotional.lte(0)) {
+    return { action: 'WAIT', reasons: ['inventory_pair_notional_not_configured'] };
+  }
+  if (config.seedNotionalUsd.lte(0)) {
+    return { action: 'WAIT', reasons: ['inventory_seed_disabled'] };
+  }
 
   let seed: InventoryVenueSnapshot;
   let other: InventoryVenueSnapshot;

@@ -20,6 +20,12 @@ function main(): void {
     if (repository.countOpenExecutions() > 0) reasons.push('open_execution');
     if (repository.countUnresolvedOrders() > 0) reasons.push('unresolved_order');
     if (repository.activeTransferBatches().length > 0) reasons.push('active_transfer');
+    if (
+      repository.inventoryCyclesByStatus(['PENDING', 'OPEN', 'RECOVERING', 'UNKNOWN', 'EXPIRED'])
+        .length > 0
+    ) {
+      reasons.push('inventory_cycle_unresolved');
+    }
     const risk = repository.riskSnapshot(now);
     if (risk.dailyRealizedLoss.gte(config.riskLimits.dailyMaxLoss)) {
       reasons.push('daily_loss_limit');

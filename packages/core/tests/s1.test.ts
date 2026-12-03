@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { Decimal } from 'decimal.js';
 import {
   evaluateS1Direction,
+  evaluateS1InventoryRecovery,
   evaluateS1Preparation,
   type CostSettings,
   type MarketMetadata,
@@ -114,6 +115,42 @@ describe('S1 opportunity evaluation', () => {
     });
     expect(rejected.valid).toBe(false);
     expect(rejected.rejectionReasons).toContain('preparation_cost_above_limit');
+  });
+
+  it('allows a negative recovery leg when the completed cycle still clears its edge floor', () => {
+    const recoverySettings: CostSettings = {
+      ...settings,
+      minProfitUsd: new Decimal(0),
+      safetyBufferBps: new Decimal(0),
+      minNetProfitBps: new Decimal(0),
+    };
+    const result = evaluateS1InventoryRecovery(
+      {
+        base: 'CAKE',
+        quote: 'USDT',
+        buyMarket: market('mexc', 'CAKE/USDT', '10'),
+        sellMarket: market('gateio', 'CAKE/USDT', '10'),
+        buyBook: book('mexc', '2.500', '2.490'),
+        sellBook: book('gateio', '2.501', '2.500'),
+        requestedNotional: new Decimal('10'),
+        settings: recoverySettings,
+        now,
+        venueHealth: { gateio: 'B', mexc: 'B' },
+      },
+      {
+        entryNetBps: new Decimal('140'),
+        minCycleNetBps: new Decimal('100'),
+        minRecoveryNetBps: new Decimal('-50'),
+        maxRecoveryLossBps: new Decimal('50'),
+        maxRecoveryLossUsd: new Decimal('0.05'),
+      },
+    );
+
+    expect(result.valid).toBe(true);
+    expect(result.rejectionReasons).toEqual([]);
+    expect(result.netProfitBps.lt(0)).toBe(true);
+    expect(result.metadata?.intent).toBe('inventory_recovery');
+    expect(new Decimal(result.metadata?.projectedCycleNetBps ?? '-999').gte(100)).toBe(true);
   });
 
   it('rejects stale data and insufficient depth', () => {

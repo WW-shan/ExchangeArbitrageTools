@@ -33,6 +33,13 @@ export interface BatchPreflight {
     maxCostBps: Decimal;
     maxCostUsd: Decimal;
   };
+  cycleRecovery?: {
+    projectedCycleNetBps: Decimal;
+    minCycleNetBps: Decimal;
+    minRecoveryNetBps: Decimal;
+    maxRecoveryLossBps: Decimal;
+    maxRecoveryLossUsd: Decimal;
+  };
 }
 
 export interface PreflightDecision {
@@ -89,7 +96,32 @@ export class ExecutionGate {
     ) {
       reasons.push('notional_outside_limits');
     }
-    if (check.preparation) {
+    if (check.cycleRecovery) {
+      const budget = check.cycleRecovery;
+      const recoveryLoss = check.expectedNetProfit.lt(0) ? check.expectedNetProfit.abs() : ZERO;
+      const recoveryLossBps = check.requestedNotional.gt(0)
+        ? recoveryLoss.div(check.requestedNotional).mul(10_000)
+        : new Decimal(Number.POSITIVE_INFINITY);
+      if (
+        !check.expectedNetProfit.isFinite() ||
+        !check.expectedNetProfitBps.isFinite() ||
+        !budget.projectedCycleNetBps.isFinite() ||
+        !budget.minCycleNetBps.isFinite() ||
+        budget.minCycleNetBps.lt(0) ||
+        !budget.minRecoveryNetBps.isFinite() ||
+        budget.minRecoveryNetBps.gt(0) ||
+        !budget.maxRecoveryLossBps.isFinite() ||
+        budget.maxRecoveryLossBps.lt(0) ||
+        !budget.maxRecoveryLossUsd.isFinite() ||
+        budget.maxRecoveryLossUsd.lt(0) ||
+        budget.projectedCycleNetBps.lt(budget.minCycleNetBps) ||
+        check.expectedNetProfitBps.lt(budget.minRecoveryNetBps) ||
+        recoveryLossBps.gt(budget.maxRecoveryLossBps) ||
+        recoveryLoss.gt(budget.maxRecoveryLossUsd)
+      ) {
+        reasons.push('cycle_recovery_below_threshold');
+      }
+    } else if (check.preparation) {
       const budget = check.preparation;
       if (
         !check.expectedNetProfit.isFinite() ||

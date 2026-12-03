@@ -9,6 +9,7 @@ import {
   canonicalMarketForEvaluation,
   canonicalPriceFromExchange,
   calculateSellDepthByBase,
+  evaluateS1InventoryRecovery,
   evaluateS1Preparation,
   evaluateS1Direction,
   exchangeAmountFromCanonical,
@@ -25,7 +26,7 @@ import {
   type OpportunityResult,
   type RiskLimits,
 } from '@arb/core';
-import type { ArbitrageRepository } from '@arb/storage';
+import type { ArbitrageRepository, InventoryCycleRecord } from '@arb/storage';
 import { accountClosedTrade, type ClosedTradeAccounting } from './profit-accounting.js';
 import { checkNoOpenOrders } from './open-orders.js';
 import { isTransientNetworkError } from './network-retry.js';
@@ -54,10 +55,20 @@ export interface LiveExecutionRequest {
   sell: ExecutionVenue;
   confirmedBatchId: string;
   confirmationMode?: ExecutionConfirmationMode;
-  intent?: 'arbitrage' | 'inventory_preparation';
+  intent?: 'arbitrage' | 'inventory_preparation' | 'inventory_recovery';
   preparation?: {
     maxCostBps: Decimal;
     maxCostUsd: Decimal;
+  };
+  cycleEntry?: {
+    maxHoldMs: number;
+  };
+  cycleRecovery?: {
+    cycleId: number;
+    minCycleNetBps: Decimal;
+    minRecoveryNetBps: Decimal;
+    maxRecoveryLossBps: Decimal;
+    maxRecoveryLossUsd: Decimal;
   };
 }
 
@@ -157,6 +168,9 @@ interface ParallelFokPlan {
   transition: (to: BatchState) => void;
   safeStop: (reason: string) => LiveExecutionResult;
   outcome: (value: LiveExecutionOutcome, realized?: Decimal) => LiveExecutionResult;
+  finalizeCycle: (entryBaseAmount: Decimal) => boolean;
+  abortCycle: () => void;
+  cycleMetadata: () => Record<string, unknown>;
   states: () => readonly BatchState[];
 }
 
@@ -363,6 +377,7 @@ function routeIsConsistent(request: LiveExecutionRequest): boolean {
 
 function executionStrategy(request: LiveExecutionRequest): string {
   if (request.intent === 'inventory_preparation') return 'PREP';
+  if (request.intent === 'inventory_recovery') return 'RECOVERY';
   // A dislocation is its own execution record so spike-trade P&L can be
   // measured separately from normal S1 rotation.
   return request.opportunity.strategy === 'DISLOCATION' ? 'DISLOCATION' : 'S1';
@@ -371,6 +386,7 @@ function executionStrategy(request: LiveExecutionRequest): string {
 export class CexLiveExecutor {
   readonly #repository: ArbitrageRepository;
   readonly #gate: ExecutionGate;
+  readonly #limits: RiskLimits;
   readonly #liveEnabled: boolean;
   readonly #autoExecutionEnabled: boolean;
   readonly #legMode: LegExecutionMode;
@@ -388,6 +404,7 @@ export class CexLiveExecutor {
   constructor(options: CexLiveExecutorOptions) {
     this.#repository = options.repository;
     this.#gate = options.gate;
+    this.#limits = options.limits;
     this.#liveEnabled = options.liveEnabled;
     this.#autoExecutionEnabled = options.autoExecutionEnabled === true;
     this.#legMode = options.legMode ?? 'serial';
@@ -412,6 +429,60 @@ export class CexLiveExecutor {
     const states: BatchState[] = ['IDLE'];
     const reasons: string[] = [];
     let ordersSubmitted = 0;
+    let entryCycleId: number | undefined;
+    let recoveryCycleId: number | undefined;
+    let cycleAttemptFinalized = false;
+    const cycleExecutionMetadata = (): Record<string, unknown> => ({
+      ...(entryCycleId !== undefined ? { cycleId: entryCycleId } : {}),
+      ...(recoveryCycleId !== undefined ? { cycleId: recoveryCycleId } : {}),
+    });
+    const finalizeFailedCycleAttempt = (value: LiveExecutionOutcome): void => {
+      if (cycleAttemptFinalized || value === 'CLOSED') return;
+      cycleAttemptFinalized = true;
+      const now = this.#clock();
+      try {
+        const withoutFill =
+          value === 'BLOCKED' ||
+          value === 'PREFLIGHT_FAILED' ||
+          value === 'LEG1_REJECTED' ||
+          value === 'PARALLEL_REJECTED';
+        if (recoveryCycleId !== undefined) {
+          if (withoutFill) {
+            this.#repository.releaseInventoryCycle(
+              recoveryCycleId,
+              `attempt_${value.toLowerCase()}`,
+              now,
+            );
+          } else {
+            this.#repository.failInventoryCycle(
+              recoveryCycleId,
+              'UNKNOWN',
+              `attempt_${value.toLowerCase()}`,
+              now,
+            );
+          }
+          return;
+        }
+        if (entryCycleId !== undefined) {
+          this.#repository.failInventoryCycle(
+            entryCycleId,
+            withoutFill ? 'VOID' : 'UNKNOWN',
+            `attempt_${value.toLowerCase()}`,
+            now,
+          );
+        }
+      } catch (error) {
+        this.#repository.recordRiskEvent(
+          'critical',
+          'inventory_cycle_state_persist_failed',
+          error instanceof Error ? error.message : String(error),
+          { batchId: request.batchId, outcome: value },
+          now,
+        );
+        this.#gate.setKillSwitch(true, 'inventory_cycle_state_persist_failed');
+        this.#repository.setSetting('kill_switch', 'true', now);
+      }
+    };
     const transition = (to: BatchState): void => {
       machine.transition(to);
       states.push(to);
@@ -426,21 +497,24 @@ export class CexLiveExecutor {
         // the process lived.
         const terminal = machine.isTerminal();
         this.#repository.updateExecutionStatus(executionId, to, {
-          metadata: { states: [...states] },
+          metadata: { states: [...states], ...cycleExecutionMetadata() },
           ...(terminal ? { closedAt: this.#clock() } : {}),
         });
       }
     };
-    const outcome = (value: LiveExecutionOutcome, realized?: Decimal): LiveExecutionResult => ({
-      batchId: request.batchId,
-      outcome: value,
-      state: machine.state,
-      states,
-      reasons,
-      ordersSubmitted,
-      timing: { ...timing },
-      ...(realized ? { realizedProfit: realized } : {}),
-    });
+    const outcome = (value: LiveExecutionOutcome, realized?: Decimal): LiveExecutionResult => {
+      finalizeFailedCycleAttempt(value);
+      return {
+        batchId: request.batchId,
+        outcome: value,
+        state: machine.state,
+        states,
+        reasons,
+        ordersSubmitted,
+        timing: { ...timing },
+        ...(realized ? { realizedProfit: realized } : {}),
+      };
+    };
     const safeStop = (reason: string): LiveExecutionResult => {
       reasons.push(reason);
       this.#gate.setKillSwitch(true, reason);
@@ -454,17 +528,124 @@ export class CexLiveExecutor {
       if (executionId !== undefined) {
         this.#repository.updateExecutionStatus(executionId, 'SAFE_STOP', {
           safeModeReason: reason,
-          metadata: { states: [...states], reasons: [...reasons] },
+          metadata: { states: [...states], reasons: [...reasons], ...cycleExecutionMetadata() },
         });
       }
       return outcome('SAFE_STOP');
     };
     const intent = request.intent ?? 'arbitrage';
     const preparation = intent === 'inventory_preparation' ? request.preparation : undefined;
+    const recoveryBudget = intent === 'inventory_recovery' ? request.cycleRecovery : undefined;
+    const cycleEntry = intent === 'arbitrage' ? request.cycleEntry : undefined;
     if (intent === 'inventory_preparation' && !preparation) {
       reasons.push('preparation_budget_missing');
       return outcome('BLOCKED');
     }
+    if (intent === 'inventory_recovery' && !recoveryBudget) {
+      reasons.push('cycle_recovery_budget_missing');
+      return outcome('BLOCKED');
+    }
+    if (
+      cycleEntry &&
+      (!Number.isInteger(cycleEntry.maxHoldMs) ||
+        cycleEntry.maxHoldMs < 60_000 ||
+        cycleEntry.maxHoldMs > 604_800_000)
+    ) {
+      reasons.push('cycle_entry_budget_invalid');
+      return outcome('BLOCKED');
+    }
+    let recoveryCycle: InventoryCycleRecord | undefined;
+    if (recoveryBudget) {
+      if (
+        !Number.isInteger(recoveryBudget.cycleId) ||
+        recoveryBudget.cycleId <= 0 ||
+        !recoveryBudget.minCycleNetBps.isFinite() ||
+        recoveryBudget.minCycleNetBps.lt(0) ||
+        !recoveryBudget.minRecoveryNetBps.isFinite() ||
+        recoveryBudget.minRecoveryNetBps.gt(0) ||
+        !recoveryBudget.maxRecoveryLossBps.isFinite() ||
+        recoveryBudget.maxRecoveryLossBps.lt(0) ||
+        recoveryBudget.maxRecoveryLossBps.gt(1_000) ||
+        recoveryBudget.maxRecoveryLossBps.lt(recoveryBudget.minRecoveryNetBps.abs()) ||
+        !recoveryBudget.maxRecoveryLossUsd.isFinite() ||
+        recoveryBudget.maxRecoveryLossUsd.lt(0) ||
+        recoveryBudget.maxRecoveryLossUsd.gt(this.#limits.dailyMaxLoss)
+      ) {
+        reasons.push('cycle_recovery_budget_invalid');
+        return outcome('BLOCKED');
+      }
+      recoveryCycle = this.#repository.inventoryCycle(recoveryBudget.cycleId);
+      if (!recoveryCycle) {
+        reasons.push('cycle_recovery_not_found');
+        return outcome('BLOCKED');
+      }
+      if (recoveryCycle.status !== 'OPEN') {
+        reasons.push(`cycle_recovery_not_open:${recoveryCycle.status}`);
+        return outcome('BLOCKED');
+      }
+      if (recoveryCycle.expiresAt <= executeStartedAt) {
+        reasons.push('cycle_recovery_expired');
+        return outcome('BLOCKED');
+      }
+      if (!recoveryCycle.entryBaseAmount || !recoveryCycle.entryBaseAmount.gt(0)) {
+        reasons.push('cycle_recovery_base_missing');
+        return outcome('BLOCKED');
+      }
+      if (
+        recoveryCycle.base.toUpperCase() !== request.opportunity.instrumentKey.split('/')[0] ||
+        recoveryCycle.quote.toUpperCase() !== request.opportunity.instrumentKey.split('/')[1] ||
+        recoveryCycle.buyVenue !== request.sell.adapter.venueId ||
+        recoveryCycle.sellVenue !== request.buy.adapter.venueId
+      ) {
+        reasons.push('cycle_recovery_route_mismatch');
+        return outcome('BLOCKED');
+      }
+    }
+
+    const finalizeSuccessfulCycle = (
+      executionId: number,
+      recoveryNetBps: Decimal,
+      entryBaseAmount: Decimal,
+    ): boolean => {
+      try {
+        if (entryCycleId !== undefined) {
+          this.#repository.activateInventoryCycle(
+            entryCycleId,
+            executionId,
+            entryBaseAmount,
+            this.#clock(),
+          );
+        }
+        if (recoveryCycle && recoveryCycleId !== undefined) {
+          this.#repository.completeInventoryCycle({
+            cycleId: recoveryCycleId,
+            recoveryExecutionId: executionId,
+            recoveryNetBps,
+            combinedNetBps: recoveryCycle.entryNetBps.plus(recoveryNetBps),
+            now: this.#clock(),
+          });
+        }
+        cycleAttemptFinalized = true;
+        return true;
+      } catch (error) {
+        cycleAttemptFinalized = true;
+        const message = error instanceof Error ? error.message : String(error);
+        this.#repository.recordRiskEvent(
+          'critical',
+          'inventory_cycle_state_persist_failed',
+          message,
+          {
+            batchId: request.batchId,
+            ...(entryCycleId !== undefined ? { entryCycleId } : {}),
+            ...(recoveryCycleId !== undefined ? { recoveryCycleId } : {}),
+          },
+          this.#clock(),
+        );
+        this.#gate.setKillSwitch(true, 'inventory_cycle_state_persist_failed');
+        this.#repository.setSetting('kill_switch', 'true', this.#clock());
+        return false;
+      }
+    };
 
     if (!this.#liveEnabled) {
       reasons.push('live_execution_disabled');
@@ -616,14 +797,26 @@ export class CexLiveExecutor {
     const baseSettings = dislocation
       ? { ...this.#settings, suspiciousSpreadBps: ZERO, maxPriceDeviationBps: ZERO }
       : this.#settings;
-    const evaluationSettings = preparation
-      ? {
-          ...baseSettings,
-          safetyBufferBps: ZERO,
-          minProfitUsd: ZERO,
-          minNetProfitBps: ZERO,
-        }
-      : baseSettings;
+    const evaluationSettings =
+      preparation || recoveryBudget
+        ? {
+            ...baseSettings,
+            safetyBufferBps: ZERO,
+            minProfitUsd: ZERO,
+            minNetProfitBps: ZERO,
+          }
+        : baseSettings;
+    // The scanner signal may be much larger than the inventory actually held.
+    // Evaluate recovery fees and loss budgets against the cycle-capped quantity,
+    // otherwise a 30-USDT signal can reject a safe 10-USDT recovery.
+    const recoveryBestAsk = buyEvalBook.asks[0]?.price;
+    const recoveryRequestedNotional =
+      recoveryCycle?.entryBaseAmount && recoveryBestAsk?.gt(0)
+        ? Decimal.min(
+            request.opportunity.requestedNotional,
+            recoveryCycle.entryBaseAmount.mul(recoveryBestAsk),
+          )
+        : request.opportunity.requestedNotional;
     const evaluationInput = {
       base: buyEvalMarket.base,
       quote: buyEvalMarket.quote,
@@ -631,7 +824,7 @@ export class CexLiveExecutor {
       sellMarket: sellEvalMarket,
       buyBook: buyEvalBook,
       sellBook: sellEvalBook,
-      requestedNotional: request.opportunity.requestedNotional,
+      requestedNotional: recoveryRequestedNotional,
       settings: evaluationSettings,
       now: evaluatedAt,
       venueHealth: {
@@ -641,7 +834,15 @@ export class CexLiveExecutor {
     } as const;
     const refreshed = preparation
       ? evaluateS1Preparation(evaluationInput, preparation)
-      : evaluateS1Direction(evaluationInput);
+      : recoveryBudget && recoveryCycle
+        ? evaluateS1InventoryRecovery(evaluationInput, {
+            entryNetBps: recoveryCycle.entryNetBps,
+            minCycleNetBps: recoveryBudget.minCycleNetBps,
+            minRecoveryNetBps: recoveryBudget.minRecoveryNetBps,
+            maxRecoveryLossBps: recoveryBudget.maxRecoveryLossBps,
+            maxRecoveryLossUsd: recoveryBudget.maxRecoveryLossUsd,
+          })
+        : evaluateS1Direction(evaluationInput);
     timing.evaluationCompletedAt = this.#clock();
     if (!refreshed.valid) {
       reasons.push(...refreshed.rejectionReasons);
@@ -689,7 +890,11 @@ export class CexLiveExecutor {
       transition('PREFLIGHT_FAILED');
       return outcome('PREFLIGHT_FAILED');
     }
-    const plannedBase = refreshed.buyDepth?.executableBaseAmount ?? ZERO;
+    const executableBase = refreshed.buyDepth?.executableBaseAmount ?? ZERO;
+    const plannedBase =
+      recoveryCycle?.entryBaseAmount !== null && recoveryCycle?.entryBaseAmount !== undefined
+        ? Decimal.min(executableBase, recoveryCycle.entryBaseAmount)
+        : executableBase;
     let plannedLeg1Amount = alignAmountDown(
       exchangeAmountFromCanonical(plannedBase, buyMultiplier),
       request.buy.market.amountStep!,
@@ -809,6 +1014,17 @@ export class CexLiveExecutor {
       ),
       balanceMismatch: false,
       ...(preparation ? { preparation } : {}),
+      ...(recoveryBudget && recoveryCycle
+        ? {
+            cycleRecovery: {
+              projectedCycleNetBps: recoveryCycle.entryNetBps.plus(refreshed.netProfitBps),
+              minCycleNetBps: recoveryBudget.minCycleNetBps,
+              minRecoveryNetBps: recoveryBudget.minRecoveryNetBps,
+              maxRecoveryLossBps: recoveryBudget.maxRecoveryLossBps,
+              maxRecoveryLossUsd: recoveryBudget.maxRecoveryLossUsd,
+            },
+          }
+        : {}),
     });
     if (!decision.allowed) {
       reasons.push(...decision.reasons);
@@ -824,6 +1040,22 @@ export class CexLiveExecutor {
             preparation: {
               maxCostBps: preparation.maxCostBps.toFixed(),
               maxCostUsd: preparation.maxCostUsd.toFixed(),
+            },
+          }
+        : {}),
+      ...(recoveryBudget && recoveryCycle
+        ? {
+            cycleRecovery: {
+              cycleId: recoveryCycle.id,
+              entryNetBps: recoveryCycle.entryNetBps.toFixed(),
+              recoveryNetBps: refreshed.netProfitBps.toFixed(),
+              projectedCycleNetBps: recoveryCycle.entryNetBps
+                .plus(refreshed.netProfitBps)
+                .toFixed(),
+              minCycleNetBps: recoveryBudget.minCycleNetBps.toFixed(),
+              minRecoveryNetBps: recoveryBudget.minRecoveryNetBps.toFixed(),
+              maxRecoveryLossBps: recoveryBudget.maxRecoveryLossBps.toFixed(),
+              maxRecoveryLossUsd: recoveryBudget.maxRecoveryLossUsd.toFixed(),
             },
           }
         : {}),
@@ -921,22 +1153,51 @@ export class CexLiveExecutor {
       gateDecision: decision,
     };
 
-    const executionId = this.#repository.createExecution({
-      strategy: executionStrategy(request),
-      batchId: request.batchId,
-      status: 'PREFLIGHT_CHECK',
-      plannedNotional: refreshed.requestedNotional,
-      expectedProfit: refreshed.conservativeNetProfit,
-      openedAt: preflightAt,
-      ...(request.opportunityId !== undefined ? { opportunityId: request.opportunityId } : {}),
-      preflight,
-      metadata: {
-        opportunityKey: refreshed.opportunityKey,
-        instrumentKey: refreshed.instrumentKey,
-        direction: refreshed.direction,
-        intent,
-      },
-    });
+    if (cycleEntry) {
+      entryCycleId = this.#repository.createInventoryCycle({
+        base: buyEvalMarket.base,
+        quote: buyEvalMarket.quote,
+        buyVenue: request.buy.adapter.venueId,
+        sellVenue: request.sell.adapter.venueId,
+        entryBatchId: request.batchId,
+        entryNetBps: refreshed.netProfitBps,
+        entryNotional: refreshed.requestedNotional,
+        holdMs: cycleEntry.maxHoldMs,
+        createdAt: preflightAt,
+      });
+    }
+
+    let executionId: number;
+    try {
+      executionId = this.#repository.createExecution({
+        strategy: executionStrategy(request),
+        batchId: request.batchId,
+        status: 'PREFLIGHT_CHECK',
+        plannedNotional: refreshed.requestedNotional,
+        expectedProfit: refreshed.conservativeNetProfit,
+        openedAt: preflightAt,
+        ...(request.opportunityId !== undefined ? { opportunityId: request.opportunityId } : {}),
+        preflight,
+        metadata: {
+          opportunityKey: refreshed.opportunityKey,
+          instrumentKey: refreshed.instrumentKey,
+          direction: refreshed.direction,
+          intent,
+          ...(entryCycleId !== undefined ? { cycleId: entryCycleId } : {}),
+          ...(recoveryBudget ? { cycleId: recoveryBudget.cycleId } : {}),
+        },
+      });
+    } catch (error) {
+      if (entryCycleId !== undefined) {
+        this.#repository.failInventoryCycle(
+          entryCycleId,
+          'VOID',
+          'execution_create_failed',
+          this.#clock(),
+        );
+      }
+      throw error;
+    }
     this.#executionIds.set(request.batchId, executionId);
     this.#repository.updateExecutionPreflight(executionId, preflight);
     this.#repository.addExecutionLeg({
@@ -960,6 +1221,20 @@ export class CexLiveExecutor {
       clientOrderId: `${request.batchId}-L2`,
     });
     this.#repository.updateExecutionStatus(executionId, 'PREFLIGHT_CHECK');
+
+    if (recoveryBudget && recoveryCycle) {
+      const claimed = this.#repository.claimInventoryCycle({
+        cycleId: recoveryCycle.id,
+        recoveryBatchId: request.batchId,
+        now: preflightAt,
+      });
+      if (!claimed) {
+        reasons.push('cycle_recovery_claim_failed');
+        transition('PREFLIGHT_FAILED');
+        return outcome('PREFLIGHT_FAILED');
+      }
+      recoveryCycleId = recoveryCycle.id;
+    }
 
     // Final age check immediately before the order leaves.
     //
@@ -1001,6 +1276,10 @@ export class CexLiveExecutor {
         transition,
         safeStop,
         outcome,
+        finalizeCycle: (entryBaseAmount) =>
+          finalizeSuccessfulCycle(executionId, refreshed.netProfitBps, entryBaseAmount),
+        abortCycle: () => finalizeFailedCycleAttempt('LEG1_REJECTED'),
+        cycleMetadata: cycleExecutionMetadata,
         states: () => states,
       });
     }
@@ -1023,6 +1302,10 @@ export class CexLiveExecutor {
         transition,
         safeStop,
         outcome,
+        finalizeCycle: (entryBaseAmount) =>
+          finalizeSuccessfulCycle(executionId, refreshed.netProfitBps, entryBaseAmount),
+        abortCycle: () => finalizeFailedCycleAttempt('LEG1_REJECTED'),
+        cycleMetadata: cycleExecutionMetadata,
         states: () => states,
       });
     }
@@ -1133,6 +1416,7 @@ export class CexLiveExecutor {
         orderId: first.venueOrderId,
       });
       if (first.filled.lte(0)) {
+        finalizeFailedCycleAttempt('LEG1_REJECTED');
         transition('CLOSED');
         const closedAt = this.#clock();
         this.#repository.updateExecutionStatus(executionId, 'CLOSED', {
@@ -1147,7 +1431,12 @@ export class CexLiveExecutor {
             quoteAsset: request.buy.market.quote,
             quoteDelta: '0',
           },
-          metadata: { states: [...states], outcome: 'CLOSED', leg1Filled: '0' },
+          metadata: {
+            states: [...states],
+            outcome: 'CLOSED',
+            leg1Filled: '0',
+            ...cycleExecutionMetadata(),
+          },
         });
         return outcome('CLOSED', ZERO);
       }
@@ -1431,8 +1720,24 @@ export class CexLiveExecutor {
       );
       return safeStop('leg2_partial_fill');
     }
-    transition('CLOSED');
     const soldCanonical = canonicalAmountFromExchange(second.filled, sellMultiplier);
+    const cycleEntryBaseAmount = Decimal.max(
+      0,
+      Decimal.min(
+        soldCanonical,
+        boughtCanonical.minus(
+          baseFeeAmount({
+            fee: buyFee,
+            ...(first.feeCurrency ? { feeCurrency: first.feeCurrency } : {}),
+            base: request.buy.market.base,
+          }),
+        ),
+      ),
+    );
+    if (!finalizeSuccessfulCycle(executionId, refreshed.netProfitBps, cycleEntryBaseAmount)) {
+      return safeStop('inventory_cycle_state_persist_failed');
+    }
+    transition('CLOSED');
     const sellCanonicalAverage = second.averagePrice
       ? canonicalPriceFromExchange(second.averagePrice, sellMultiplier)
       : canonicalPriceFromExchange(sellExecutionPrice, sellMultiplier);
@@ -1496,6 +1801,7 @@ export class CexLiveExecutor {
       metadata: {
         states: [...states],
         outcome: 'CLOSED',
+        ...cycleExecutionMetadata(),
         leg1Filled: first.filled.toFixed(),
         leg2Filled: second.filled.toFixed(),
         leg1CanonicalFilled: boughtCanonical.toFixed(),
@@ -1704,6 +2010,7 @@ export class CexLiveExecutor {
         metadata: {
           states: [...plan.states()],
           outcome: 'PARALLEL_REJECTED',
+          ...plan.cycleMetadata(),
           mode: 'parallel_fok',
           submissionStartSkewMs,
           responseSkewMs,
@@ -1816,6 +2123,22 @@ export class CexLiveExecutor {
       feePaid: sellOrderState.fee,
       orderId: sellOrderState.venueOrderId,
     });
+    const parallelCycleEntryBaseAmount = Decimal.max(
+      0,
+      Decimal.min(
+        soldCanonical,
+        boughtCanonical.minus(
+          baseFeeAmount({
+            fee: buyFee,
+            ...(buyOrderState.feeCurrency ? { feeCurrency: buyOrderState.feeCurrency } : {}),
+            base: request.buy.market.base,
+          }),
+        ),
+      ),
+    );
+    if (!plan.finalizeCycle(parallelCycleEntryBaseAmount)) {
+      return plan.safeStop('inventory_cycle_state_persist_failed');
+    }
     plan.transition('CLOSED');
     const accounting = await this.reconcileClosedTrade({
       request,
@@ -1857,6 +2180,7 @@ export class CexLiveExecutor {
       metadata: {
         states: [...plan.states()],
         outcome: 'CLOSED',
+        ...plan.cycleMetadata(),
         mode: 'parallel_fok',
         submissionStartSkewMs,
         responseSkewMs,
@@ -1916,6 +2240,8 @@ export class CexLiveExecutor {
       makerAverageCanonical: order.averagePrice
         ? canonicalPriceFromExchange(order.averagePrice, makerMultiplier)
         : undefined,
+      makerFeeAmount: order.fee ?? ZERO,
+      ...(order.feeCurrency ? { makerFeeCurrency: order.feeCurrency } : {}),
       makerFeeQuote: feeInQuote({
         fee: order.fee ?? ZERO,
         feeCurrency: order.feeCurrency,
@@ -1943,6 +2269,7 @@ export class CexLiveExecutor {
         if (!reconciled.ok) return plan.safeStop(reconciled.reason);
         if (reconciled.order.filled.lte(0)) {
           plan.transition('MAKER_RECONCILING');
+          plan.abortCycle();
           plan.transition('CLOSED');
           const closedAt = this.#clock();
           this.#repository.updateExecutionStatus(plan.executionId, 'CLOSED', {
@@ -2023,21 +2350,10 @@ export class CexLiveExecutor {
         final = canceled.order;
       }
       if (final.filled.gt(0)) {
-        return this.hedgeMakerFill(plan, {
-          makerFilledCanonical: canonicalAmountFromExchange(final.filled, makerMultiplier),
-          makerAverageCanonical: final.averagePrice
-            ? canonicalPriceFromExchange(final.averagePrice, makerMultiplier)
-            : undefined,
-          makerFeeQuote: feeInQuote({
-            fee: final.fee ?? ZERO,
-            feeCurrency: final.feeCurrency,
-            base: request.buy.market.base,
-            quote: request.buy.market.quote,
-            price: makerPrice,
-          }),
-        });
+        return this.hedgeMakerFill(plan, fillFrom(final));
       }
       plan.transition('MAKER_RECONCILING');
+      plan.abortCycle();
       plan.transition('CLOSED');
       const closedAt = this.#clock();
       this.#repository.updateExecutionStatus(plan.executionId, 'CLOSED', {
@@ -2070,6 +2386,8 @@ export class CexLiveExecutor {
     fill: {
       makerFilledCanonical: Decimal;
       makerAverageCanonical: Decimal | undefined;
+      makerFeeAmount: Decimal;
+      makerFeeCurrency?: string;
       makerFeeQuote: Decimal;
     },
   ): Promise<LiveExecutionResult> {
@@ -2164,6 +2482,22 @@ export class CexLiveExecutor {
       const grossSpread = accounting?.grossSpread ?? fallback;
       const fees = accounting?.netFeesQuote ?? fill.makerFeeQuote;
       const riskProfit = accounting?.cashProfit ?? realized;
+      const cycleEntryBaseAmount = Decimal.max(
+        0,
+        Decimal.min(
+          takerFilledCanonical,
+          fill.makerFilledCanonical.minus(
+            baseFeeAmount({
+              fee: fill.makerFeeAmount,
+              ...(fill.makerFeeCurrency ? { feeCurrency: fill.makerFeeCurrency } : {}),
+              base: request.buy.market.base,
+            }),
+          ),
+        ),
+      );
+      if (!plan.finalizeCycle(cycleEntryBaseAmount)) {
+        return plan.safeStop('inventory_cycle_state_persist_failed');
+      }
       this.#repository.updateExecutionStatus(plan.executionId, 'CLOSED', {
         realizedProfit: realized,
         closedAt,
@@ -2181,6 +2515,7 @@ export class CexLiveExecutor {
         metadata: {
           states: [...plan.states()],
           outcome: 'CLOSED',
+          ...plan.cycleMetadata(),
           mode: 'maker_taker',
           makerFilledCanonical: fill.makerFilledCanonical.toFixed(),
           takerFilledCanonical: takerFilledCanonical.toFixed(),

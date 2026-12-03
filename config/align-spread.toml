@@ -1,0 +1,293 @@
+# ALIGN/USDT inventory-cycle profile for Gate.io <-> Bitget.
+#
+# This profile is fail-closed. It is intended for paper/forward validation and
+# backtests first: live_enabled, transfers, and the persisted kill switch all
+# remain closed until the operator explicitly changes them after reconciliation.
+#
+# Strategy under test:
+# - One asset only: ALIGN/USDT.
+# - One route pair only: Gate.io <-> Bitget.
+# - Use the actual base/quote balances; one open batch.
+# - Enter on the next fresh book when the cost-adjusted edge is >= 150 bps.
+# - Recover inventory by the opposite trade; never assume transfers are free.
+# - Do not calculate holding-price PnL as strategy profit.
+#
+# The generic S1 suspicious-spread veto exists to catch broken/stale books, not
+# to cap genuine arbitrage. ALIGN historically printed executable edges well
+# above 200 bps, so this profile disables the generic gross-spread and
+# cross-venue price-deviation vetoes. It keeps depth, freshness, fee,
+# precision, venue-health, net-edge, and FOK checks in force.
+#
+# Reproduce the inventory-ledger evidence with the account's actual free
+# balances. These are balance inputs, not a fixed notional cap:
+#   ARB_SOCKS_PROXY=socks5://127.0.0.1:10808 npm run backtest:cycles -- \
+#     --config config/align-spread.toml --venues gateio,bitget --bases ALIGN \
+#     --quote USDT --days 34 --timeframe 5m --sizing-mode balances --notional 0 \
+#     --buy-quote-balance-usd "$BUY_QUOTE_BALANCE_USD" \
+#     --sell-base-balance "$SELL_BASE_BALANCE" \
+#     --thresholds-bps 150 --min-cycle-net-bps 100 \
+#     --recovery-min-bps -50 --max-unhedged-base-usd 0.02 \
+#     --max-hold-ms 14400000 --min-history-coverage 0.5 \
+#     --until 2026-11-20T18:55:15.126Z \
+#     --out data/backtest-cycle-align-final-5m-34d.json
+
+[scanner]
+# Execution venues only. Discovery can use config/discovery.toml.
+enabled_venues = ['gateio', 'bitget']
+monitor_only_venues = []
+quote_currency = "USDT"
+asset_universe_mode = "explicit"
+base_assets = ["ALIGN"]
+quote_currencies = ["USDT"]
+max_base_assets = 1
+fetch_concurrency = 2
+scan_interval_hot_ms = 30000
+scan_interval_top100_ms = 120000
+scan_interval_top500_ms = 600000
+signal_cooldown_ms = 5000
+
+# One batch sizes from fresh book depth and actual balances. Zero means no
+# fixed notional cap; preflight still enforces available quote/base and depth.
+max_order_notional = "0"
+min_sizing_notional = "3"
+
+# ALIGN is a long-tail spot market. Do not make a quiet book look stale just
+# because the exchange has not printed for a few seconds; the executor still
+# pulls fresh REST books and requires FOK before submission.
+max_orderbook_age_ms = 20000
+max_feed_latency_ms = 20000
+max_freeze_ms = 10000
+feed_mode = 'websocket'
+ws_max_book_age_ms = 5000
+ws_max_subscriptions = 20
+ws_max_reconnect_attempts = 5
+ws_rest_fallback_per_venue = 4
+ws_scan_interval_ms = 100
+orderbook_depth = 20
+
+# Cost-adjusted entry eligibility: at least 150 bps after fees and the 2 bps
+# safety buffer. A larger spread is still eligible; this is a floor, not a ceiling.
+min_net_profit_bps = 150
+safety_buffer_bps = 2
+min_profit_usd = "0.01"
+max_slippage_bps = 30
+max_gas_cost_usd = "0.50"
+max_transfer_tax_bps = 0
+max_pair_skew_ms = 3000
+min_reliability_score = '0.3'
+
+# Zero disables only these generic outlier vetoes. The book still has to pass
+# order-book validation, depth, precision, fees, health, and the 150 bps entry
+# edge. Do not copy these two zeros into broad discovery profiles.
+max_price_deviation_bps = 0
+suspicious_spread_bps = 0
+
+# Prefer a clean S1 price dislocation over the separate one-venue
+# DISLOCATION strategy. The normal S1 path is sufficient for a two-venue
+# inventory cycle and has the tighter identity/route checks.
+dislocation_enabled = false
+prefilter_enabled = true
+# Keep low-edge reverse candidates long enough for the executor to evaluate
+# them against an OPEN inventory cycle. Rejected signals remain valid=false and
+# the normal entry threshold stays 150 bps.
+prefilter_floor_bps = -50
+incremental_evaluation = true
+route_cooldown_ms = 5000
+hot_scan_debounce_ms = 25
+hot_depth_levels = 3
+hot_scan_budget_ms = 250
+hot_near_miss_bps = 10
+hot_subscription_refresh_ms = 5000
+hot_seed_enabled = true
+hot_seed_lookback_ms = 86400000
+hot_seed_limit = 2
+hot_seed_ttl_ms = 3600000
+record_feed = false
+record_feed_dir = 'data/feed'
+ws_reconnect_min_ms = 1000
+ws_reconnect_max_ms = 30000
+
+# The two-leg FOK path re-evaluates both books; do not use maker assumptions.
+rebalance_cost_bps = 0
+execution_mode = 'taker_taker'
+maker_fill_probability = '0.5'
+optimal_sizing = true
+sizing_step = "0.01"
+max_sizing_candidates_per_cycle = 8
+sizing_samples = 8
+persist_snapshots = true
+scan_interval_ms = 5000
+fee_file = 'data/fees.json'
+
+# Keep non-S1 strategy work off in this profile.
+max_triangular_paths = 0
+max_candidates_per_cycle = 10
+max_hops = 2
+max_legs_per_currency = 2
+cross_venue_mode = "off"
+max_venue_switches = 1
+require_balances_for_s1 = false
+balance_max_age_ms = 60000
+balance_safety_buffer_bps = 100
+min_buy_quote_reserve_usd = "0.5"
+# The read-only scanner has no private balance feed. Discovery must still work
+# while live is closed; the executor performs the authoritative balance and
+# reserve checks during preflight before any order can be submitted.
+min_top_depth_qty = "0"
+liquidity_top_levels = 5
+liquidity_multiple = "1.5"
+
+[execution]
+# Explicitly closed. The operator must perform reconciliation and release the
+# persisted kill switch before any live submission.
+live_enabled = false
+kill_switch = true
+manual_confirmation = true
+# serial FOK is the default until both private account paths are independently
+# verified. The auto supervisor still applies its own persisted gates.
+leg_mode = 'serial'
+max_open_batches = 1
+daily_max_loss_usd = "20"
+handoff_max_age_ms = 15000
+requests_per_second = 5
+ioc_venues = []
+fok_venues = ['gateio', 'bitget']
+
+[auto_rotation]
+# The supervisor may be started explicitly for paper/forward operation, but it
+# exits immediately while live_enabled or the persisted gate is closed.
+enabled = true
+poll_interval_ms = 100
+balance_refresh_ms = 1000
+preflight_balance_max_age_ms = 3000
+preflight_open_order_max_age_ms = 3000
+preflight_hot_book_max_age_ms = 1200
+max_signal_age_ms = 5000
+max_preflight_ms = 2500
+cooldown_ms = 5000
+max_consecutive_failures = 2
+heartbeat_file = 'data/align-rotation-executor.heartbeat.json'
+
+[auto_rotation.cycle_recovery]
+# A normal entry opens a bounded inventory cycle. Only the exact reverse route
+# may close it. The recovery leg may cost up to 50 bps, but the combined entry
+# plus recovery cycle must still clear 100 bps before either order is allowed.
+# With balance sizing the cycle can be much larger than the historical sample,
+# so this loss budget must not cap a legitimate recovery at a fixed-notional scale.
+enabled = true
+min_cycle_net_bps = 100
+min_recovery_net_bps = -50
+max_recovery_loss_bps = 200
+max_recovery_loss_usd = "5"
+max_hold_ms = 14400000
+
+[auto_rotation.preparation]
+# No ALIGN calibration exists yet. Never seed based on an unvalidated reversion
+# probability; signal-driven inventory seeding below is separate and bounded.
+enabled = false
+max_notional = '5'
+min_stable_ms = 30000
+calibration_file = 'config/s1-prep-calibration.json'
+min_reverse_probability = '0.55'
+min_expected_value_bps = '0'
+min_expected_value_usd = '0'
+max_hold_ms = 14400000
+
+[auto_rotation.residual_hedge]
+# If one FOK leg fills and the other does not, allow a bounded recovery. This
+# may realize up to 1 USDT of loss; unknown orders never enter this path, and a
+# still-unresolved exposure keeps the kill switch latched.
+enabled = true
+max_loss_usd = '1'
+max_baseline_age_ms = 60000
+book_max_age_ms = 3000
+book_max_exchange_age_ms = 300000
+max_attempts = 3
+retry_delay_ms = 400
+allow_counterparty_hedge = true
+
+[auto_rotation.inventory]
+# Inventory restoration is the core of the strategy. Do not rely on
+# withdrawals: when the opposite trade is unavailable, the cycle expires and
+# remains visible rather than being counted as profit.
+enabled = true
+seed_notional_usd = '0'
+min_quote_reserve_usd = '0.5'
+min_executable_buy_usd = '3'
+min_useful_notional_usd = '3'
+min_stable_ms = 3000
+max_pair_deviation_bps = 30
+max_price_drift_bps = 100
+check_interval_ms = 1000
+retry_cooldown_ms = 60000
+rebalance_enabled = true
+max_rebalance_loss_usd = '5'
+max_rebalance_cost_fraction = '0.5'
+min_rebalance_edge_bps = 100
+rebalance_signal_max_age_ms = 5000
+require_signal_for_seed = true
+
+[[auto_rotation.pairs]]
+base = 'ALIGN'
+quote = 'USDT'
+venues = ['gateio', 'bitget']
+max_notional = '0'
+
+[transfers]
+# ALIGN withdrawal fees/minimums are not validated for a transfer recovery.
+# Keep transfers disabled; reverse trading is the only modeled restoration path.
+enabled = false
+require_manual_confirmation = true
+release_mode = 'manual'
+max_in_flight_batches = 1
+max_legs_per_batch = 2
+max_balance_age_ms = 300000
+poll_interval_ms = 15000
+withdrawal_timeout_ms = 900000
+deposit_timeout_ms = 1800000
+min_net_edge_bps = '5'
+max_cost_usd = '0.5'
+max_arrival_ms = 1800000
+
+[account_status]
+enabled = false
+refresh_ms = 60000
+stale_ms = 180000
+require_ip_whitelist = false
+allow_shared_trade_withdrawal_key = false
+block_on_ip_whitelist_change = true
+block_on_account_id_change = true
+block_on_account_mode_change = true
+
+[fees.gateio]
+# Gate effective spot taker: 9.9 bps gross with operator-confirmed 70% rebate.
+# Reproduced by the 34-day backtest as 2.97 bps.
+taker_bps = 9.9
+maker_bps = 9.9
+rebate_pct = 70
+
+[fees.bitget]
+# Conservative account assumption for backtests: 10 bps taker with no rebate.
+# If the live account rebate is confirmed later, overriding this changes the
+# economics; do not silently assume a rebate here.
+taker_bps = 10
+maker_bps = 10
+rebate_pct = 0
+
+[database]
+path = "data/align-spread.sqlite"
+
+[api]
+host = "127.0.0.1"
+port = 8790
+
+[bsc]
+enabled = false
+primary_provider = "0x"
+backup_provider = "1inch"
+token_symbols = ["USDT"]
+bnb_usd = "600"
+slippage_bps = 10
+inventory_mode = true
+estimated_transfer_arrival_ms = 900000
+max_transfer_arrival_ms = 1800000

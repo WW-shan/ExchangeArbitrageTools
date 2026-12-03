@@ -130,6 +130,41 @@ describe('executor configuration', () => {
     ).toThrow('requests_per_second');
   });
 
+  it('loads the ALIGN spread profile with balance-sized pair and all live gates closed', () => {
+    const config = loadExecutorConfig(resolve('config/align-spread.toml'), {});
+    expect(config.liveEnabled).toBe(false);
+    expect(config.killSwitch).toBe(true);
+    expect(config.manualConfirmation).toBe(true);
+    expect(config.maxOpenBatches).toBe(1);
+    expect(config.riskLimits.maxOrderNotional.toFixed()).toBe('0');
+    expect(config.riskLimits.minNetProfitBps.toFixed()).toBe('150');
+    expect(config.settings.safetyBufferBps.toFixed()).toBe('2');
+    expect(config.transfers.enabled).toBe(false);
+    expect(config.transfers.allowlist).toEqual([]);
+    expect(config.autoRotation.enabled).toBe(true);
+    expect(config.autoRotation.pairs).toHaveLength(1);
+    expect(config.autoRotation.pairs[0]).toMatchObject({
+      base: 'ALIGN',
+      quote: 'USDT',
+      venues: ['gateio', 'bitget'],
+    });
+    expect(config.autoRotation.pairs[0]?.maxNotional.toFixed()).toBe('0');
+    expect(config.autoRotation.maxSignalAgeMs).toBe(5000);
+    expect(config.autoRotation.maxPreflightMs).toBe(2500);
+    expect(config.autoRotation.residualHedge.enabled).toBe(true);
+    expect(config.autoRotation.residualHedge.allowCounterpartyHedge).toBe(true);
+    expect(config.autoRotation.inventory.enabled).toBe(true);
+    expect(config.autoRotation.inventory.rebalanceEnabled).toBe(true);
+    expect(config.autoRotation.cycleRecovery).toMatchObject({
+      enabled: true,
+      minCycleNetBps: new Decimal('100'),
+      minRecoveryNetBps: new Decimal('-50'),
+      maxRecoveryLossBps: new Decimal('200'),
+      maxRecoveryLossUsd: new Decimal('5'),
+      maxHoldMs: 14_400_000,
+    });
+  });
+
   it('accepts an explicitly selected parallel FOK mode', () => {
     const path = configWith([[`leg_mode = 'serial'`, `leg_mode = 'parallel_fok'`]]);
     expect(loadExecutorConfig(path, {}).legMode).toBe('parallel_fok');
@@ -360,6 +395,70 @@ max_notional = '20'
         {},
       ),
     ).toThrow('calibration_file');
+  });
+
+  it('parses bounded inventory-cycle recovery settings', () => {
+    const config = loadExecutorConfig(
+      configWithAppendix(`
+[auto_rotation]
+enabled = true
+max_signal_age_ms = 5000
+
+[auto_rotation.cycle_recovery]
+enabled = true
+min_cycle_net_bps = '100'
+min_recovery_net_bps = '-50'
+max_recovery_loss_bps = '50'
+max_recovery_loss_usd = '0.10'
+max_hold_ms = 14400000
+
+[[auto_rotation.pairs]]
+base = 'ALIGN'
+quote = 'USDT'
+max_notional = '14'
+`),
+      {},
+    );
+
+    expect(config.autoRotation.cycleRecovery.enabled).toBe(true);
+    expect(config.autoRotation.cycleRecovery.minCycleNetBps.toFixed()).toBe('100');
+    expect(config.autoRotation.cycleRecovery.minRecoveryNetBps.toFixed()).toBe('-50');
+    expect(config.autoRotation.cycleRecovery.maxRecoveryLossBps.toFixed()).toBe('50');
+    expect(config.autoRotation.cycleRecovery.maxRecoveryLossUsd.toFixed()).toBe('0.1');
+    expect(config.autoRotation.cycleRecovery.maxHoldMs).toBe(14_400_000);
+  });
+
+  it('rejects a recovery budget that exceeds its loss ceiling or an unbounded hold', () => {
+    const recovery = (values: string): string => `
+[auto_rotation]
+enabled = true
+max_signal_age_ms = 5000
+
+[auto_rotation.cycle_recovery]
+enabled = true
+${values}
+
+[[auto_rotation.pairs]]
+base = 'ALIGN'
+quote = 'USDT'
+max_notional = '14'
+`;
+
+    expect(() =>
+      loadExecutorConfig(configWithAppendix(recovery(`min_cycle_net_bps = '-1'`)), {}),
+    ).toThrow('min_cycle_net_bps');
+    expect(() =>
+      loadExecutorConfig(
+        configWithAppendix(
+          recovery(`min_recovery_net_bps = '-60'
+max_recovery_loss_bps = '50'`),
+        ),
+        {},
+      ),
+    ).toThrow('max_recovery_loss_bps');
+    expect(() =>
+      loadExecutorConfig(configWithAppendix(recovery(`max_hold_ms = 604800001`)), {}),
+    ).toThrow('max_hold_ms');
   });
 
   it('parses gross venue fees with a rebate percentage', () => {
