@@ -8,9 +8,9 @@
 `scripts/discover-candidates.ts` 原来把交易所写死成 `['gateio','bitget']`，
 并且要求**双向可提币**才进入候选。两条限制叠加，把真正的机会全部排除了：
 
-| 限制 | 后果 |
-| --- | --- |
-| 只扫两所 | 看不到第三所的系统性价差 |
+| 限制         | 后果                                           |
+| ------------ | ---------------------------------------------- |
+| 只扫两所     | 看不到第三所的系统性价差                       |
 | 要求双向提币 | 库存轮转模型不需要提币，却因此排除了低流动性币 |
 
 2026-11-19 用原工具扫 413 个共同币：`none. Nothing on Gate x Bitget clears fees`。
@@ -34,28 +34,28 @@ venues: gateio,bitget,weex | shared USDT bases: 701, candidates: 120
 
 64 个币出现 >= 20 bps 净价差，其中 20 个 **5/5 轮全部命中**：
 
-| 币 | 方向 | 最好净价差 |
-| --- | --- | --- |
-| CP/USDT | weex -> gateio | 985 bps |
-| CP/USDT | weex -> bitget | 952 bps |
-| CT/USDT | weex -> bitget | 754 bps |
-| CC/USDT | weex -> bitget | 488 bps |
-| GWEI/USDT | weex -> gateio | 430 bps |
-| PRL/USDT | weex -> bitget | 261 bps |
-| CYS/USDT | weex -> bitget | 252 bps |
+| 币        | 方向           | 最好净价差 |
+| --------- | -------------- | ---------- |
+| CP/USDT   | weex -> gateio | 985 bps    |
+| CP/USDT   | weex -> bitget | 952 bps    |
+| CT/USDT   | weex -> bitget | 754 bps    |
+| CC/USDT   | weex -> bitget | 488 bps    |
+| GWEI/USDT | weex -> gateio | 430 bps    |
+| PRL/USDT  | weex -> bitget | 261 bps    |
+| CYS/USDT  | weex -> bitget | 252 bps    |
 
 ## 4. 关键判据：这些机会是真的吗
 
 WEEX 的盘口经常**冻结**，所以「有价差」不等于「能成交」。
 用 25 秒、10 次采样测 top-of-book 唯一值数量：
 
-| 币 | weex 唯一值 | gateio 唯一值 | 结论 |
-| --- | --- | --- | --- |
-| CP/USDT | **1** | 4 | WEEX 冻结，假信号 |
-| CT/USDT | **1** | 7 | WEEX 冻结，假信号 |
-| GWEI/USDT | **1** | 2 | WEEX 冻结，假信号 |
-| PRL/USDT | **1** | 3 | WEEX 冻结，假信号 |
-| **CC/USDT** | **6** | 3 | **两边都在动，真机会** |
+| 币          | weex 唯一值 | gateio 唯一值 | 结论                   |
+| ----------- | ----------- | ------------- | ---------------------- |
+| CP/USDT     | **1**       | 4             | WEEX 冻结，假信号      |
+| CT/USDT     | **1**       | 7             | WEEX 冻结，假信号      |
+| GWEI/USDT   | **1**       | 2             | WEEX 冻结，假信号      |
+| PRL/USDT    | **1**       | 3             | WEEX 冻结，假信号      |
+| **CC/USDT** | **6**       | 3             | **两边都在动，真机会** |
 
 这和 2026-11-18 Bitget WARD 那张挂了 13 小时的 12391.31 WARD 买单是同一类陷阱：
 **价格不动 + 数量不动 = 没人真的在交易**。
@@ -80,14 +80,14 @@ WEEX 的盘口经常**冻结**，所以「有价差」不等于「能成交」�
 
 ### 单笔收益测算
 
-| 项目 | 数值 |
-| --- | --- |
-| 买入（WEEX ask） | 0.0781 |
-| 卖出（Gate bid） | 0.0820 |
-| 毛价差 | 约 500 bps |
-| 手续费（10 + 2.97） | 约 13 bps |
-| 净价差 | **约 487 bps** |
-| 3 USDT 单笔毛利 | **约 0.146 USDT** |
+| 项目                | 数值              |
+| ------------------- | ----------------- |
+| 买入（WEEX ask）    | 0.0781            |
+| 卖出（Gate bid）    | 0.0820            |
+| 毛价差              | 约 500 bps        |
+| 手续费（10 + 2.97） | 约 13 bps         |
+| 净价差              | **约 487 bps**    |
+| 3 USDT 单笔毛利     | **约 0.146 USDT** |
 
 3 USDT 是 Gate 的最小可执行金额。按当前余额（Gate 9.23 + Bitget 5.08 USDT）
 可以连续做十几笔，不需要提币——**库存轮转**即可。
@@ -96,14 +96,14 @@ WEEX 的盘口经常**冻结**，所以「有价差」不等于「能成交」�
 
 六个币的同一时刻盘口：
 
-| 币 | gateio spread | weex spread | 差 |
-| --- | --- | --- | --- |
-| CP/USDT | -21 bps | **-129 bps** | 108 |
-| CT/USDT | -11 bps | **-81 bps** | 70 |
-| GWEI/USDT | -26 bps | **-73 bps** | 47 |
-| CC/USDT | -4 bps | **-58 bps** | 54 |
-| PRL/USDT | -18 bps | **-122 bps** | 104 |
-| IRYS/USDT | -28 bps | **-91 bps** | 63 |
+| 币        | gateio spread | weex spread  | 差  |
+| --------- | ------------- | ------------ | --- |
+| CP/USDT   | -21 bps       | **-129 bps** | 108 |
+| CT/USDT   | -11 bps       | **-81 bps**  | 70  |
+| GWEI/USDT | -26 bps       | **-73 bps**  | 47  |
+| CC/USDT   | -4 bps        | **-58 bps**  | 54  |
+| PRL/USDT  | -18 bps       | **-122 bps** | 104 |
+| IRYS/USDT | -28 bps       | **-91 bps**  | 63  |
 
 WEEX 的买卖价差比其他所宽 **47-108 bps**。这是低流动性所的正常特征，
 也意味着 **weex 买 / 大所卖** 这个方向天然占优。
