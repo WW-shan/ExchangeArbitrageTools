@@ -23,7 +23,9 @@ const arg = (name, fallback) => {
 const rounds = Number(arg('--rounds', '2000'));
 
 const books = [];
-for await (const line of createInterface({ input: createReadStream(resolve(here, 'depth-rs/cases.jsonl')) })) {
+for await (const line of createInterface({
+  input: createReadStream(resolve(here, 'depth-rs/cases.jsonl')),
+})) {
   if (!line.trim()) continue;
   const record = JSON.parse(line);
   if (record.fn !== 'calculateSellDepthByBase') continue;

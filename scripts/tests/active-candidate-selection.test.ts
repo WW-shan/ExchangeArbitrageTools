@@ -314,7 +314,9 @@ function buildFixture(input: {
     at: input.at + 1,
     transient: input.transient ?? true,
     reverse: input.reverse ?? false,
-    tradeEvidence: input.episodeTradeEvidence,
+    ...(input.episodeTradeEvidence === undefined
+      ? {}
+      : { tradeEvidence: input.episodeTradeEvidence }),
   });
   return { database, jsonl: jsonlPath };
 }

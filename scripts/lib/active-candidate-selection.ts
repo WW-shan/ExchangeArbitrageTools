@@ -171,7 +171,7 @@ interface JsonlSelectionGroup {
 }
 
 interface JsonlSelectedMarket {
-  venueId: string;
+  venueId: ActiveCandidateVenue;
   exchangeSymbol: string;
   unifiedSymbol: string;
   base: string;
@@ -573,7 +573,7 @@ function tradeAggregate(
          FROM public_trades
         WHERE venue_id = ? AND exchange_symbol = ? AND local_received_at >= ?`,
     )
-    .get(venueId, exchangeSymbol, windowStart) as RawTradeAggregate;
+    .get(venueId, exchangeSymbol, windowStart) as unknown as RawTradeAggregate;
   const tradeCount = Number(row.trade_count ?? 0);
   const knownAggressorCount = Number(row.known_count ?? 0);
   return {
@@ -708,7 +708,7 @@ function episodeAggregate(
          FROM realtime_spread_episodes
         WHERE identity_key = ? AND last_observed_at >= ?`,
     )
-    .get(identityKey, windowStart) as RawEpisodeAggregate;
+    .get(identityKey, windowStart) as unknown as RawEpisodeAggregate;
   return {
     episodeCount: Number(row.episode_count ?? 0),
     transientEpisodeCount: Number(row.transient_count ?? 0),

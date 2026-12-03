@@ -11,8 +11,9 @@
  *
  *   npx tsx scripts/discover-candidates.ts [--min-net-bps 30] [--samples 20]
  */
-import { Decimal } from '@arb/core';
+import { Decimal, type CurrencyMetadata } from '@arb/core';
 import { createCexAdapter, createPublicRuntime } from '@arb/venues-cex';
+import { assessDiscoveryAsset } from '../apps/scanner/src/discovery-assets.js';
 
 function arg(name: string, fallback: string): string {
   const at = process.argv.indexOf(name);
@@ -25,11 +26,13 @@ const intervalMs = Math.max(1000, Number(arg('--interval-ms', '5000')));
 const minVolumeUsd = Number(arg('--min-volume-usd', '200'));
 const maxVolumeUsd = Number(arg('--max-volume-usd', '5000000'));
 const maxBases = Number(arg('--max-bases', '40'));
+const timeoutMs = Math.max(1000, Number(arg('--timeout-ms', '60000')));
 const proxyUrl = process.env.ARB_PROXY_URL ?? 'socks5://127.0.0.1:10808';
 // Withdrawal is disabled by default: a two-venue rotation recycles inventory
 // between the venues instead of moving coins, so requiring a transfer route
 // excludes exactly the low-liquidity assets that show spreads.
 const requireTransfer = process.argv.includes('--require-transfer');
+const allowUnknownAssets = process.argv.includes('--allow-unknown-assets');
 const venues = arg('--venues', 'gateio,bitget')
   .split(',')
   .map((value) => value.trim().toLowerCase())
@@ -48,7 +51,7 @@ const feeOf = (venueId: string): number => FEES[venueId] ?? 10;
 
 const runtime = createPublicRuntime(8);
 const adapters = new Map(
-  venues.map((venueId) => [venueId, createCexAdapter(venueId, runtime, { proxyUrl })]),
+  venues.map((venueId) => [venueId, createCexAdapter(venueId, runtime, { proxyUrl, timeoutMs })]),
 );
 
 interface MarketRow {
@@ -58,16 +61,18 @@ interface MarketRow {
 }
 
 /** Can this asset be withdrawn on one venue and deposited on the other? */
-type NetworkRow = { network: string; withdraw: boolean; deposit: boolean };
-
 function transferable(
-  currencyMaps: Map<string, Map<string, unknown>>,
+  currencyMaps: ReadonlyMap<string, readonly CurrencyMetadata[]>,
   base: string,
   fromVenue: string,
   toVenue: string,
 ): boolean {
-  const left = currencyMaps.get(fromVenue)?.get(base) as NetworkRow[] | undefined;
-  const right = currencyMaps.get(toVenue)?.get(base) as NetworkRow[] | undefined;
+  const left = currencyMaps
+    .get(fromVenue)
+    ?.find((currency) => currency.code.trim().toUpperCase() === base)?.networks;
+  const right = currencyMaps
+    .get(toVenue)
+    ?.find((currency) => currency.code.trim().toUpperCase() === base)?.networks;
   if (!left || !right) return false;
   const ALIAS: Record<string, string> = {
     BASE: 'base',
@@ -81,7 +86,9 @@ function transferable(
   for (const l of left) {
     for (const r of right) {
       if (norm(l.network) !== norm(r.network)) continue;
-      if (l.withdraw && r.deposit && r.withdraw && l.deposit) return true;
+      if (l.withdrawEnabled && r.depositEnabled && r.withdrawEnabled && l.depositEnabled) {
+        return true;
+      }
     }
   }
   return false;
@@ -89,7 +96,7 @@ function transferable(
 
 async function main(): Promise<void> {
   const markets = new Map<string, Map<string, MarketRow>>();
-  const currencies = new Map<string, Map<string, unknown>>();
+  const currencies = new Map<string, readonly CurrencyMetadata[]>();
 
   await Promise.all(
     venues.map(async (venueId) => {
@@ -114,19 +121,7 @@ async function main(): Promise<void> {
         }
       }
       markets.set(venueId, rows);
-      currencies.set(
-        venueId,
-        new Map(
-          currencyRows.map((c) => [
-            c.code.trim().toUpperCase(),
-            c.networks.map((n) => ({
-              network: n.network,
-              withdraw: n.withdrawEnabled,
-              deposit: n.depositEnabled,
-            })),
-          ]),
-        ),
-      );
+      currencies.set(venueId, currencyRows);
     }),
   );
 
@@ -165,6 +160,7 @@ async function main(): Promise<void> {
     string,
     { base: string; bestBps: number; direction: string; seen: number; bestSizeUsd: number }
   >();
+  const identityCounts = { sameAsset: 0, differentAsset: 0, unknown: 0 };
 
   for (let round = 1; round <= samples; round += 1) {
     for (const base of tradeable) {
@@ -174,6 +170,21 @@ async function main(): Promise<void> {
           const buyMarket = markets.get(buyVenue)?.get(base);
           const sellMarket = markets.get(sellVenue)?.get(base);
           if (!buyMarket || !sellMarket) continue;
+          const identity = assessDiscoveryAsset({
+            symbol: base,
+            buyVenue,
+            sellVenue,
+            currenciesByVenue: currencies,
+          });
+          if (identity.status === 'different-asset') {
+            identityCounts.differentAsset += 1;
+            continue;
+          }
+          if (identity.status === 'unknown' && !allowUnknownAssets) {
+            identityCounts.unknown += 1;
+            continue;
+          }
+          if (identity.status === 'same-asset') identityCounts.sameAsset += 1;
           try {
             const [buyBook, sellBook] = await Promise.all([
               adapters.get(buyVenue)!.fetchOrderBook(buyMarket.symbol, 10),
@@ -231,6 +242,11 @@ async function main(): Promise<void> {
 
   const ranked = [...hits.values()].sort((a, b) => b.seen - a.seen || b.bestBps - a.bestBps);
   console.log(`\ncandidates with >= ${minNetBps} bps net, over ${samples} rounds:`);
+  console.log(
+    `asset identity checks: same=${identityCounts.sameAsset}` +
+      ` different=${identityCounts.differentAsset}` +
+      ` unknown=${identityCounts.unknown}${allowUnknownAssets ? ' (unknown allowed)' : ''}`,
+  );
   if (ranked.length === 0) {
     console.log(`  none. Nothing across ${venues.join('/')} clears fees right now.`);
   }

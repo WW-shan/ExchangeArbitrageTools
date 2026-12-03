@@ -18,7 +18,6 @@ import type {
   MarketTradeEvidence,
   RealtimeTradeStreamManager,
   TradeEvidenceClass,
-  TradeStreamGroup,
   TradeStreamReport,
 } from './realtime-trade-stream.js';
 
@@ -1459,7 +1458,6 @@ export class SpreadEpisodeTracker {
     const observedAt = positiveTimestamp(input.observedAt, 'episode observedAt');
     const fingerprint = executableStateFingerprint(input.event);
     let episode = this.#open.get(input.directionKey);
-    const isNew = episode === undefined;
     if (!episode) {
       episode = {
         episodeId: randomUUID(),
@@ -2066,7 +2064,6 @@ class RealtimeDiscoveryRunner {
   readonly #deduper: CandidateEventDeduper;
   readonly #episodeTracker: SpreadEpisodeTracker;
   readonly #rejectionReasons: Record<string, number> = {};
-  readonly #tradeEvidenceReported = new Set<string>();
   readonly #selectionRounds: RealtimeSelectionRoundSummary[] = [];
   readonly #startedAt: number;
   readonly #previousPinnedGroupKeys = new Set<string>();

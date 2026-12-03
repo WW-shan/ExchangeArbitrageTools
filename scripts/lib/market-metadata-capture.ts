@@ -134,7 +134,7 @@ export interface MarketMetadataCaptureBundle {
   requestedSymbols: readonly string[] | 'all';
   aliases: Array<
     ExchangeSymbolAlias & {
-      chain: 'bsc' | typeof UNKNOWN;
+      chain: string | typeof UNKNOWN;
       contract: string | typeof UNKNOWN;
       evidence: ContractEvidence[];
       source: string;
@@ -441,7 +441,7 @@ function captureOneMarket(input: {
   precisionMode?: number;
   currency?: CcxtCurrencyLike;
   identity?: AssetIdentityRequest;
-  feeOverrides?: FeeOverrideInput;
+  feeOverrides?: { makerBps?: string; takerBps?: string };
 }): CapturedMarketMetadata {
   const market = input.market;
   const exchangeSymbol = String(market.symbol ?? '')

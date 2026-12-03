@@ -50,6 +50,7 @@ const INVENTORY_PATH = resolve('.audit-tmp/ds-group-n-inventory.json');
 const EMPTY_TRADES_DB = resolve('.audit-tmp/ds-group-n-empty-trades.sqlite');
 const PREPARED_DIR = resolve('.audit-tmp/ds-group-n-prepared');
 const H_OUT_DIR = resolve('data/backtests/ds-group-h');
+// DS-H is a superseded quote-fee ledger. Its historical outputs are not strict evidence.
 const H_OUTPUT_CUTOFF_MS = Date.parse('2026-12-02T01:08:00.000Z');
 const H_REUSABLE_MARKETS = new Set(['AEON', 'IR', 'KAT', 'KNC']);
 const REPLAY = resolve('scripts/ds-group-h-replay.ts');

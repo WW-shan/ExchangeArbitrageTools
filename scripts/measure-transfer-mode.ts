@@ -1,9 +1,11 @@
-import { DatabaseSync } from "node:sqlite";
-import { Decimal, assessTransferability } from "@arb/core";
+import { DatabaseSync } from 'node:sqlite';
+import { assessTransferability } from '@arb/core';
 
-const db = new DatabaseSync("data/rotation.sqlite", { readOnly: true });
+const db = new DatabaseSync('data/rotation.sqlite', { readOnly: true });
 const rows = db
-  .prepare("SELECT venue_id, currency, network, withdraw_enabled, deposit_enabled FROM exchange_currencies")
+  .prepare(
+    'SELECT venue_id, currency, network, withdraw_enabled, deposit_enabled FROM exchange_currencies',
+  )
   .all() as Array<Record<string, unknown>>;
 
 const byVenue = new Map<string, Map<string, any[]>>();
@@ -19,7 +21,6 @@ for (const row of rows) {
         network: String(row.network),
         withdrawEnabled: Boolean(row.withdraw_enabled),
         depositEnabled: Boolean(row.deposit_enabled),
-
       },
     ],
   });
@@ -28,7 +29,7 @@ for (const row of rows) {
 }
 
 const volumes = JSON.parse(
-  (await import("node:fs")).readFileSync("data/tmp-volumes.json", "utf8"),
+  (await import('node:fs')).readFileSync('data/tmp-volumes.json', 'utf8'),
 ) as Record<string, Array<[string, number]>>;
 const gate = new Map(volumes.gateio);
 const bitget = new Map(volumes.bitget);
@@ -58,22 +59,22 @@ for (const base of shared) {
   if (minVolume < 200 || minVolume > 5_000_000) continue;
   const result = assessTransferability({
     symbol: base,
-    leftVenue: "gateio",
-    rightVenue: "bitget",
-    left: currenciesFor("gateio", base),
-    right: currenciesFor("bitget", base),
+    leftVenue: 'gateio',
+    rightVenue: 'bitget',
+    left: currenciesFor('gateio', base),
+    right: currenciesFor('bitget', base),
   });
   counts[result.verdict] = (counts[result.verdict] ?? 0) + 1;
-  if (result.verdict === "transferable") {
+  if (result.verdict === 'transferable') {
     roundTrip += 1;
     inventoryEligible += 1;
     continue;
   }
-  if (result.verdict === "unknown") {
+  if (result.verdict === 'unknown') {
     unlisted += 1;
     continue;
   }
-  if (result.reasons.includes("no_shared_chain")) {
+  if (result.reasons.includes('no_shared_chain')) {
     noSharedChain += 1;
     continue;
   }
@@ -82,12 +83,14 @@ for (const base of shared) {
   if (recovered.length < 20) recovered.push(`${base}(${result.verdict})`);
 }
 
-console.log("verdicts:", counts);
-console.log("round-trip eligible:", roundTrip);
-console.log("inventory-mode eligible:", inventoryEligible);
-console.log("rejected: no shared chain (identity risk):", noSharedChain);
-console.log("rejected: not listed on both:", unlisted);
-console.log("\nunlocked by inventory mode (" + recovered.length + "+):");
-console.log("  " + recovered.join(", "));
+console.log('verdicts:', counts);
+console.log('round-trip eligible:', roundTrip);
+console.log('inventory-mode eligible:', inventoryEligible);
+console.log('rejected: no shared chain (identity risk):', noSharedChain);
+console.log('rejected: not listed on both:', unlisted);
+console.log('\nunlocked by inventory mode (' + recovered.length + '+):');
+console.log('  ' + recovered.join(', '));
 const pct = ((inventoryEligible - roundTrip) / Math.max(1, roundTrip)) * 100;
-console.log(`\ngain: +${inventoryEligible - roundTrip} pairs (+${pct.toFixed(0)}% vs round-trip-only)`);
+console.log(
+  `\ngain: +${inventoryEligible - roundTrip} pairs (+${pct.toFixed(0)}% vs round-trip-only)`,
+);

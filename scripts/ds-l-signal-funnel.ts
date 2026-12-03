@@ -25,12 +25,17 @@ import {
 } from './lib/taker-replay-audit.js';
 import {
   claimTakerExecutionOpportunity,
-  takerBuyQuoteBudget,
-  takerExecutionNetBps,
   takerExecutionOpportunityKey,
   type TakerExecutionTradeActivity,
 } from './lib/taker-fill-budget.js';
 import { type BookLevel, type TickBook } from './lib/tick-backtest.js';
+import {
+  ordinarySpotBuyAccounting,
+  ordinarySpotNetBps,
+  ordinarySpotSellAccounting,
+  planOrdinarySpotMatchedFill,
+  planOrdinarySpotSeed,
+} from './lib/spot-fee-model.js';
 import { STRICT_MIN_SPLIT_MS, STRICT_MIN_TRADES_PER_SPLIT } from './replay-new-candidate-pool.js';
 
 export type Json = Record<string, any>;
@@ -608,18 +613,29 @@ export function evaluateDepthProbe(input: {
   if (input.sellBook.bids.length === 0) return empty('empty_sell_book');
   const buy = walkRawBuyAsks(input.buyBook.asks, input.requestedQuoteUsd);
   if (!buy.filled || buy.baseAmount.lte(0)) return empty('insufficient_buy_depth');
-  const sell = walkRawSellBids(input.sellBook.bids, buy.baseAmount);
-  if (!sell.filled || sell.baseAmount.lt(buy.baseAmount)) return empty('insufficient_sell_depth');
-  const buyFee = buy.quoteAmount.mul(input.buyFeeBps).div(TEN_THOUSAND);
-  const sellFee = sell.quoteAmount.mul(input.sellFeeBps).div(TEN_THOUSAND);
-  const netQuote = sell.quoteAmount.minus(sellFee).minus(buy.quoteAmount).minus(buyFee);
+  const buyAccounting = ordinarySpotBuyAccounting({
+    grossBaseQty: buy.baseAmount,
+    quoteSpentUsd: buy.quoteAmount,
+    feeBps: input.buyFeeBps,
+  });
+  const sell = walkRawSellBids(input.sellBook.bids, buyAccounting.netBaseQty);
+  if (!sell.filled || sell.baseAmount.lt(buyAccounting.netBaseQty)) {
+    return empty('insufficient_sell_depth');
+  }
+  const sellAccounting = ordinarySpotSellAccounting({
+    grossQuoteUsd: sell.quoteAmount,
+    feeBps: input.sellFeeBps,
+  });
   const grossBps = sell.quoteAmount.minus(buy.quoteAmount).div(buy.quoteAmount).mul(TEN_THOUSAND);
-  const netBps = netQuote.div(buy.quoteAmount).mul(TEN_THOUSAND);
+  const netBps = ordinarySpotNetBps({
+    buyQuoteUsd: buy.quoteAmount,
+    sellNetQuoteUsd: sellAccounting.netQuoteUsd,
+  });
   const passes = netBps.isFinite() && input.minNetBps.isFinite() && netBps.gt(input.minNetBps);
   return {
     ok: passes,
     reason: passes ? null : 'below_net_threshold',
-    baseAmount: buy.baseAmount,
+    baseAmount: buyAccounting.netBaseQty,
     buyQuoteUsd: buy.quoteAmount,
     sellQuoteUsd: sell.quoteAmount,
     grossBps,
@@ -988,7 +1004,7 @@ function createDirectionAudits(venues: readonly string[]): Map<string, MutableDi
   return audits;
 }
 
-function buildInitialStates(input: {
+export function buildInitialStates(input: {
   symbol: string;
   venues: readonly string[];
   latest: ReadonlyMap<string, RawBook>;
@@ -1025,58 +1041,44 @@ function buildInitialStates(input: {
       input.unknown.push('missing_constraint:' + venueId);
       continue;
     }
-    const startingCashUsd = input.initialUsdt.plus(input.initialBaseUsd);
-    const buildQuoteBudget = input.initialBaseUsd.mul(TEN_THOUSAND).div(TEN_THOUSAND.plus(feeBps));
-    const rawBuild = walkRawBuyAsks(markBook.asks, buildQuoteBudget);
-    const buildQuantity = fitTakerQuantity(
-      rawBuild.baseAmount,
-      rawBuild.baseAmount,
-      constraint,
-      markBook.topAsk,
-    );
-    if (buildQuantity === null) {
-      input.unknown.push('initial_build_below_constraints:' + venueId);
+    const seedPlan = planOrdinarySpotSeed({
+      asks: rawToBookLevels(markBook.asks),
+      bids: rawToBookLevels(markBook.bids),
+      buyConstraint: constraint,
+      sellConstraint: constraint,
+      buyFeeBps: feeBps,
+      sellFeeBps: feeBps,
+      availableCashUsd: input.initialUsdt.plus(input.initialBaseUsd),
+      targetQuoteBudgetUsd: input.initialBaseUsd,
+    });
+    if (!seedPlan.ok) {
+      input.unknown.push(seedPlan.reason + ':' + venueId);
       continue;
     }
-    const build = walkRawBuyBaseWithinQuote(markBook.asks, buildQuantity, buildQuoteBudget);
-    if (!build.filled || build.baseAmount.lt(buildQuantity)) {
-      input.unknown.push('insufficient_initial_depth:' + venueId);
-      continue;
-    }
-    const floorQty = floorToStep(build.baseAmount, constraint.amountStep);
-    if (
-      floorQty.lt(build.baseAmount) ||
-      (constraint.minAmount !== null && floorQty.lt(constraint.minAmount))
-    ) {
-      input.unknown.push('initial_inventory_not_liquidatable:' + venueId);
-      continue;
-    }
-    const sellCheck = walkRawSellBids(markBook.bids, build.baseAmount);
-    if (
-      !sellCheck.filled ||
-      (constraint.minNotional !== null && sellCheck.quoteAmount.lt(constraint.minNotional))
-    ) {
-      input.unknown.push('initial_inventory_not_liquidatable:' + venueId);
-      continue;
-    }
-    const buildFee = build.quoteAmount.mul(feeBps).div(TEN_THOUSAND);
-    const cashAfterBuild = startingCashUsd.minus(build.quoteAmount).minus(buildFee);
+    const seed = seedPlan.seed;
+    const startingCashUsd = input.initialUsdt.plus(seed.quoteSpentUsd);
+    const cashAfterBuild = startingCashUsd.minus(seed.quoteSpentUsd);
     states.set(venueId, {
       usdt: cashAfterBuild,
-      base: build.baseAmount,
-      initialBase: build.baseAmount,
+      base: seed.netBaseQty,
+      initialBase: seed.netBaseQty,
       lastMid: mark,
       minUsdt: cashAfterBuild,
-      minBase: build.baseAmount,
+      minBase: seed.netBaseQty,
     });
     initialNavUsd = initialNavUsd.plus(startingCashUsd);
     venueState[venueId] = {
       buildBookReceivedAt: markBook.fetchedAt,
       startingCashUsd: numberJson(startingCashUsd),
-      buildQuoteSpentUsd: numberJson(build.quoteAmount),
-      buildFeeUsd: numberJson(buildFee),
+      buildQuoteSpentUsd: numberJson(seed.quoteSpentUsd),
+      buildFeeUsd: numberJson(seed.buyFeeValueUsd),
+      buildGrossBaseQty: decimalJson(seed.grossBaseQty),
+      buildBuyFeeBaseQty: decimalJson(seed.buyFeeBaseQty),
+      buildNetBaseQty: decimalJson(seed.netBaseQty),
+      buildSellableBaseQty: decimalJson(seed.sellableBaseQty),
+      buildUnsellableBaseQty: decimalJson(seed.unsellableBaseQty),
       usdtUsd: numberJson(cashAfterBuild),
-      baseQty: decimalJson(build.baseAmount),
+      baseQty: decimalJson(seed.netBaseQty),
       baseMarkPrice: numberJson(mark),
     };
   }
@@ -1189,19 +1191,10 @@ function evaluatePendingSignal(
     runtime.unknown.push('missing_initial_state:' + buyVenueId + ':' + sellVenueId);
     return;
   }
-  const spendableQuote = takerBuyQuoteBudget(buyState.usdt, buyFeeBps);
-  const buyBudget = spendableQuote.lt(runtime.tradeNotionalUsd)
-    ? spendableQuote
-    : runtime.tradeNotionalUsd;
-  if (buyBudget.lte(0)) {
-    rejectDirection(runtime, audit, 'buy_venue_no_usdt');
-    return;
-  }
-  if (sellState.base.lte(0)) {
-    rejectDirection(runtime, audit, 'sell_venue_no_base');
-    return;
-  }
-  const buyAtBudget = walkRawBuyAsks(buyBook.asks, buyBudget);
+  const buyAtBudget = walkRawBuyAsks(
+    buyBook.asks,
+    Decimal.min(buyState.usdt, runtime.tradeNotionalUsd),
+  );
   if (buyAtBudget.baseAmount.lte(0)) {
     rejectDirection(runtime, audit, 'buy_venue_no_depth');
     return;
@@ -1211,34 +1204,24 @@ function evaluatePendingSignal(
     rejectDirection(runtime, audit, 'sell_venue_no_depth');
     return;
   }
-  const targetBase = buyAtBudget.baseAmount.lt(sellAtInventory.baseAmount)
-    ? buyAtBudget.baseAmount
-    : sellAtInventory.baseAmount;
-  const quantity = fitTakerQuantity(targetBase, sellState.base, commonConstraint, referencePrice);
-  if (quantity === null || quantity.lte(0)) {
-    rejectDirection(runtime, audit, 'below_order_constraints_after_inventory');
-    return;
-  }
   audit.orderableEvents += 1;
-  const buy = walkRawBuyBaseWithinQuote(buyBook.asks, quantity, buyBudget);
-  if (buy.baseAmount.lt(quantity)) {
-    rejectDirection(runtime, audit, 'matched_zero');
-    return;
-  }
-  const sell = walkRawSellBids(sellBook.bids, buy.baseAmount);
-  if (sell.baseAmount.lt(buy.baseAmount)) {
-    rejectDirection(runtime, audit, 'matched_zero');
-    return;
-  }
-  const buyFee = buy.quoteAmount.mul(buyFeeBps).div(TEN_THOUSAND);
-  const sellFee = sell.quoteAmount.mul(sellFeeBps).div(TEN_THOUSAND);
-  const cashFlow = sell.quoteAmount.minus(sellFee).minus(buy.quoteAmount).minus(buyFee);
-  const actualNetBps = takerExecutionNetBps({
-    buyQuoteUsd: buy.quoteAmount,
-    buyFeeUsd: buyFee,
-    sellQuoteUsd: sell.quoteAmount,
-    sellFeeUsd: sellFee,
+  const planned = planOrdinarySpotMatchedFill({
+    buyAsks: rawToBookLevels(buyBook.asks),
+    sellBids: rawToBookLevels(sellBook.bids),
+    buyConstraint,
+    sellConstraint,
+    buyFeeBps,
+    sellFeeBps,
+    buyCashUsd: buyState.usdt,
+    sellInventoryBase: sellState.base,
+    clipQuoteUsd: runtime.tradeNotionalUsd,
   });
+  if (!planned.ok) {
+    rejectDirection(runtime, audit, planned.reason);
+    return;
+  }
+  const fill = planned.fill;
+  const actualNetBps = fill.netBps;
   if (!actualNetBps.gt(runtime.minNetBps)) {
     rejectDirection(runtime, audit, 'actual_below_executable_net');
     return;
@@ -1269,22 +1252,17 @@ function evaluatePendingSignal(
     sellVenueSellAggressorCount: sellActivity.sellVenueSellAggressorCount,
     buyVenueBuyAggressorBaseQty: buyActivity.buyVenueBuyAggressorBaseQty,
     sellVenueSellAggressorBaseQty: sellActivity.sellVenueSellAggressorBaseQty,
-    requiredBuyVenueBuyBaseQty: buy.baseAmount,
-    requiredSellVenueSellBaseQty: sell.baseAmount,
+    requiredBuyVenueBuyBaseQty: fill.grossBuyBaseQty,
+    requiredSellVenueSellBaseQty: fill.soldBaseQty,
   });
   if (!claimed) {
     rejectDirection(runtime, audit, 'duplicate_execution_opportunity');
     return;
   }
-  const partialReasons: string[] = [];
-  if (buyBudget.lt(runtime.tradeNotionalUsd)) partialReasons.push('buy_cash');
-  if (sellState.base.lt(buyAtBudget.baseAmount)) partialReasons.push('sell_inventory');
-  if (!buyAtBudget.filled) partialReasons.push('buy_depth');
-  if (!sellAtInventory.filled) partialReasons.push('sell_depth');
-  const nextBuyUsdt = buyState.usdt.minus(buy.quoteAmount).minus(buyFee);
-  const nextSellUsdt = sellState.usdt.plus(sell.quoteAmount).minus(sellFee);
-  const nextBuyBase = buyState.base.plus(buy.baseAmount);
-  const nextSellBase = sellState.base.minus(sell.baseAmount);
+  const nextBuyUsdt = buyState.usdt.minus(fill.buyQuoteUsd);
+  const nextSellUsdt = sellState.usdt.plus(fill.sellNetQuoteUsd);
+  const nextBuyBase = buyState.base.plus(fill.netBuyBaseQty);
+  const nextSellBase = sellState.base.minus(fill.soldBaseQty);
   if (nextBuyUsdt.lt(0) || nextSellUsdt.lt(0) || nextBuyBase.lt(0) || nextSellBase.lt(0)) {
     runtime.unknown.push(
       'inventory_invariant_violation:' + signal.direction + ':' + signal.triggerAt,
@@ -1303,17 +1281,17 @@ function evaluatePendingSignal(
   const sellMid = midPriceFromRaw(sellBook);
   if (buyMid !== null) buyState.lastMid = buyMid;
   if (sellMid !== null) sellState.lastMid = sellMid;
+  const cashFlow = fill.cashFlowUsd;
   runtime.cumulativeCashFlow = runtime.cumulativeCashFlow.plus(cashFlow);
-  const complete = partialReasons.length === 0;
   runtime.trades.push({
     at: signal.executionAt,
     direction: signal.direction,
-    complete,
+    complete: !fill.partial,
     netBps: actualNetBps,
     cashFlowUsd: cashFlow,
   });
   audit.dedupFillEvents += 1;
-  if (complete) audit.completeFillEvents += 1;
+  if (!fill.partial) audit.completeFillEvents += 1;
   audit.actualNetBps.push(actualNetBps);
   audit.actualCashFlowUsd = audit.actualCashFlowUsd.plus(cashFlow);
   runtime.directionSequence.push(signal.direction);

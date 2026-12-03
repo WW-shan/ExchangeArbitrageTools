@@ -88,7 +88,7 @@ async function main(): Promise<void> {
           ]);
         insert.run(
           market.symbol,
-          market.symbol.split('/')[0],
+          market.symbol.split('/')[0] ?? '',
           market.swap ? 'perp' : 'spot',
           book.timestamp ?? null,
           receivedAt,

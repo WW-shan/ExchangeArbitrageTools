@@ -291,15 +291,10 @@ export function planMakerTakerOrders(input: MakerTakerPlanInput): StrictOrderPla
     sampleAt += input.config.orderIntervalMs
   ) {
     const makerBook = findLatestBook(makerBooks, sampleAt, input.quality.maxBookAgeMs);
-    const referenceBook = findLatestBook(
-      referenceBooks,
-      sampleAt,
-      input.quality.maxBookAgeMs,
-    );
+    const referenceBook = findLatestBook(referenceBooks, sampleAt, input.quality.maxBookAgeMs);
     if (makerBook === null || referenceBook === null) continue;
     if (
-      Math.abs(makerBook.availableAt - referenceBook.availableAt) >
-      input.quality.maxCrossVenueGapMs
+      Math.abs(makerBook.availableAt - referenceBook.availableAt) > input.quality.maxCrossVenueGapMs
     ) {
       continue;
     }
@@ -450,10 +445,7 @@ export function planMakerMakerPairs(input: MakerMakerPlanInput): StrictPairPlan[
         direction: `sell_${input.venueB}_buy_${input.venueA}`,
       },
     ] as const) {
-      const gross = orientation.sellPrice
-        .minus(orientation.buyPrice)
-        .div(mid)
-        .mul(TEN_THOUSAND);
+      const gross = orientation.sellPrice.minus(orientation.buyPrice).div(mid).mul(TEN_THOUSAND);
       if (gross.gt(input.quality.maxMidDeviationBps.mul(10))) continue;
       const sellFees = orientation.sellVenue === input.venueA ? input.makerFeesA : input.makerFeesB;
       const buyFees = orientation.buyVenue === input.venueA ? input.makerFeesA : input.makerFeesB;
@@ -551,18 +543,38 @@ export function seedStrictInventory(input: SeedInput): StrictInventorySeed {
     const books = input.booksByVenue.get(venueId) ?? [];
     const book = findLatestBook(books, input.at, input.quality.maxBookAgeMs);
     if (book === null) {
-      return { accounts, initialCapitalUsd, complete: false, reason: `seed_book_missing:${venueId}` };
+      return {
+        accounts,
+        initialCapitalUsd,
+        complete: false,
+        reason: `seed_book_missing:${venueId}`,
+      };
     }
     if (!isSaneBook(book, input.quality.maxBookSpreadBps)) {
-      return { accounts, initialCapitalUsd, complete: false, reason: `seed_book_insane:${venueId}` };
+      return {
+        accounts,
+        initialCapitalUsd,
+        complete: false,
+        reason: `seed_book_insane:${venueId}`,
+      };
     }
     const mid = midPrice(book);
     if (mid === null) {
-      return { accounts, initialCapitalUsd, complete: false, reason: `seed_mid_missing:${venueId}` };
+      return {
+        accounts,
+        initialCapitalUsd,
+        complete: false,
+        reason: `seed_mid_missing:${venueId}`,
+      };
     }
     const fee = input.takerFees.get(venueId);
     if (fee === undefined) {
-      return { accounts, initialCapitalUsd, complete: false, reason: `seed_fee_missing:${venueId}` };
+      return {
+        accounts,
+        initialCapitalUsd,
+        complete: false,
+        reason: `seed_fee_missing:${venueId}`,
+      };
     }
     const feeRate = fee.takerBps.div(TEN_THOUSAND);
     let remainingQuote = baseBudget;
@@ -579,12 +591,22 @@ export function seedStrictInventory(input: SeedInput): StrictInventorySeed {
       remainingQuote = remainingQuote.minus(take.mul(level.price).mul(ONE.plus(feeRate)));
     }
     if (baseQuantity.lte(0)) {
-      return { accounts, initialCapitalUsd, complete: false, reason: `seed_depth_missing:${venueId}` };
+      return {
+        accounts,
+        initialCapitalUsd,
+        complete: false,
+        reason: `seed_depth_missing:${venueId}`,
+      };
     }
     const totalFee = costBasis.mul(feeRate);
     const cashUsd = cashBudget.minus(totalFee);
     if (cashUsd.lt(0)) {
-      return { accounts, initialCapitalUsd, complete: false, reason: `seed_fee_exceeds_cash:${venueId}` };
+      return {
+        accounts,
+        initialCapitalUsd,
+        complete: false,
+        reason: `seed_fee_exceeds_cash:${venueId}`,
+      };
     }
     accounts.set(venueId, {
       cashUsd,
@@ -608,7 +630,12 @@ function applyMakerFill(input: {
   price: Decimal;
   quantity: Decimal;
   feeBps: Decimal;
-}): { appliedQuantity: Decimal; feeUsd: Decimal; cashDeltaUsd: Decimal; blockedReason: string | null } {
+}): {
+  appliedQuantity: Decimal;
+  feeUsd: Decimal;
+  cashDeltaUsd: Decimal;
+  blockedReason: string | null;
+} {
   const feeRate = input.feeBps.div(TEN_THOUSAND);
   if (input.side === 'buy') {
     const maxByCash = input.account.cashUsd.div(input.price.mul(ONE.plus(feeRate)));
@@ -650,7 +677,12 @@ function applyMakerFill(input: {
     input.account.minimumBaseQuantity,
     input.account.baseQuantity,
   );
-  return { appliedQuantity: applied, feeUsd: fee, cashDeltaUsd: gross.minus(fee), blockedReason: null };
+  return {
+    appliedQuantity: applied,
+    feeUsd: fee,
+    cashDeltaUsd: gross.minus(fee),
+    blockedReason: null,
+  };
 }
 interface PendingHedge {
   kind: 'hedge';
@@ -911,10 +943,7 @@ export function simulateStrictScenario(input: SimulateStrictInput): StrictScenar
     }
     hedgeCount += 1;
     hedgeFeeTotal = hedgeFeeTotal.plus(feeUsd);
-    orderHedgeQty.set(
-      event.orderId,
-      (orderHedgeQty.get(event.orderId) ?? ZERO).plus(appliedQty),
-    );
+    orderHedgeQty.set(event.orderId, (orderHedgeQty.get(event.orderId) ?? ZERO).plus(appliedQty));
     hedgeAudits.push({
       orderId: event.orderId,
       venueId: event.referenceVenueId,
@@ -1212,10 +1241,8 @@ export function assessStrictResult(input: {
     train_positive_pnl: input.train.strategyPnlUsd.gt(0),
     test_positive_pnl: input.test.strategyPnlUsd.gt(0),
     continuous_positive_pnl: input.continuous.strategyPnlUsd.gt(0),
-    train_beats_buy_hold:
-      input.train.netVsBuyHoldUsd !== null && input.train.netVsBuyHoldUsd.gt(0),
-    test_beats_buy_hold:
-      input.test.netVsBuyHoldUsd !== null && input.test.netVsBuyHoldUsd.gt(0),
+    train_beats_buy_hold: input.train.netVsBuyHoldUsd !== null && input.train.netVsBuyHoldUsd.gt(0),
+    test_beats_buy_hold: input.test.netVsBuyHoldUsd !== null && input.test.netVsBuyHoldUsd.gt(0),
     continuous_beats_buy_hold:
       input.continuous.netVsBuyHoldUsd !== null && input.continuous.netVsBuyHoldUsd.gt(0),
   };
@@ -1230,7 +1257,10 @@ export function jsonSafe(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(jsonSafe);
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([key, entry]) => [key, jsonSafe(entry)]),
+      Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
+        key,
+        jsonSafe(entry),
+      ]),
     );
   }
   return value;

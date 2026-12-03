@@ -47,7 +47,13 @@ async function main(): Promise<void> {
   const proxyUrl = process.env.ARB_PROXY_URL ?? 'socks5://127.0.0.1:10808';
   const adapter = createCexAdapter(venueId, createPublicRuntime(8), { proxyUrl });
 
-  const results: Array<{ round: number; status: string; filled: string; idLen: number; bookAgeMs: number }> = [];
+  const results: Array<{
+    round: number;
+    status: string;
+    filled: string;
+    idLen: number;
+    bookAgeMs: number;
+  }> = [];
   try {
     const markets = await adapter.loadMarkets();
     const market = markets.find(
@@ -58,7 +64,8 @@ async function main(): Promise<void> {
 
     for (let round = 1; round <= rounds; round += 1) {
       const balances = await adapter.fetchBalances!(keys);
-      const free = balances.find((row) => row.currency.toUpperCase() === base)?.free ?? new Decimal(0);
+      const free =
+        balances.find((row) => row.currency.toUpperCase() === base)?.free ?? new Decimal(0);
       if (!free.gt(0)) throw new Error('no base balance');
 
       const book = await adapter.fetchOrderBook(market.exchangeSymbol, 10);

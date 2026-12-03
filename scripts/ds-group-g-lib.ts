@@ -225,7 +225,8 @@ export function planCycle(input: {
   for (const venueId of input.venues) {
     const state = input.states[venueId];
     const fee = input.feesBps[venueId];
-    if (!state || state.cash.lt(0) || state.base.lt(0)) return { plan: null, reason: 'negative_balance' };
+    if (!state || state.cash.lt(0) || state.base.lt(0))
+      return { plan: null, reason: 'negative_balance' };
     const quoteBudget = Decimal.min(
       input.maxBuyQuote,
       state.cash.mul(TEN_THOUSAND).div(TEN_THOUSAND.plus(fee)),
@@ -238,7 +239,8 @@ export function planCycle(input: {
     capacities.push(buyCapacity.baseAmount, sellCapacity.baseAmount);
   }
   const baseQuantity = capacities.reduce((minimum, value) => Decimal.min(minimum, value));
-  if (!baseQuantity.isFinite() || baseQuantity.lte(0)) return { plan: null, reason: 'matched_zero' };
+  if (!baseQuantity.isFinite() || baseQuantity.lte(0))
+    return { plan: null, reason: 'matched_zero' };
 
   const legs: CyclePlan['legs'] = [];
   let buyQuoteTotal = ZERO;
@@ -326,7 +328,12 @@ export function executeCyclePlan(input: {
     const fee = sell.quoteReceived.mul(sellFeeBps).div(TEN_THOUSAND);
     state.base = state.base.minus(sell.baseAmount);
     state.cash = state.cash.plus(sell.quoteReceived).minus(fee);
-    sellFills.push({ venueId: leg.sellVenueId, base: sell.baseAmount, quote: sell.quoteReceived, fee });
+    sellFills.push({
+      venueId: leg.sellVenueId,
+      base: sell.baseAmount,
+      quote: sell.quoteReceived,
+      fee,
+    });
     if (sell.baseAmount.lt(input.plan.baseQuantity) || !sell.filled) {
       partialReason = `sell_depth_shortfall:${leg.sellVenueId}`;
       filledBaseQuantity = Decimal.min(filledBaseQuantity, sell.baseAmount);

@@ -84,7 +84,10 @@ for (const [venueId, entry] of state) {
     (total, row, index) =>
       index === 0
         ? 0
-        : total + (row.bid.eq(entry.rows[index - 1]!.bid) && row.ask.eq(entry.rows[index - 1]!.ask) ? 0 : 1),
+        : total +
+          (row.bid.eq(entry.rows[index - 1]!.bid) && row.ask.eq(entry.rows[index - 1]!.ask)
+            ? 0
+            : 1),
     0,
   );
   console.log(

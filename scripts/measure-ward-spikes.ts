@@ -1,7 +1,7 @@
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from 'node:sqlite';
 
-const db = new DatabaseSync("data/rotation.sqlite", { readOnly: true });
-const symbol = process.argv[2] ?? "WARD/USDT";
+const db = new DatabaseSync('data/rotation.sqlite', { readOnly: true });
+const symbol = process.argv[2] ?? 'WARD/USDT';
 const rows = db
   .prepare(
     `SELECT venue_id, fetched_at, bids_json, asks_json FROM orderbooks
@@ -20,10 +20,12 @@ for (const row of rows) {
   byVenue.set(venue, list);
 }
 
-console.log(`${symbol} venues: ${[...byVenue.keys()].join(",")}`);
+console.log(`${symbol} venues: ${[...byVenue.keys()].join(',')}`);
 for (const [venue, list] of byVenue) {
   const span = (list[list.length - 1]!.at - list[0]!.at) / 3600_000;
-  console.log(`  ${venue.padEnd(7)} samples=${String(list.length).padStart(4)} span=${span.toFixed(1)}h`);
+  console.log(
+    `  ${venue.padEnd(7)} samples=${String(list.length).padStart(4)} span=${span.toFixed(1)}h`,
+  );
 }
 
 const venues = [...byVenue.keys()];
@@ -72,13 +74,15 @@ for (let i = 0; i < venues.length; i += 1) {
       p += 1;
       q += 1;
     }
-    for (const [dir, cur] of open) windows.push({ dir, bps: cur.best, start: cur.start, end: cur.end });
+    for (const [dir, cur] of open)
+      windows.push({ dir, bps: cur.best, start: cur.start, end: cur.end });
   }
 }
 
 console.log(`\nstrict joins (<=5s): ${joined}, positive-spread samples: ${positives}`);
-console.log("positive samples above threshold:");
-for (const band of bands) console.log(`  >=${String(band).padStart(4)} bps: ${hits.get(band) ?? 0}`);
+console.log('positive samples above threshold:');
+for (const band of bands)
+  console.log(`  >=${String(band).padStart(4)} bps: ${hits.get(band) ?? 0}`);
 
 const strong = windows.filter((w) => w.bps >= 500).sort((x, y) => y.bps - x.bps);
 console.log(`\nwindows >=500 bps: ${strong.length}`);

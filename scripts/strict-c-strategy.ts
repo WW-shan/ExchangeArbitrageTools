@@ -184,20 +184,6 @@ function candleMap(candles: readonly Candle[]): Map<number, Candle> {
   return new Map(candles.map((candle) => [candle.timestamp, candle]));
 }
 
-function candleAtOrAfter(
-  candles: Map<number, Candle>,
-  timestamp: number,
-  maxDelayMs: number,
-): Candle | null {
-  const direct = candles.get(timestamp);
-  if (direct) return direct;
-  for (let offset = HOUR_MS; offset <= maxDelayMs; offset += HOUR_MS) {
-    const candidate = candles.get(timestamp + offset);
-    if (candidate) return candidate;
-  }
-  return null;
-}
-
 function candlePairAtOrAfter(
   spotCandles: Map<number, Candle>,
   markCandles: Map<number, Candle>,

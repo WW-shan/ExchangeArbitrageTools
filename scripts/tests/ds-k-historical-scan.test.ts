@@ -180,7 +180,7 @@ describe('executable pair screening', () => {
     minNotional: d('1'),
   };
 
-  it('walks displayed depth, applies the common step, and charges both fees', () => {
+  it('does not report a gross edge when legal amount rounding destroys it', () => {
     const result = evaluateExecutablePair({
       buyBook: { asks: [{ price: d('100'), amount: d('1') }] },
       sellBook: { bids: [{ price: d('102'), amount: d('1') }] },
@@ -191,12 +191,30 @@ describe('executable pair screening', () => {
     });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.evaluation.baseAmount.toFixed()).toBe('0.05');
+    expect(result.evaluation.baseAmount.toFixed()).toBe('0.04');
     expect(result.evaluation.buyQuoteUsd.toFixed()).toBe('5');
-    expect(result.evaluation.sellQuoteUsd.toFixed()).toBe('5.1');
-    expect(result.evaluation.netBps.toNumber()).toBeCloseTo(194.99, 6);
+    expect(result.evaluation.sellQuoteUsd.toFixed()).toBe('4.08');
+    expect(result.evaluation.netBps.toNumber()).toBeCloseTo(-1841.632, 6);
     expect(result.evaluation.buyLevelsConsumed).toBe(1);
     expect(result.evaluation.sellLevelsConsumed).toBe(1);
+  });
+
+  it('charges buy fees from base and sell fees from quote on a fine-grained legal fill', () => {
+    const result = evaluateExecutablePair({
+      buyBook: { asks: [{ price: d('100'), amount: d('1') }] },
+      sellBook: { bids: [{ price: d('102'), amount: d('1') }] },
+      requestedQuoteUsd: d('5'),
+      buyFeeBps: d('2.97'),
+      sellFeeBps: d('2'),
+      constraint: { ...constraint, amountStep: d('0.000001'), minAmount: d('0.000001') },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.evaluation.baseAmount.toFixed()).toBe('0.049985');
+    expect(result.evaluation.sellQuoteUsd.toFixed()).toBe('5.09847');
+    expect(result.evaluation.buyFeeUsd.toFixed()).toBe('0.001485');
+    expect(result.evaluation.sellFeeUsd.toFixed()).toBe('0.001019694');
+    expect(result.evaluation.cashFlowUsd.toFixed()).toBe('0.097450306');
   });
 
   it('rejects a quantity below the common minimum notional', () => {
