@@ -181,6 +181,25 @@ port = 8787
     }
   });
 
+  it('makes the ALIGN profile usable by the read-only scanner without weakening executor balance checks', () => {
+    const config = loadConfig('config/align-spread.toml');
+    expect(config.scanner.enabledVenues).toEqual(['gateio', 'bitget']);
+    expect(config.scanner.baseAssets).toEqual(['ALIGN']);
+    expect(config.scanner.quoteCurrencies).toEqual(['USDT']);
+    expect(config.scanner.assetUniverseMode).toBe('explicit');
+    expect(config.scanner.requestedNotional.toFixed()).toBe('0');
+    expect(config.scanner.minNetProfitBps.toFixed()).toBe('150');
+    expect(config.scanner.prefilterFloorBps).toBe(-50);
+    expect(config.scanner.suspiciousSpreadBps.toFixed()).toBe('0');
+    expect(config.scanner.maxPriceDeviationBps.toFixed()).toBe('0');
+    expect(config.scanner.safetyBufferBps.toFixed()).toBe('2');
+    expect(config.scanner.minProfitUsd.toFixed()).toBe('0.01');
+    expect(config.scanner.requireBalancesForS1).toBe(false);
+    expect(config.execution.liveEnabled).toBe(false);
+    expect(config.execution.killSwitch).toBe(true);
+    expect(config.execution.manualConfirmation).toBe(true);
+  });
+
   it('rejects an out-of-range fee rebate', () => {
     const directory = mkdtempSync(join(tmpdir(), 'arb-config-rebate-'));
     const path = join(directory, 'fees.toml');
