@@ -839,6 +839,7 @@ describe('ccxt Bitget market loading fallback', () => {
     let fetchCurrenciesCalls = 0;
     let spotSymbolCalls = 0;
     let marginCalls = 0;
+    let utaCalls = 0;
     let fetchCurrenciesDuringSpotSymbols: unknown;
     let fetchMarketsOptionDuringSpotSymbols: unknown;
 
@@ -886,6 +887,13 @@ describe('ccxt Bitget market loading fallback', () => {
         marginCalls += 1;
         throw new Error('margin currency endpoint should be stubbed during fallback');
       }
+
+      async publicUtaGetV3MarketInstruments(): Promise<unknown> {
+        utaCalls += 1;
+        throw new Error(
+          'bitget GET https://api.bitget.com/api/v3/market/instruments?category=SPOT fetch failed: ECONNRESET',
+        );
+      }
     }
 
     (ccxt as unknown as Record<string, unknown>).bitget = MockBitget;
@@ -896,6 +904,7 @@ describe('ccxt Bitget market loading fallback', () => {
       expect(fetchCurrenciesCalls).toBe(1);
       expect(spotSymbolCalls).toBe(1);
       expect(marginCalls).toBe(0);
+      expect(utaCalls).toBe(0);
       expect(fetchCurrenciesDuringSpotSymbols).toBe(false);
       expect(fetchMarketsOptionDuringSpotSymbols).toEqual({ types: ['spot'] });
       expect(exchange?.has['fetchCurrencies']).toBe(true);
@@ -958,6 +967,7 @@ describe('ccxt Bitget market loading fallback', () => {
     let fetchCurrenciesCalls = 0;
     let spotSymbolCalls = 0;
     let marginCalls = 0;
+    let utaCalls = 0;
 
     class MockBitget extends OriginalBitget {
       constructor(config?: Record<string, unknown>) {
@@ -995,6 +1005,13 @@ describe('ccxt Bitget market loading fallback', () => {
           'bitget GET https://api.bitget.com/api/v2/margin/currencies fetch failed: ECONNRESET',
         );
       }
+
+      async publicUtaGetV3MarketInstruments(): Promise<unknown> {
+        utaCalls += 1;
+        throw new Error(
+          'bitget GET https://api.bitget.com/api/v3/market/instruments?category=SPOT fetch failed: ECONNRESET',
+        );
+      }
     }
 
     (ccxt as unknown as Record<string, unknown>).bitget = MockBitget;
@@ -1004,6 +1021,7 @@ describe('ccxt Bitget market loading fallback', () => {
       expect(fetchCurrenciesCalls).toBe(1);
       expect(spotSymbolCalls).toBe(2);
       expect(marginCalls).toBe(1);
+      expect(utaCalls).toBe(1);
       expect(markets).toHaveLength(1);
       expect(markets[0]?.base).toBe('WARD');
       expect(exchange?.options['cachedCurrencies']).toBeUndefined();
