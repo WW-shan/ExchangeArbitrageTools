@@ -4,10 +4,9 @@ Updated: 2026-12-03
 
 ## Verdict
 
-Phase 1 recovery is complete when every acceptance check in
-`docs/superpowers/specs/2026-12-03-phase1-recovery-design.md` passes.
-
-Until then, the verdict is `PHASE1_IN_PROGRESS`.
+Phase 1 recovery is `PHASE1_COMPLETE`. Every acceptance check in
+`docs/superpowers/specs/2026-12-03-phase1-recovery-design.md` passed on
+2026-12-03 from a clean install in `chore/phase1-integration`.
 
 ## Current Phase
 
@@ -15,12 +14,19 @@ Phase 1: deliverable engineering baseline.
 
 ## Evidence
 
-- CI workflow: `.github/workflows/ci.yml`
-- Full test runs: three consecutive fresh runs, recorded in the final handoff
-- Production audit: zero high and zero critical findings
-- Safety defaults: `rotation:start` uses `config/live-test.toml`
-- Dashboard: kill-switch release returns 409
-- Hedge race: same-millisecond retry regression test passes
+- CI workflow: `.github/workflows/ci.yml` defines `verify` and `audit` jobs.
+- `npm ci`: pass from the clean integration worktree.
+- `npm run typecheck`: pass.
+- `npm run test:types`: pass with strict test/script settings.
+- `npm run format:check`: pass.
+- `npm test`: 137 files and 1,246 tests passed in each of three consecutive runs.
+- `npm run backtest`: pass; 20 paper trades closed with zero failed or simulated rows.
+- `npm audit --omit=dev --registry=https://registry.npmjs.org`: 0 vulnerabilities.
+- Safety defaults: `rotation:start` uses `config/live-test.toml`; `rotation:start:live`
+  is the only script selecting `config/live-rotation.toml`.
+- Dashboard: the only submitted kill-switch state is `active: true`; release returns
+  409 and is routed to the reconciliation-aware CLI.
+- Hedge race: the same-batch and same-millisecond retry regression test passes.
 
 ## Invalidated Conclusions
 
@@ -38,5 +44,5 @@ as diagnostic history, not strict evidence. The strategy verdict remains
 
 ## Next Single Action
 
-Merge the next reviewed Phase 1 branch; do not start Phase 2 research until
-the Phase 1 exit checks pass.
+Review and integrate the Phase 1 branches. Do not start Phase 2 research until the
+final main checkout is clean and the merge is accepted.
