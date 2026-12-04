@@ -55,3 +55,31 @@ verdict, snapshot digest, window digest, identity digest, fee-evidence digest,
 configuration digest, engine-source digest and executed-build digest. The manifest
 contains the same binding plus the report digest, so a report cannot be silently
 detached from the evidence that produced it.
+
+## Replay CLI integration
+
+`scripts/replay-taker-inventory.ts` can write the contract directly after a replay:
+
+```bash
+npx tsx scripts/replay-taker-inventory.ts \
+  --db data/ticks/books.sqlite \
+  --trades-db data/ticks/trades.sqlite \
+  --market-metadata data/backtests/market-metadata.json \
+  --identity-evidence data/research/identity-evidence.json \
+  --fee-evidence data/backtests/ds-fee-currency-audit/report.json \
+  --run-id 2026-12-04-wlfi-001 \
+  --evidence-out data/research/2026-12-04-wlfi-001 \
+  --registry data/research/registry.jsonl
+```
+
+Evidence mode requires `--run-id`, `--identity-evidence`, `--fee-evidence` and an
+output directory whose `config.json`, `report.json` and `manifest.json` do not
+already exist. `--evidence-root` defaults to the repository root; the books,
+trades, metadata, identity, fee evidence and configuration paths must remain under
+that root. The CLI writes a frozen `config.json`, binds the executed `tsx` loader and
+compiled `@arb/core` artifacts, appends the registry record, and prints the evidence
+paths and digests in its JSON summary.
+
+The `--out` file is rewritten with the same bound report bytes when evidence mode is
+enabled. The canonical bound report is `<evidence-out>/report.json`, and
+`manifest.json` is the artifact that must be validated before any result is used.

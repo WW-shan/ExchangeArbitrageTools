@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   Decimal,
@@ -38,6 +38,13 @@ import {
   type SpotFeeCurrencyPolicy,
 } from './lib/spot-fee-model.js';
 import { inspectReplayAssetIdentity } from './lib/replay-asset-identity.js';
+import {
+  buildReplayEngineIdentity,
+  defaultReplayEngineSourcePaths,
+  defaultReplayExecutedBuildArtifacts,
+  replayResearchVerdict,
+} from './lib/replay-research-evidence.js';
+import { writeResearchRunEvidence } from './lib/research-evidence.js';
 
 type SplitName = 'train' | 'test' | 'continuous';
 
@@ -1809,6 +1816,113 @@ function main(): void {
   for (const trade of continuous.trades) continuousRows.push(tradeCsvRow(trade));
   continuousRows.push(terminalCsvRow(continuous));
   writeFileSync(continuousCsvPath, `${continuousRows.join('\n')}\n`, 'utf8');
+  let evidenceSummary: Record<string, unknown> | null = null;
+  const evidenceOutRaw = arg('--evidence-out', '');
+  if (evidenceOutRaw !== '') {
+    const runId = arg('--run-id', '').trim();
+    if (runId === '') throw new Error('--run-id is required with --evidence-out');
+    const identityEvidenceRaw = arg('--identity-evidence', '');
+    if (identityEvidenceRaw === '') {
+      throw new Error('--identity-evidence is required with --evidence-out');
+    }
+    if (feeEvidencePath === undefined) {
+      throw new Error('--fee-evidence is required with --evidence-out');
+    }
+
+    const rootDir = resolve(arg('--evidence-root', '.'));
+    const evidenceOut = resolve(evidenceOutRaw);
+    const registryPath = resolve(arg('--registry', 'data/research/registry.jsonl'));
+    const configPath = resolve(evidenceOut, 'config.json');
+    const manifestPath = resolve(evidenceOut, 'manifest.json');
+    const reportPath = resolve(evidenceOut, 'report.json');
+    if (existsSync(configPath) || existsSync(manifestPath) || existsSync(reportPath)) {
+      throw new Error(`research evidence output already exists: ${evidenceOut}`);
+    }
+    const loaderPackage = JSON.parse(
+      readFileSync(resolve(rootDir, 'node_modules/tsx/package.json'), 'utf8'),
+    ) as { version?: unknown };
+    if (typeof loaderPackage.version !== 'string' || loaderPackage.version.trim() === '') {
+      throw new Error('tsx loader version is unavailable');
+    }
+
+    const config = {
+      schemaVersion: 1,
+      db: dbPath,
+      tradesDb: tradesDbPath,
+      venues,
+      symbol,
+      latencyMs,
+      maxBookAgeMs,
+      trainFraction,
+      depth: Number(arg('--depth', '20')),
+      snapshot: {
+        startAt: snapshotStart,
+        endAt: snapshotEnd,
+        cutoffAt,
+      },
+      initialUsdt: initialUsdt.toFixed(),
+      initialBaseUsd: initialBaseUsd.toFixed(),
+      tradeNotionalUsd: tradeNotionalUsd.toFixed(),
+      minExecutableNetBps: minExecutableNetBps.toFixed(),
+      feesBps: Object.fromEntries(venues.map((venueId) => [venueId, fees[venueId]!.toFixed()])),
+      feeCurrencyPolicy,
+    };
+    mkdirSync(evidenceOut, { recursive: true });
+    writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+    });
+
+    const captureManifestRaw = arg('--capture-manifest', '');
+    const written = writeResearchRunEvidence({
+      rootDir,
+      outputDir: evidenceOut,
+      registryPath,
+      runId,
+      createdAt: new Date().toISOString(),
+      snapshot: {
+        booksPath: dbPath,
+        tradesPath: tradesDbPath,
+        metadataPath,
+        ...(captureManifestRaw === '' ? {} : { captureManifestPath: resolve(captureManifestRaw) }),
+        startAt: snapshotStart,
+        endAt: snapshotEnd,
+      },
+      window: {
+        trainStartAt: snapshotStart,
+        trainEndAt: cutoffAt,
+        testStartAt: cutoffAt,
+        testEndAt: snapshotEnd,
+      },
+      identityEvidencePath: resolve(identityEvidenceRaw),
+      feeEvidencePath,
+      feeRatesBps: Object.fromEntries(venues.map((venueId) => [venueId, fees[venueId]!.toFixed()])),
+      engine: buildReplayEngineIdentity({
+        rootDir,
+        sourcePaths: defaultReplayEngineSourcePaths(rootDir),
+        entrypointPath: resolve(rootDir, 'scripts/replay-taker-inventory.ts'),
+        artifactPaths: defaultReplayExecutedBuildArtifacts(rootDir),
+        loaderVersion: loaderPackage.version,
+      }),
+      configPath,
+      result: {
+        verdict: replayResearchVerdict(payload.strict),
+        report: payload,
+      },
+    });
+    if (resolve(outPath) !== resolve(written.reportPath)) {
+      writeFileSync(outPath, written.reportBytes);
+    }
+    evidenceSummary = {
+      runId,
+      verdict: written.manifest.verdict,
+      manifest: written.manifestPath,
+      report: written.reportPath,
+      registry: written.registryPath,
+      snapshotSha256: written.manifest.snapshot.sha256,
+      executedBuildSha256: written.manifest.engine.executedBuild.sha256,
+    };
+  }
   console.log(
     JSON.stringify({
       out: outPath,
@@ -1853,6 +1967,7 @@ function main(): void {
         unknown: test.unknown,
         rejections: test.rejections,
       },
+      ...(evidenceSummary === null ? {} : { evidence: evidenceSummary }),
     }),
   );
 }
