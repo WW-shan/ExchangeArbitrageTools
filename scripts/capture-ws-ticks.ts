@@ -149,6 +149,10 @@ async function main(): Promise<void> {
   const reconnectMaxMs = positiveInteger(arg('--reconnect-max-ms', '30000'), '--reconnect-max-ms');
   if (reconnectMaxMs < reconnectMinMs)
     throw new Error('--reconnect-max-ms must be >= --reconnect-min-ms');
+  const maxReconnectAttempts = nonNegativeInteger(
+    arg('--max-reconnect-attempts', '5'),
+    '--max-reconnect-attempts',
+  );
   const proxyUrl = arg('--proxy', process.env.ARB_SOCKS_PROXY ?? 'socks5://127.0.0.1:10808');
   const dbPath = resolveWsTickDbPath(arg('--db', 'data/ticks/ws-ticks.sqlite'));
   ensureWsTickDbDirectory(dbPath);
@@ -255,6 +259,7 @@ async function main(): Promise<void> {
       durationMs,
       coalesceMs,
       depth,
+      maxReconnectAttempts,
       db: dbPath,
       proxyUrl,
       targets: targets.length,
@@ -280,6 +285,7 @@ async function main(): Promise<void> {
       signal: stopping.signal,
       reconnectMinMs,
       reconnectMaxMs,
+      maxReconnectAttempts,
       log: (event) => log(event),
     });
     const restSuccessDelta = restSuccesses - startupRestSuccesses;
@@ -294,6 +300,13 @@ async function main(): Promise<void> {
       db: dbPath,
       database: databaseSummary(database),
     });
+    if (summary.terminalFailures.length >= targets.length) {
+      log({
+        event: 'ws_capture_all_subscriptions_terminated',
+        terminalFailures: summary.terminalFailures,
+      });
+      process.exitCode = 1;
+    }
   } finally {
     if (progressTimer) clearInterval(progressTimer);
     process.removeListener('SIGINT', onSigint);

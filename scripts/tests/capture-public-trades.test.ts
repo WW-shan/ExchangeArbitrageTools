@@ -50,6 +50,28 @@ function openStore(database: DatabaseSync, sessionId = 'test-session', clock = (
   return new PublicTradeStore({ database, sessionId, clock });
 }
 
+async function withCaptureWatchdog<T>(
+  run: Promise<T>,
+  controller: AbortController,
+  timeoutMs = 1000,
+): Promise<T> {
+  try {
+    return await Promise.race([
+      run,
+      new Promise<T>((_resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('capture did not stop after opening its circuit')),
+          timeoutMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    controller.abort();
+    await run.catch(() => undefined);
+  }
+}
+
 describe('PublicTradeStore', () => {
   it('persists real public trade fields and raw exchange metadata', () => {
     const database = new DatabaseSync(':memory:');
@@ -354,6 +376,134 @@ describe('runPublicTradeCapture', () => {
         .get() as Record<string, unknown>;
       expect(event.event).toBe('ws_unsupported');
       expect(event.message).toContain('watchTrades');
+    } finally {
+      database.close();
+    }
+  });
+
+  it('opens the circuit on a permanent trade-stream error instead of retrying forever', async () => {
+    const database = new DatabaseSync(':memory:');
+    const store = openStore(database, 'permanent-session');
+    let watchCalls = 0;
+    const adapter: PublicTradeCaptureAdapter = {
+      venueId: 'gateio',
+      loadMarkets: async () => [],
+      watchTrades: async () => {
+        watchCalls += 1;
+        throw new Error('PermissionDenied: read access revoked');
+      },
+    };
+    try {
+      const controller = new AbortController();
+      const summary = await withCaptureWatchdog(
+        runPublicTradeCapture({
+          targets: [{ market: market('gateio'), adapter }],
+          store,
+          durationMs: 0,
+          signal: controller.signal,
+          reconnectMinMs: 10,
+          reconnectMaxMs: 10,
+          maxReconnectAttempts: 5,
+        }),
+        controller,
+      );
+      expect(watchCalls).toBe(1);
+      expect(summary.attempts).toBe(1);
+      expect(summary.terminalFailures).toMatchObject([
+        { venueId: 'gateio', reason: 'permanent_error', attempts: 1 },
+      ]);
+      const event = database
+        .prepare(
+          `SELECT event, details_json FROM public_trade_stream_events
+           WHERE event = 'stream_circuit_open'`,
+        )
+        .get() as Record<string, unknown>;
+      expect(event.event).toBe('stream_circuit_open');
+      expect(JSON.parse(String(event.details_json))).toMatchObject({
+        reason: 'permanent_error',
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it('stops a trade stream after the consecutive retry ceiling', async () => {
+    const database = new DatabaseSync(':memory:');
+    const store = openStore(database, 'retry-session');
+    let watchCalls = 0;
+    const adapter: PublicTradeCaptureAdapter = {
+      venueId: 'bitget',
+      loadMarkets: async () => [],
+      watchTrades: async () => {
+        watchCalls += 1;
+        throw new Error('socket reset');
+      },
+    };
+    try {
+      const controller = new AbortController();
+      const summary = await withCaptureWatchdog(
+        runPublicTradeCapture({
+          targets: [{ market: market('bitget'), adapter }],
+          store,
+          durationMs: 0,
+          signal: controller.signal,
+          reconnectMinMs: 10,
+          reconnectMaxMs: 10,
+          maxReconnectAttempts: 3,
+        }),
+        controller,
+      );
+      expect(watchCalls).toBe(3);
+      expect(summary.attempts).toBe(3);
+      expect(summary.terminalFailures).toMatchObject([
+        { venueId: 'bitget', reason: 'retry_exhausted', attempts: 3 },
+      ]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it('resets the consecutive failure count after a successful trade batch', async () => {
+    const database = new DatabaseSync(':memory:');
+    const store = openStore(database, 'reset-session');
+    let watchCalls = 0;
+    const adapter: PublicTradeCaptureAdapter = {
+      venueId: 'gateio',
+      loadMarkets: async () => [],
+      watchTrades: async (
+        _symbol: string,
+        onTrades: (trades: readonly PublicTradeLike[], receivedAt: number) => void,
+        signal?: AbortSignal,
+      ) => {
+        watchCalls += 1;
+        if (watchCalls === 1) throw new Error('socket reset');
+        if (watchCalls === 2) {
+          onTrades([sampleTrade({ id: 'before-reset-error' })], 1796129830807);
+          throw new Error('socket reset after a trade batch');
+        }
+        onTrades([sampleTrade({ id: 'after-reset' })], 1796129830807);
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) resolve();
+          else signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    };
+    const controller = new AbortController();
+    try {
+      const runPromise = runPublicTradeCapture({
+        targets: [{ market: market('gateio'), adapter }],
+        store,
+        durationMs: 0,
+        signal: controller.signal,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 10,
+        maxReconnectAttempts: 2,
+      });
+      await vi.waitFor(() => expect(watchCalls).toBeGreaterThanOrEqual(3), { timeout: 2000 });
+      controller.abort();
+      const summary = await runPromise;
+      expect(summary.terminalFailures).toEqual([]);
+      expect(summary.tradesWritten).toBe(2);
     } finally {
       database.close();
     }

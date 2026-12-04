@@ -3,6 +3,11 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { MarketMetadata, OrderBookSnapshot } from '@arb/core';
+import {
+  decideCaptureRetry,
+  DEFAULT_CAPTURE_MAX_RECONNECT_ATTEMPTS,
+  type CaptureTerminalFailure,
+} from './capture-retry.js';
 
 export const WS_TICK_BOOKS_SCHEMA = `
   CREATE TABLE IF NOT EXISTS tick_books (
@@ -343,6 +348,8 @@ export interface WsCaptureRunOptions {
   clock?: () => number;
   reconnectMinMs?: number;
   reconnectMaxMs?: number;
+  /** Consecutive retryable failures before stopping a subscription. Zero disables the ceiling. */
+  maxReconnectAttempts?: number;
   log?: (event: Record<string, unknown>) => void;
 }
 
@@ -352,6 +359,7 @@ export interface WsCaptureRunSummary {
   booksWritten: number;
   errorsWritten: number;
   elapsedMs: number;
+  terminalFailures: CaptureTerminalFailure[];
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -424,6 +432,11 @@ export async function runWsCapture(options: WsCaptureRunOptions): Promise<WsCapt
   if (!Number.isInteger(options.depth) || options.depth <= 0) {
     throw new Error('depth must be a positive integer');
   }
+  const maxReconnectAttempts =
+    options.maxReconnectAttempts ?? DEFAULT_CAPTURE_MAX_RECONNECT_ATTEMPTS;
+  if (!Number.isInteger(maxReconnectAttempts) || maxReconnectAttempts < 0) {
+    throw new Error('maxReconnectAttempts must be a non-negative integer');
+  }
   const clock = options.clock ?? Date.now;
   const reconnectMinMs = Math.max(10, options.reconnectMinMs ?? 1000);
   const reconnectMaxMs = Math.max(reconnectMinMs, options.reconnectMaxMs ?? 30_000);
@@ -434,28 +447,69 @@ export async function runWsCapture(options: WsCaptureRunOptions): Promise<WsCapt
   else options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
   let attempts = 0;
+  const terminalFailures: CaptureTerminalFailure[] = [];
   const watchers = options.targets.map(async (target) => {
     let backoff = reconnectMinMs;
+    let targetAttempts = 0;
+    let consecutiveFailures = 0;
     while (!controller.signal.aborted) {
+      targetAttempts += 1;
       attempts += 1;
+      let failure: unknown;
       try {
         if (!target.adapter.watchOrderBook) throw new Error('watchOrderBook unsupported');
         await target.adapter.watchOrderBook(
           target.market.exchangeSymbol,
           options.depth,
-          (book) => options.store.recordBook(target.market, book),
+          (book) => {
+            consecutiveFailures = 0;
+            backoff = reconnectMinMs;
+            options.store.recordBook(target.market, book);
+          },
           controller.signal,
         );
         if (controller.signal.aborted) return;
-        options.store.recordError(target.market, new Error('websocket watch ended'));
+        failure = new Error('websocket watch ended without an abort');
       } catch (error) {
         if (controller.signal.aborted) return;
-        options.store.recordError(target.market, error);
+        failure = error;
       }
+      consecutiveFailures += 1;
+      const decision = decideCaptureRetry({
+        error: failure,
+        consecutiveFailures,
+        maxReconnectAttempts,
+      });
+      const message = errorMessage(failure);
+      if (decision.terminal) {
+        const terminalError = new Error(`${decision.reason}: ${message}`);
+        options.store.recordError(target.market, terminalError);
+        terminalFailures.push({
+          venueId: target.market.venueId,
+          exchangeSymbol: target.market.exchangeSymbol,
+          unifiedSymbol: target.market.unifiedSymbol,
+          reason: decision.reason,
+          attempts: targetAttempts,
+          error: message,
+        });
+        options.log?.({
+          event: 'capture_circuit_open',
+          reason: decision.reason,
+          venueId: target.market.venueId,
+          exchangeSymbol: target.market.exchangeSymbol,
+          unifiedSymbol: target.market.unifiedSymbol,
+          attempts: targetAttempts,
+          consecutiveFailures,
+          error: message,
+        });
+        return;
+      }
+      options.store.recordError(target.market, failure);
       await sleep(backoff, controller.signal);
       backoff = Math.min(reconnectMaxMs, Math.max(reconnectMinMs, backoff * 2));
     }
   });
+  const watchersSettled = Promise.allSettled(watchers);
 
   const flushEveryMs = Math.max(10, Math.min(100, Math.floor(options.store.coalesceMs / 2)));
   const flushTimer = setInterval(() => {
@@ -478,6 +532,10 @@ export async function runWsCapture(options: WsCaptureRunOptions): Promise<WsCapt
         resolveStop();
       };
       controller.signal.addEventListener('abort', onAbort, { once: true });
+      void watchersSettled.then(() => {
+        controller.signal.removeEventListener('abort', onAbort);
+        resolveStop();
+      });
       if (options.durationMs > 0) {
         stopTimer = setTimeout(() => {
           controller.abort();
@@ -492,7 +550,7 @@ export async function runWsCapture(options: WsCaptureRunOptions): Promise<WsCapt
     options.signal?.removeEventListener('abort', onExternalAbort);
     options.store.flushAll();
     await Promise.race([
-      Promise.allSettled(watchers),
+      watchersSettled,
       new Promise<void>((resolveWait) => {
         const timer = setTimeout(resolveWait, 1_000);
         timer.unref?.();
@@ -507,6 +565,7 @@ export async function runWsCapture(options: WsCaptureRunOptions): Promise<WsCapt
     booksWritten: stats.booksWritten,
     errorsWritten: stats.errorsWritten,
     elapsedMs: Math.max(0, clock() - startedAt),
+    terminalFailures,
   };
 }
 

@@ -438,6 +438,15 @@ describe('train/test and classification', () => {
     });
   });
 
+  it('does not select a policy whose train PnL omits unknown candidates', () => {
+    const known = policySummary('train', 0.2, 0.1, '-5');
+    const incomplete = { ...policySummary('train', 0.4, 0.25, '0'), unknownCandidates: 1 };
+    expect(selectPolicyFromTrain([known, incomplete])).toEqual({
+      reserveFraction: 0.2,
+      participationRate: 0.1,
+    });
+  });
+
   it('classifies deep one-way dislocations as permanent', () => {
     expect(
       classifyExitQuality({

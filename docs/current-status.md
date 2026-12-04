@@ -1,6 +1,6 @@
 # Current Status
 
-Updated: 2026-12-03
+Updated: 2026-12-04
 
 ## Verdict
 
@@ -40,6 +40,11 @@ Phase 3: historical strict screening, pending immutable snapshot evidence.
 - Executor supervisor: a confirmed residual hedge stops with the kill switch latched;
   only the reconciliation-aware CLI can clear it.
 - Hedge race: the same-batch and same-millisecond retry regression test passes.
+- Capture retry circuit: permanent authentication, permission, symbol, and unsupported
+  errors stop immediately; transient failures stop after five consecutive attempts.
+  Both limits are recorded as terminal capture failures, and `--max-reconnect-attempts`
+  overrides the ceiling (`0` keeps retrying). Tests cover both WebSocket book and public
+  trade capture paths.
 
 ## Invalidated Conclusions
 

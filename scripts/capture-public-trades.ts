@@ -194,6 +194,10 @@ async function main(): Promise<void> {
   const bases = parseBases(arg('--bases', 'BTC'), quote);
   if (bases.length === 0) throw new Error('--bases must contain at least one base');
   const durationMs = nonNegativeInteger(arg('--duration-ms', '0'), '--duration-ms');
+  const maxReconnectAttempts = nonNegativeInteger(
+    arg('--max-reconnect-attempts', '5'),
+    '--max-reconnect-attempts',
+  );
   const proxyUrl = arg('--proxy', process.env.ARB_SOCKS_PROXY ?? 'socks5://127.0.0.1:10808');
   const dbPath = resolvePublicTradeDbPath(arg('--db', 'data/ticks/public-trades.sqlite'));
   ensurePublicTradeDbDirectory(dbPath);
@@ -207,7 +211,15 @@ async function main(): Promise<void> {
   store.recordEvent({
     venueId: 'system',
     event: 'session_started',
-    details: { venues: venueIds, bases, quote, durationMs, dbPath, proxyUrl },
+    details: {
+      venues: venueIds,
+      bases,
+      quote,
+      durationMs,
+      maxReconnectAttempts,
+      dbPath,
+      proxyUrl,
+    },
     observedAt: Date.now(),
   });
 
@@ -322,6 +334,7 @@ async function main(): Promise<void> {
       bases,
       quote,
       durationMs,
+      maxReconnectAttempts,
       db: dbPath,
       proxyUrl,
       targets: targets.length,
@@ -336,6 +349,7 @@ async function main(): Promise<void> {
       store,
       durationMs,
       signal: stopping.signal,
+      maxReconnectAttempts,
       log,
     });
     store.recordEvent({
@@ -350,6 +364,13 @@ async function main(): Promise<void> {
       summary,
       database: databaseSummary(database),
     });
+    if (summary.terminalFailures.length >= targets.length) {
+      log({
+        event: 'public_trade_capture_all_subscriptions_terminated',
+        terminalFailures: summary.terminalFailures,
+      });
+      process.exitCode = 1;
+    }
   } finally {
     process.removeListener('SIGINT', onSigint);
     process.removeListener('SIGTERM', onSigterm);

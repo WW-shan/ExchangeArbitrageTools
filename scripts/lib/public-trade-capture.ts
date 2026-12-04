@@ -2,6 +2,11 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Decimal } from '@arb/core';
+import {
+  decideCaptureRetry,
+  DEFAULT_CAPTURE_MAX_RECONNECT_ATTEMPTS,
+  type CaptureTerminalFailure,
+} from './capture-retry.js';
 
 export const PUBLIC_TRADE_CAPTURE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS public_trades (
@@ -446,6 +451,8 @@ export interface PublicTradeCaptureRunOptions {
   clock?: () => number;
   reconnectMinMs?: number;
   reconnectMaxMs?: number;
+  /** Consecutive retryable failures before stopping a subscription. Zero disables the ceiling. */
+  maxReconnectAttempts?: number;
   log?: (event: Record<string, unknown>) => void;
 }
 
@@ -458,6 +465,7 @@ export interface PublicTradeCaptureRunSummary {
   missingExchangeTimestamp: number;
   eventsWritten: number;
   elapsedMs: number;
+  terminalFailures: CaptureTerminalFailure[];
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -484,6 +492,11 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export async function runPublicTradeCapture(
   options: PublicTradeCaptureRunOptions,
 ): Promise<PublicTradeCaptureRunSummary> {
+  const maxReconnectAttempts =
+    options.maxReconnectAttempts ?? DEFAULT_CAPTURE_MAX_RECONNECT_ATTEMPTS;
+  if (!Number.isInteger(maxReconnectAttempts) || maxReconnectAttempts < 0) {
+    throw new Error('maxReconnectAttempts must be a non-negative integer');
+  }
   const clock = options.clock ?? Date.now;
   const reconnectMinMs = Math.max(10, options.reconnectMinMs ?? 1000);
   const reconnectMaxMs = Math.max(reconnectMinMs, options.reconnectMaxMs ?? 30_000);
@@ -494,8 +507,17 @@ export async function runPublicTradeCapture(
   else options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
   let attempts = 0;
+  const terminalFailures: CaptureTerminalFailure[] = [];
   const watchers = options.targets.map(async (target) => {
     if (typeof target.adapter.watchTrades !== 'function') {
+      terminalFailures.push({
+        venueId: target.market.venueId,
+        exchangeSymbol: target.market.exchangeSymbol,
+        unifiedSymbol: target.market.unifiedSymbol,
+        reason: 'unsupported',
+        attempts: 0,
+        error: 'watchTrades unsupported',
+      });
       options.store.recordEvent({
         venueId: target.market.venueId,
         exchangeSymbol: target.market.exchangeSymbol,
@@ -507,9 +529,13 @@ export async function runPublicTradeCapture(
       return;
     }
     let backoff = reconnectMinMs;
+    let targetAttempts = 0;
+    let consecutiveFailures = 0;
     while (!controller.signal.aborted) {
+      targetAttempts += 1;
       attempts += 1;
       let receivedFirstBatch = false;
+      let failure: unknown;
       try {
         options.store.recordEvent({
           venueId: target.market.venueId,
@@ -522,6 +548,8 @@ export async function runPublicTradeCapture(
           target.market.exchangeSymbol,
           (trades, receivedAt) => {
             const result = options.store.recordTrades(target.market, trades, receivedAt);
+            consecutiveFailures = 0;
+            backoff = reconnectMinMs;
             if (!receivedFirstBatch) {
               receivedFirstBatch = true;
               options.store.recordEvent({
@@ -556,19 +584,71 @@ export async function runPublicTradeCapture(
         });
       } catch (error) {
         if (controller.signal.aborted) return;
+        failure = error;
+      }
+      if (failure === undefined) {
+        failure = new Error('watchTrades returned without an abort');
+      }
+      consecutiveFailures += 1;
+      const decision = decideCaptureRetry({
+        error: failure,
+        consecutiveFailures,
+        maxReconnectAttempts,
+      });
+      const message = errorMessage(failure);
+      options.store.recordEvent({
+        venueId: target.market.venueId,
+        exchangeSymbol: target.market.exchangeSymbol,
+        unifiedSymbol: target.market.unifiedSymbol,
+        event: 'stream_error',
+        message,
+        details: {
+          attempt: targetAttempts,
+          consecutiveFailures,
+          terminal: decision.terminal,
+          ...(decision.terminal ? { terminalReason: decision.reason } : {}),
+        },
+        observedAt: clock(),
+      });
+      if (decision.terminal) {
+        terminalFailures.push({
+          venueId: target.market.venueId,
+          exchangeSymbol: target.market.exchangeSymbol,
+          unifiedSymbol: target.market.unifiedSymbol,
+          reason: decision.reason,
+          attempts: targetAttempts,
+          error: message,
+        });
         options.store.recordEvent({
           venueId: target.market.venueId,
           exchangeSymbol: target.market.exchangeSymbol,
           unifiedSymbol: target.market.unifiedSymbol,
-          event: 'stream_error',
-          message: errorMessage(error),
+          event: 'stream_circuit_open',
+          message: `${decision.reason}: ${message}`,
+          details: {
+            reason: decision.reason,
+            attempts: targetAttempts,
+            consecutiveFailures,
+          },
           observedAt: clock(),
         });
+        options.log?.({
+          event: 'capture_circuit_open',
+          reason: decision.reason,
+          venueId: target.market.venueId,
+          exchangeSymbol: target.market.exchangeSymbol,
+          unifiedSymbol: target.market.unifiedSymbol,
+          attempts: targetAttempts,
+          consecutiveFailures,
+          error: message,
+        });
+        return;
       }
       await sleep(backoff, controller.signal);
       backoff = Math.min(reconnectMaxMs, Math.max(reconnectMinMs, backoff * 2));
     }
   });
+  const watchersSettled = Promise.allSettled(watchers);
 
   let stopTimer: NodeJS.Timeout | undefined;
   try {
@@ -582,6 +662,10 @@ export async function runPublicTradeCapture(
         resolveStop();
       };
       controller.signal.addEventListener('abort', onAbort, { once: true });
+      void watchersSettled.then(() => {
+        controller.signal.removeEventListener('abort', onAbort);
+        resolveStop();
+      });
       if (options.durationMs > 0) {
         stopTimer = setTimeout(() => {
           controller.abort();
@@ -594,7 +678,7 @@ export async function runPublicTradeCapture(
     if (stopTimer) clearTimeout(stopTimer);
     options.signal?.removeEventListener('abort', onExternalAbort);
     await Promise.race([
-      Promise.allSettled(watchers),
+      watchersSettled,
       new Promise<void>((resolveWait) => {
         const timer = setTimeout(resolveWait, 1_000);
         timer.unref?.();
@@ -612,6 +696,7 @@ export async function runPublicTradeCapture(
     missingExchangeTimestamp: stats.missingExchangeTimestamp,
     eventsWritten: stats.eventsWritten,
     elapsedMs: Math.max(0, clock() - startedAt),
+    terminalFailures,
   };
 }
 
