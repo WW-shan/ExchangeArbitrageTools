@@ -1302,7 +1302,6 @@ export async function runAutoRotationSupervisor(
           hedged: naked.length,
           operatorReleaseRequired: true,
         });
-        recordHeartbeat(repository, config, 'stopped', ['kill_switch_on', 'residual_flattened']);
         logEvent({ status: 'stopped', reason: 'kill_switch_on' });
         break;
       }
@@ -2168,10 +2167,6 @@ export async function runAutoRotationSupervisor(
                 batchId,
                 operatorReleaseRequired: true,
               });
-              recordHeartbeat(repository, config, 'stopped', [
-                'kill_switch_on',
-                'residual_flattened',
-              ]);
               logEvent({ status: 'stopped', reason: 'kill_switch_on', batchId });
               break;
             }
@@ -2247,6 +2242,8 @@ export async function runAutoRotationSupervisor(
   clearInterval(heartbeatTimer);
   repository.setSetting('auto_execution_enabled', 'false', clock());
   repository.recordAudit('executor', 'auto_rotation_stopped', { at: clock() }, clock());
-  recordHeartbeat(repository, config, 'stopped', ['ended']);
+  recordHeartbeat(repository, config, 'stopped', [
+    repository.getSetting('kill_switch') === 'false' ? 'ended' : 'kill_switch_on',
+  ]);
   logEvent({ status: 'ended' });
 }

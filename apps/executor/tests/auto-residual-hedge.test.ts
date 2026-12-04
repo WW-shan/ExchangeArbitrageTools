@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { Decimal, type MarketMetadata, type OrderBookSnapshot } from '@arb/core';
-import { ArbitrageRepository, openDatabase } from '@arb/storage';
+import { ArbitrageRepository, openDatabase, readHeartbeat } from '@arb/storage';
 import type {
   ApiCredentials,
   BalanceSnapshot,
@@ -380,6 +380,7 @@ describe('automatic residual hedge', () => {
       expect(repository.openUnhedgedInventory()).toEqual([]);
       expect(repository.getSetting('kill_switch')).toBe('true');
       expect(releaseKillSwitch).not.toHaveBeenCalled();
+      expect(readHeartbeat(heartbeatFile)?.lastWaitReasons).toContain('kill_switch_on');
     } finally {
       if (previousHeartbeat === undefined) {
         delete process.env.ARB_ROTATION_EXECUTOR_HEARTBEAT;
