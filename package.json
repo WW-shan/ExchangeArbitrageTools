@@ -65,6 +65,7 @@
     "probe:venues": "tsx scripts/probe-venues.ts",
     "live:readiness": "tsx scripts/live-readiness.ts",
     "fees:fetch": "tsx scripts/fetch-fees.ts",
+    "fees:evidence": "tsx scripts/extract-fee-evidence.ts",
     "analyze:feed": "tsx scripts/analyze-feed.ts",
     "replay:feed": "tsx scripts/replay-feed.ts",
     "rebalance:plan": "tsx scripts/rebalance-plan.ts",

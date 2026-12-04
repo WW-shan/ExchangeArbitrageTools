@@ -28,6 +28,12 @@ Phase 3: historical strict screening, pending immutable snapshot evidence.
   bindings, executed-build identity, stale-report rejection and append-only registry.
 - Replay CLI evidence integration: 3 focused files / 24 tests passed; full suite
   139 files / 1,259 tests passed before merge.
+- Portable fee-evidence extraction is implemented by
+  `scripts/extract-fee-evidence.ts` with hash-bound aggregate reports and
+  fail-closed alias/platform-token checks. The local order database and its
+  backups contain zero filled orders, so no portable fee report was generated.
+- Portable fee-evidence tests: 2 files / 13 tests passed. Full suite after the
+  change: 141 files / 1,272 tests passed.
 - Production audit after evidence integration: 0 vulnerabilities.
 - Dashboard: the only submitted kill-switch state is `active: true`; release returns
   409 and is routed to the reconciliation-aware CLI.
@@ -46,9 +52,14 @@ as diagnostic history, not strict evidence. The strategy verdict remains
 - No live account credentials or balances were read in Phase 1.
 - The locked 16-coin window remains missing unless a separately registered
   snapshot is captured.
+- `data/backtests/ds-fee-currency-audit/report.json` is still missing. The
+  2026-12-04 recovery attempt ended `UNKNOWN_TECHNICAL`; no evidence was
+  fabricated from the historical code fixture.
 
 ## Next Single Action
 
-Run Phase 3 historical strict screening only against a registered immutable snapshot.
+Generate portable fee evidence from a real read-only order/fill export, then run
+Phase 3 historical strict screening only against a registered immutable snapshot.
 The original locked window remains `SNAPSHOT_LOST`; do not substitute a different
-window. If no eligible snapshot exists, record `UNKNOWN_TECHNICAL` and stop.
+window. If no fee source or eligible snapshot exists, record `UNKNOWN_TECHNICAL`
+and stop.
