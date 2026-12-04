@@ -54,6 +54,28 @@ function openStore(
   return { database, store };
 }
 
+async function withCaptureWatchdog<T>(
+  run: Promise<T>,
+  controller: AbortController,
+  timeoutMs = 1000,
+): Promise<T> {
+  try {
+    return await Promise.race([
+      run,
+      new Promise<T>((_resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('capture did not stop after opening its circuit')),
+          timeoutMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    controller.abort();
+    await run.catch(() => undefined);
+  }
+}
+
 describe('WsTickStore', () => {
   it('coalesces each venue/symbol to one row per 250ms bucket and uses the latest book', () => {
     let now = 1000;
@@ -307,6 +329,133 @@ describe('WS capture orchestration', () => {
     } finally {
       abortController.abort();
       await runPromise;
+      store.close();
+      database.close();
+    }
+  });
+
+  it('opens the circuit on a permanent watch error instead of retrying forever', async () => {
+    const { database, store } = openStore(() => 3000, 10);
+    const adapter: WsCaptureAdapter = {
+      venueId: 'gateio',
+      loadMarkets: async () => [],
+      watchOrderBook: async () => {
+        throw new Error('AuthenticationError: invalid API key');
+      },
+    };
+    try {
+      const controller = new AbortController();
+      const summary = await withCaptureWatchdog(
+        runWsCapture({
+          targets: [{ market: market('gateio'), adapter }],
+          store,
+          depth: 5,
+          durationMs: 0,
+          signal: controller.signal,
+          reconnectMinMs: 10,
+          reconnectMaxMs: 10,
+          maxReconnectAttempts: 5,
+        }),
+        controller,
+      );
+      expect(summary.attempts).toBe(1);
+      expect(summary.terminalFailures).toMatchObject([
+        { venueId: 'gateio', reason: 'permanent_error', attempts: 1 },
+      ]);
+      const row = database
+        .prepare('SELECT error FROM tick_books ORDER BY id DESC LIMIT 1')
+        .get() as { error: string };
+      expect(row.error).toContain('permanent_error');
+    } finally {
+      store.close();
+      database.close();
+    }
+  });
+
+  it('stops retrying after the consecutive retry ceiling and reports the terminal failure', async () => {
+    const { database, store } = openStore(() => 3000, 10);
+    let watchCalls = 0;
+    const adapter: WsCaptureAdapter = {
+      venueId: 'bitget',
+      loadMarkets: async () => [],
+      watchOrderBook: async () => {
+        watchCalls += 1;
+        throw new Error('socket reset');
+      },
+    };
+    try {
+      const controller = new AbortController();
+      const summary = await withCaptureWatchdog(
+        runWsCapture({
+          targets: [{ market: market('bitget'), adapter }],
+          store,
+          depth: 5,
+          durationMs: 0,
+          signal: controller.signal,
+          reconnectMinMs: 10,
+          reconnectMaxMs: 10,
+          maxReconnectAttempts: 3,
+        }),
+        controller,
+      );
+      expect(watchCalls).toBe(3);
+      expect(summary.attempts).toBe(3);
+      expect(summary.terminalFailures).toMatchObject([
+        { venueId: 'bitget', reason: 'retry_exhausted', attempts: 3 },
+      ]);
+      const row = database
+        .prepare('SELECT error FROM tick_books ORDER BY id DESC LIMIT 1')
+        .get() as { error: string };
+      expect(row.error).toContain('retry_exhausted');
+    } finally {
+      store.close();
+      database.close();
+    }
+  });
+
+  it('resets the consecutive failure count after a successful book update', async () => {
+    const { database, store } = openStore(() => 3000, 10);
+    let watchCalls = 0;
+    const adapter: WsCaptureAdapter = {
+      venueId: 'gateio',
+      loadMarkets: async () => [],
+      watchOrderBook: async (
+        _symbol: string,
+        _depth: number,
+        onBook: (book: OrderBookSnapshot) => void,
+        signal?: AbortSignal,
+      ) => {
+        watchCalls += 1;
+        if (watchCalls === 1) throw new Error('socket reset');
+        if (watchCalls === 2) {
+          onBook(snapshot({ venueId: 'gateio', fetchedAt: 2999 }));
+          throw new Error('socket reset after a book');
+        }
+        onBook(snapshot({ venueId: 'gateio', fetchedAt: 3000 }));
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) resolve();
+          else signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    };
+    const controller = new AbortController();
+    try {
+      const runPromise = runWsCapture({
+        targets: [{ market: market('gateio'), adapter }],
+        store,
+        depth: 5,
+        durationMs: 0,
+        signal: controller.signal,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 10,
+        maxReconnectAttempts: 2,
+      });
+      await vi.waitFor(() => expect(watchCalls).toBeGreaterThanOrEqual(3), { timeout: 2000 });
+      controller.abort();
+      const summary = await runPromise;
+      expect(summary.terminalFailures).toEqual([]);
+      expect(summary.booksWritten).toBe(2);
+    } finally {
       store.close();
       database.close();
     }

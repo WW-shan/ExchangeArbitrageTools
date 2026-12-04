@@ -83,3 +83,8 @@ paths and digests in its JSON summary.
 The `--out` file is rewritten with the same bound report bytes when evidence mode is
 enabled. The canonical bound report is `<evidence-out>/report.json`, and
 `manifest.json` is the artifact that must be validated before any result is used.
+
+The portable fee-evidence report used by `--fee-evidence` can be recovered from a
+quiescent order database or a read-only JSONL fill export with
+`scripts/extract-fee-evidence.ts`. Its provenance and fail-closed rules are
+documented in `docs/portable-fee-evidence.md`.

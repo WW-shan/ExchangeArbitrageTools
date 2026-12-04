@@ -1346,7 +1346,11 @@ export function selectPolicyFromTrain(summaries: readonly PolicySplitSummary[]):
 } {
   const train = summaries.filter((summary) => summary.split === 'train');
   if (train.length === 0) throw new Error('no train policy summaries');
-  const sorted = [...train].sort((left, right) => {
+  // Unknown candidates are excluded from the summed PnL. Ranking those summaries
+  // against fully known ones would treat missing evidence as zero PnL.
+  const eligible = train.filter((summary) => summary.unknownCandidates === 0);
+  if (eligible.length === 0) throw new Error('no fully known train policy summaries');
+  const sorted = [...eligible].sort((left, right) => {
     const pnl = right.netPnlUsd.comparedTo(left.netPnlUsd);
     if (pnl !== 0) return pnl;
     if (right.reserveFraction !== left.reserveFraction)

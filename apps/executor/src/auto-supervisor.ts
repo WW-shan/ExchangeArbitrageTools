@@ -837,6 +837,9 @@ export function selectInventoryRecoveryCandidate(input: {
     return { waitReasons: [`inventory_cycle_${blocking.status.toLowerCase()}`] };
   }
   if (cycles.length === 0) return { waitReasons: ['no_open_inventory_cycle'] };
+  if (repository.riskSnapshot(now).dailyRealizedLoss.gte(config.riskLimits.dailyMaxLoss)) {
+    return { waitReasons: ['inventory_recovery_daily_loss_limit'] };
+  }
   if (repository.countOpenExecutions() > 0) {
     return { waitReasons: ['inventory_recovery_open_execution'] };
   }
@@ -1285,20 +1288,22 @@ export async function runAutoRotationSupervisor(
         }
       }
       if (repository.openUnhedgedInventory().length === 0) {
-        // The exposure that tripped the latch is gone. Re-arm rotation the same
-        // way the SAFE_STOP path does, so one recoverable miss cannot leave the
-        // process idle for days.
-        repository.setSetting('kill_switch', 'false', clock());
-        engine.releaseKillSwitch();
+        // Flattening the exposure resolves the incident, but it does not
+        // reconcile the account or release the safety latch. Only the
+        // reconciliation-aware operator CLI may clear the persisted kill switch.
         repository.recordAudit(
           'executor',
-          'kill_switch_hedge_recovered',
-          { hedged: naked.length },
+          'kill_switch_hedge_flattened',
+          { hedged: naked.length, operatorReleaseRequired: true },
           clock(),
         );
-        logEvent({ status: 'kill_switch_hedge_recovered', hedged: naked.length });
-        invalidateBalanceCache();
-        continue;
+        logEvent({
+          status: 'kill_switch_hedge_flattened',
+          hedged: naked.length,
+          operatorReleaseRequired: true,
+        });
+        logEvent({ status: 'stopped', reason: 'kill_switch_on' });
+        break;
       }
       if (hedgeDisabled) {
         recordHeartbeat(repository, config, 'stopped', ['kill_switch_on', 'hedge_disabled']);
@@ -2143,22 +2148,27 @@ export async function runAutoRotationSupervisor(
             };
             repository.recordAudit('executor', 'auto_residual_hedge_result', hedgeResult, hedgedAt);
             logEvent({ status: 'residual_hedge_result', ...hedgeResult });
-            // The SAFE_STOP latch exists to stop new risk until the naked leg is
-            // closed. Once the hedge actually filled there is nothing left to
-            // guard, so re-arm the rotation instead of waiting for a human; the
-            // watchdog would otherwise exit and the process would stay idle all
-            // night. Anything other than a confirmed fill stays latched.
+            // Flattening the residual does not reconcile the account or
+            // release the safety latch. The supervisor stops here and leaves
+            // the persisted kill switch for the operator release CLI.
             if (hedged.status === 'HEDGED') {
-              repository.setSetting('kill_switch', 'false', clock());
-              engine.releaseKillSwitch();
               repository.recordAudit(
                 'executor',
-                'auto_residual_hedge_recovered',
-                { batchId, hedgeBatchId: hedged.hedgeBatchId ?? null },
+                'auto_residual_hedge_flattened',
+                {
+                  batchId,
+                  hedgeBatchId: hedged.hedgeBatchId ?? null,
+                  operatorReleaseRequired: true,
+                },
                 clock(),
               );
-              logEvent({ status: 'residual_hedge_recovered', batchId });
-              invalidateBalanceCache();
+              logEvent({
+                status: 'residual_hedge_flattened',
+                batchId,
+                operatorReleaseRequired: true,
+              });
+              logEvent({ status: 'stopped', reason: 'kill_switch_on', batchId });
+              break;
             }
           } catch (error) {
             const failedAt = clock();
@@ -2232,6 +2242,8 @@ export async function runAutoRotationSupervisor(
   clearInterval(heartbeatTimer);
   repository.setSetting('auto_execution_enabled', 'false', clock());
   repository.recordAudit('executor', 'auto_rotation_stopped', { at: clock() }, clock());
-  recordHeartbeat(repository, config, 'stopped', ['ended']);
+  recordHeartbeat(repository, config, 'stopped', [
+    repository.getSetting('kill_switch') === 'false' ? 'ended' : 'kill_switch_on',
+  ]);
   logEvent({ status: 'ended' });
 }

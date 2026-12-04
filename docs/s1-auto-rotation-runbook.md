@@ -286,6 +286,10 @@ when `[auto_rotation.residual_hedge]` is enabled. Unknown orders, mixed assets,
 stale baselines, partial-only quantity and losses above `max_loss_usd` never
 reach the automatic path.
 
+A confirmed automatic hedge flattens the residual but does not release the
+persisted kill switch. The supervisor stops with the switch latched; review the
+account and use the reconciliation-aware release command below before restarting.
+
 ## SAFE_STOP reconciliation
 
 A SAFE_STOP deliberately leaves the kill switch on and leaves the execution
