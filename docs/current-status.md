@@ -4,13 +4,13 @@ Updated: 2026-12-03
 
 ## Verdict
 
-Phase 1 recovery is `PHASE1_COMPLETE`. Every acceptance check in
-`docs/superpowers/specs/2026-12-03-phase1-recovery-design.md` passed on
-2026-12-03 from a clean install in `chore/phase1-integration`.
+Phase 1 recovery is `PHASE1_COMPLETE`; Phase 2 evidence contract is
+`PHASE2_COMPLETE`. Phase 1 passed on 2026-12-03; the evidence contract and replay
+integration passed on 2026-12-04 in commit `e91123b`.
 
 ## Current Phase
 
-Phase 1: deliverable engineering baseline.
+Phase 3: historical strict screening, pending immutable snapshot evidence.
 
 ## Evidence
 
@@ -24,6 +24,11 @@ Phase 1: deliverable engineering baseline.
 - `npm audit --omit=dev --registry=https://registry.npmjs.org`: 0 vulnerabilities.
 - Safety defaults: `rotation:start` uses `config/live-test.toml`; `rotation:start:live`
   is the only script selecting `config/live-rotation.toml`.
+- Research evidence: manifest validation, immutable snapshot hashes, identity/fee
+  bindings, executed-build identity, stale-report rejection and append-only registry.
+- Replay CLI evidence integration: 3 focused files / 24 tests passed; full suite
+  139 files / 1,259 tests passed before merge.
+- Production audit after evidence integration: 0 vulnerabilities.
 - Dashboard: the only submitted kill-switch state is `active: true`; release returns
   409 and is routed to the reconciliation-aware CLI.
 - Hedge race: the same-batch and same-millisecond retry regression test passes.
@@ -44,5 +49,6 @@ as diagnostic history, not strict evidence. The strategy verdict remains
 
 ## Next Single Action
 
-Review and integrate the Phase 1 branches. Do not start Phase 2 research until the
-final main checkout is clean and the merge is accepted.
+Run Phase 3 historical strict screening only against a registered immutable snapshot.
+The original locked window remains `SNAPSHOT_LOST`; do not substitute a different
+window. If no eligible snapshot exists, record `UNKNOWN_TECHNICAL` and stop.
