@@ -37,6 +37,8 @@ Phase 3: historical strict screening, pending immutable snapshot evidence.
 - Production audit after evidence integration: 0 vulnerabilities.
 - Dashboard: the only submitted kill-switch state is `active: true`; release returns
   409 and is routed to the reconciliation-aware CLI.
+- Executor supervisor: a confirmed residual hedge stops with the kill switch latched;
+  only the reconciliation-aware CLI can clear it.
 - Hedge race: the same-batch and same-millisecond retry regression test passes.
 
 ## Invalidated Conclusions

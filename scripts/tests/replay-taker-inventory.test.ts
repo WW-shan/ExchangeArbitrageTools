@@ -766,6 +766,8 @@ describe('replay-taker regression boundaries', () => {
       buildNetBaseQty: '4.95',
       buildQuoteSpentUsd: 5,
       buildFeeValueUsd: 0.05,
+      baseCostBasisUsd: 5,
+      baseCostUsd: 5,
       usdtUsd: 5,
       baseQty: '4.95',
     });

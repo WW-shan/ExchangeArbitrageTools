@@ -714,8 +714,8 @@ function runSplit(input: {
       baseQty: decimalJson(baseQty),
       baseMarkPrice: numberJson(mark),
       cashCostUsd: numberJson(seed.quoteSpentUsd),
-      baseCostBasisUsd: numberJson(seed.quoteSpentUsd.plus(seed.buyFeeValueUsd)),
-      baseCostUsd: numberJson(seed.quoteSpentUsd.plus(seed.buyFeeValueUsd)),
+      baseCostBasisUsd: numberJson(seed.quoteSpentUsd),
+      baseCostUsd: numberJson(seed.quoteSpentUsd),
     };
   }
   const cashAfterInitialBuild = [...states.values()].reduce(

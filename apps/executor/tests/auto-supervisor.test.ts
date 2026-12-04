@@ -144,6 +144,15 @@ function recoverySupervisorConfig(): ExecutorConfig {
   return {
     feeOverrides: {},
     minSizingNotional: new Decimal('3'),
+    riskLimits: {
+      maxOrderNotional: new Decimal('30'),
+      dailyMaxLoss: new Decimal('0.2'),
+      maxOpenBatches: 1,
+      minNetProfitBps: new Decimal('20'),
+      maxStaleOrderbookMs: 3_000,
+      maxSlippageBps: new Decimal('50'),
+      killSwitchDefault: true,
+    },
     autoRotation: {
       enabled: true,
       pairs: [
@@ -643,6 +652,46 @@ describe('inventory cycle recovery selection', () => {
       sell: { adapter: { venueId: 'gateio' } },
     });
     expect(selected.candidate.batchId).toMatch(/^RECOVERY-/);
+    repository.close();
+  });
+
+  it('does not select a recovery route after the daily loss limit is reached', () => {
+    const repository = recoveryRepository();
+    const config = recoverySupervisorConfig();
+    const cycleId = repository.createInventoryCycle({
+      base: 'ALIGN',
+      quote: 'USDT',
+      buyVenue: 'gateio',
+      sellVenue: 'bitget',
+      entryBatchId: 'entry-batch',
+      entryNetBps: new Decimal('140'),
+      entryNotional: new Decimal('14'),
+      holdMs: 14_400_000,
+      createdAt: now - 2_000,
+    });
+    repository.activateInventoryCycle(cycleId, 70, new Decimal('5.58'), now - 1_500);
+    repository.recordOpportunity(recoveryOpportunity('ALIGN', now - 1_000, 'bitget', 'gateio'));
+    repository.addRealizedLoss(config.riskLimits.dailyMaxLoss, now);
+
+    const selected = autoSupervisorModule.selectInventoryRecoveryCandidate({
+      repository,
+      config,
+      markets: {
+        gateio: [market('gateio', 'ALIGN_USDT', 'ALIGN')],
+        bitget: [market('bitget', 'ALIGNUSDT', 'ALIGN')],
+      },
+      adapters: { gateio: recoveryVenue('gateio'), bitget: recoveryVenue('bitget') },
+      cycles: repository.inventoryCyclesByStatus(['OPEN']),
+      candidates: repository.recentS1Opportunities({
+        now,
+        maxAgeMs: 5000,
+        validOnly: false,
+      }),
+      now,
+    });
+
+    if ('candidate' in selected) throw new Error('unexpected recovery candidate');
+    expect(selected.waitReasons).toContain('inventory_recovery_daily_loss_limit');
     repository.close();
   });
 

@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import { Decimal, type MarketMetadata, type OrderBookSnapshot } from '@arb/core';
 import { ArbitrageRepository, openDatabase } from '@arb/storage';
 import type {
@@ -9,6 +12,7 @@ import type {
   OrderState,
 } from '@arb/venues-cex';
 import { attemptAutomaticResidualHedge } from '../src/auto-residual-hedge.js';
+import { runAutoRotationSupervisor } from '../src/auto-supervisor.js';
 import { createHedgeBatchId } from '../src/residual-hedge.js';
 import type { RecoveryVenue } from '../src/bootstrap.js';
 import type { ExecutorConfig } from '../src/config.js';
@@ -337,6 +341,54 @@ describe('automatic residual hedge', () => {
     expect(bitget.requests).toHaveLength(2);
     expect(bitget.requests.every((request) => request.timeInForce === 'FOK')).toBe(true);
     expect(repository.openUnhedgedInventory()).toEqual([]);
+  });
+
+  it('does not auto-release the kill switch after hedging a latched residual', async () => {
+    const { repository, adapters, config } = setup();
+    const directory = mkdtempSync(join(tmpdir(), 'arb-supervisor-kill-switch-'));
+    const heartbeatFile = join(directory, 'heartbeat.json');
+    const previousHeartbeat = process.env.ARB_ROTATION_EXECUTOR_HEARTBEAT;
+    process.env.ARB_ROTATION_EXECUTOR_HEARTBEAT = heartbeatFile;
+    try {
+      let stopped = false;
+      const releaseKillSwitch = vi.fn(() => {
+        stopped = true;
+      });
+      const supervisorConfig = {
+        ...config,
+        autoRotation: {
+          ...config.autoRotation,
+          enabled: true,
+          heartbeatFile,
+          pollIntervalMs: 1,
+          balanceRefreshMs: 60_000,
+          maxConsecutiveFailures: 3,
+        },
+      } as ExecutorConfig;
+
+      await runAutoRotationSupervisor({
+        repository,
+        config: supervisorConfig,
+        adapters,
+        engine: { releaseKillSwitch } as unknown as Parameters<
+          typeof runAutoRotationSupervisor
+        >[0]['engine'],
+        shouldStop: () => stopped,
+        sleep: async () => {},
+      });
+
+      expect(repository.openUnhedgedInventory()).toEqual([]);
+      expect(repository.getSetting('kill_switch')).toBe('true');
+      expect(releaseKillSwitch).not.toHaveBeenCalled();
+    } finally {
+      if (previousHeartbeat === undefined) {
+        delete process.env.ARB_ROTATION_EXECUTOR_HEARTBEAT;
+      } else {
+        process.env.ARB_ROTATION_EXECUTOR_HEARTBEAT = previousHeartbeat;
+      }
+      rmSync(directory, { recursive: true, force: true });
+      repository.close();
+    }
   });
 
   it('stops retrying after the configured attempt budget without reusing a hedge batch id', async () => {

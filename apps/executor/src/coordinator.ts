@@ -415,13 +415,6 @@ export class CexLiveExecutor {
     this.#clock = options.clock ?? Date.now;
   }
 
-  // Called by the supervisor once a SAFE_STOP has been fully resolved (for
-  // example by a confirmed residual hedge). Without this the persisted latch
-  // stays on and every later signal is refused.
-  releaseKillSwitch(): void {
-    this.#gate.setKillSwitch(false);
-  }
-
   async execute(request: LiveExecutionRequest): Promise<LiveExecutionResult> {
     const executeStartedAt = this.#clock();
     const timing: LiveExecutionTiming = { executeStartedAt };
