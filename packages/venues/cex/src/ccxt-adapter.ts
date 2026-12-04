@@ -1089,7 +1089,15 @@ export class CcxtCexAdapter implements CexAdapter {
     const exchange = this.proExchange();
     await this.ensureProProxyModules(exchange);
     while (!signal?.aborted) {
-      const book = await exchange.watchOrderBook(symbol, this.wsDepth(depth));
+      let book: OrderBook;
+      try {
+        book = await exchange.watchOrderBook(symbol, this.wsDepth(depth));
+      } catch (error) {
+        if (classifyCcxtFailure(error).rateLimited) {
+          await this.discardProExchange(exchange);
+        }
+        throw error;
+      }
       if (signal?.aborted) return;
       const receivedAt = this.#runtime.clock?.now() ?? Date.now();
       onBook(this.normalizeBook(symbol, book, receivedAt, 'websocket'));
@@ -1208,6 +1216,19 @@ export class CcxtCexAdapter implements CexAdapter {
     if (!Constructor) throw new Error(`CCXT pro does not support ${this.#exchangeId}`);
     this.#proExchange = new Constructor({ ...this.#config });
     return this.#proExchange;
+  }
+
+  private async discardProExchange(exchange: ProExchangeLike): Promise<void> {
+    if (this.#proExchange !== exchange) return;
+    // CCXT Pro can cache a rejected watch promise. Drop the failed client so
+    // the caller's next subscription attempt constructs a clean instance.
+    this.#proExchange = undefined;
+    this.#proProxyModulesReady = false;
+    try {
+      await exchange.close();
+    } catch {
+      // A fresh client is still required even when shutdown itself fails.
+    }
   }
 
   private async ensureProxyModules(): Promise<void> {

@@ -178,6 +178,70 @@ describe('CCXT post-only orders', () => {
   });
 });
 
+describe('CCXT public websocket recovery', () => {
+  it('rebuilds the Pro client after a rate-limited order-book subscription', async () => {
+    const proRegistry = (ccxt as unknown as { pro: Record<string, unknown> }).pro;
+    const originalGatePro = proRegistry.gate;
+    const instances: Array<{ closed: boolean }> = [];
+
+    class RecoveringGatePro {
+      readonly #index: number;
+      closed = false;
+
+      constructor() {
+        this.#index = instances.length;
+        instances.push(this);
+      }
+
+      async watchOrderBook(symbol: string): Promise<Record<string, unknown>> {
+        if (this.#index === 0) {
+          throw Object.assign(new Error('bitget watchOrderBook 429 Too Many Requests'), {
+            response: { status: 429 },
+          });
+        }
+        return {
+          symbol,
+          timestamp: Date.now(),
+          nonce: 1,
+          bids: [[100, 1]],
+          asks: [[101, 1]],
+        };
+      }
+
+      async close(): Promise<void> {
+        this.closed = true;
+      }
+    }
+
+    proRegistry.gate = RecoveringGatePro;
+    try {
+      const adapter = createCexAdapter('gateio', createPublicRuntime(10));
+      const controller = new AbortController();
+
+      await expect(
+        adapter.watchOrderBook!('BTC/USDT', 5, () => undefined, controller.signal),
+      ).rejects.toThrow(/429/);
+
+      let books = 0;
+      await adapter.watchOrderBook!(
+        'BTC/USDT',
+        5,
+        () => {
+          books += 1;
+          controller.abort();
+        },
+        controller.signal,
+      );
+
+      expect(instances).toHaveLength(2);
+      expect(instances[0]?.closed).toBe(true);
+      expect(books).toBe(1);
+    } finally {
+      proRegistry.gate = originalGatePro;
+    }
+  });
+});
+
 describe('CCXT private websocket streams', () => {
   it('delivers normalized order, trade, and balance snapshots', async () => {
     const prototype = prototypeOf(ccxt.pro.gate);
