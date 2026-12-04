@@ -45,6 +45,7 @@ import {
   replayResearchVerdict,
 } from './lib/replay-research-evidence.js';
 import { writeResearchRunEvidence } from './lib/research-evidence.js';
+import { TAKER_STRICT_VALIDITY, evaluateTakerStrictReadiness } from './lib/taker-strict-gate.js';
 
 type SplitName = 'train' | 'test' | 'continuous';
 
@@ -172,11 +173,6 @@ const REJECTION_REASONS = [
   'matched_zero',
   'below_order_constraints',
 ] as const;
-
-const STRICT_VALIDITY = {
-  minTwoLegFilledOrdersPerSplit: 50,
-  minSplitDurationMs: 30 * 60 * 1_000,
-} as const;
 
 function arg(name: string, fallback: string): string {
   const index = process.argv.indexOf(name);
@@ -472,94 +468,6 @@ function serializeVenueState(
     lastMidPrice: markPrice === null ? null : numberJson(markPrice),
     baseValueUsd: markPrice === null ? null : numberJson(state.base.mul(markPrice)),
     markKnown: markPrice !== null,
-  };
-}
-
-function asNumberOrNull(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function evaluateStrictReadiness(
-  train: SplitResult,
-  test: SplitResult,
-  feeCurrencyVerified: boolean,
-  assetIdentityVerified: boolean,
-): Record<string, unknown> {
-  const trainPnl = asNumberOrNull(train.liquidation.strategyPnlUsd);
-  const testPnl = asNumberOrNull(test.liquidation.strategyPnlUsd);
-  const testBuyHold = asNumberOrNull(test.buyHold.liquidationPnlUsd);
-  const trainBuyHold = asNumberOrNull(train.buyHold.liquidationPnlUsd);
-  const trainPositive =
-    trainPnl !== null && trainBuyHold !== null && trainPnl > 0 && trainPnl > trainBuyHold;
-  const unknownFree =
-    train.unknown.length === 0 &&
-    test.unknown.length === 0 &&
-    trainPnl !== null &&
-    testPnl !== null &&
-    testBuyHold !== null &&
-    train.buyHold.complete === true &&
-    test.buyHold.complete === true &&
-    trainPositive;
-  const nonNegativeBalances = [train, test].every(
-    (result) =>
-      Object.keys(result.minimumBalances).length > 0 &&
-      Object.values(result.minimumBalances).every(
-        (balances) => Number(balances.minUsdtUsd) >= 0 && Number(balances.minBaseQty) >= 0,
-      ) &&
-      result.cashConservation.balanced,
-  );
-  const sampleReady =
-    train.trades.filter((trade) => trade.partial === false).length >=
-      STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit &&
-    test.trades.filter((trade) => trade.partial === false).length >=
-      STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit;
-  const completeDirections = (result: SplitResult) =>
-    new Set(
-      result.trades
-        .filter((trade) => trade.partial === false)
-        .map((trade) => `${trade.buyVenueId}->${trade.sellVenueId}`),
-    ).size;
-  const twoWayTrain = completeDirections(train) >= 2;
-  const twoWayTest = completeDirections(test) >= 2;
-  const durationsReady =
-    train.endAt - train.startAt >= STRICT_VALIDITY.minSplitDurationMs &&
-    test.endAt - test.startAt >= STRICT_VALIDITY.minSplitDurationMs;
-  const testPnlPositive = testPnl !== null && testPnl > 0;
-  const testBeatsBuyHold = testPnl !== null && testBuyHold !== null && testPnl > testBuyHold;
-  const reasons: string[] = [];
-  if (!sampleReady) reasons.push('trade_count_below_min_per_split');
-  if (!twoWayTrain || !twoWayTest) reasons.push('two_way_direction_evidence_missing');
-  if (!trainPositive) reasons.push('train_not_positive_or_below_buyhold');
-  if (!durationsReady) reasons.push('split_duration_below_min');
-  if (!unknownFree) reasons.push('unknown_present');
-  if (!nonNegativeBalances) reasons.push('negative_balance_present');
-  if (!feeCurrencyVerified) reasons.push('fee_currency_unverified');
-  if (!assetIdentityVerified) reasons.push('asset_identity_unverified');
-  if (!testPnlPositive) reasons.push('test_pnl_not_positive');
-  if (!testBeatsBuyHold) reasons.push('test_not_better_than_buyhold_liquidation');
-  const strictReady = reasons.length === 0;
-  const strictPositiveReturn = strictReady && testPnlPositive && testBeatsBuyHold;
-  return {
-    strictReady,
-    strictPositiveReturn,
-    checks: {
-      sampleReady,
-      twoWayTrain,
-      twoWayTest,
-      trainPositive,
-      durationsReady,
-      unknownFree,
-      nonNegativeBalances,
-      feeCurrencyVerified,
-      assetIdentityVerified,
-      testPnlPositive,
-      testBeatsBuyHold,
-      trainPnlUsd: trainPnl,
-      testPnlUsd: testPnl,
-      trainBuyHoldLiquidationPnlUsd: trainBuyHold,
-      testBuyHoldLiquidationPnlUsd: testBuyHold,
-    },
-    reasons,
   };
 }
 
@@ -1357,17 +1265,17 @@ function runSplit(input: {
   const validityReasons: string[] = [];
   if (
     trades.filter((trade) => trade.partial === false).length <
-    STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit
+    TAKER_STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit
   ) {
     validityReasons.push('two_leg_filled_orders_below_min');
   }
-  if (durationMs < STRICT_VALIDITY.minSplitDurationMs) {
+  if (durationMs < TAKER_STRICT_VALIDITY.minSplitDurationMs) {
     validityReasons.push('split_duration_below_min');
   }
   const validity = {
     status: validityReasons.length === 0 ? 'VALID' : 'INSUFFICIENT_SAMPLE',
     reasons: validityReasons,
-    criteria: STRICT_VALIDITY,
+    criteria: TAKER_STRICT_VALIDITY,
     observed: {
       twoLegFilledOrders: trades.filter((trade) => trade.partial === false).length,
       durationMs,
@@ -1766,7 +1674,13 @@ function main(): void {
     },
     splits: { train, test },
     continuous,
-    strict: evaluateStrictReadiness(train, test, feeCurrencyVerified, assetIdentityVerified),
+    strict: evaluateTakerStrictReadiness({
+      train,
+      test,
+      continuous,
+      feeCurrencyVerified,
+      assetIdentityVerified,
+    }),
     combined: {
       note: 'train and test are independent reset runs and their PnLs are not summed; continuous is the single-inventory full-sample path',
       trainInitialNavUsd: train.initialNavUsd,

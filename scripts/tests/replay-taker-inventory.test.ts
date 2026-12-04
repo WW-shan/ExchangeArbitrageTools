@@ -1198,6 +1198,8 @@ describe('replay-taker regression boundaries', () => {
     });
 
     expect(payload.strict.strictReady).toBe(false);
+    expect(payload.strict.checks.continuousSampleReady).toBe(false);
+    expect(payload.strict.reasons).toContain('trade_count_below_min_per_split');
     expect(evidence).toBeDefined();
     if (!evidence) return;
     expect(evidence.validation).toEqual({ ok: true, reasons: [] });
