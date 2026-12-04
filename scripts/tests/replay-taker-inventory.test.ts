@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
+import { validateResearchRunEvidence } from '../lib/research-evidence.js';
 
 const SCRIPT = resolve('scripts/replay-taker-inventory.ts');
 const TSX = resolve('node_modules/tsx/dist/cli.mjs');
@@ -37,6 +39,17 @@ interface FixtureBook {
   askAmount: string;
 }
 
+interface FixtureEvidenceResult {
+  manifest: Record<string, any>;
+  report: Record<string, any>;
+  registry: Array<Record<string, any>>;
+  validation: { ok: boolean; reasons: string[] };
+}
+
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
 function runFixture(input: {
   markets: FixtureMarket[];
   books: FixtureBook[];
@@ -49,8 +62,16 @@ function runFixture(input: {
   tradeNotionalUsd?: string;
   feeCurrencyPolicy?: 'received_asset' | 'unknown';
   omitWindow?: boolean;
-}): { payload: Record<string, any>; raw: string; csv: string } {
-  const directory = mkdtempSync(join(tmpdir(), 'replay-taker-regression-'));
+  evidence?: { runId: string };
+}): {
+  payload: Record<string, any>;
+  raw: string;
+  csv: string;
+  evidence?: FixtureEvidenceResult;
+} {
+  const fixtureParent = input.evidence ? resolve('.audit-tmp') : tmpdir();
+  if (input.evidence) mkdirSync(fixtureParent, { recursive: true });
+  const directory = mkdtempSync(join(fixtureParent, 'replay-taker-regression-'));
   const dbPath = join(directory, 'ticks.sqlite');
   const metadataPath = join(directory, 'metadata.json');
   const outPath = join(directory, 'out.json');
@@ -93,6 +114,63 @@ function runFixture(input: {
 
     const venues = [...new Set(input.markets.map((market) => market.venueId))];
     const symbol = input.markets[0]!.unifiedSymbol;
+    const evidenceOut = input.evidence ? join(directory, 'research', input.evidence.runId) : null;
+    const registryPath = input.evidence ? join(directory, 'research', 'registry.jsonl') : null;
+    const identityPath = input.evidence ? join(directory, 'identity-evidence.json') : null;
+    const feeEvidencePath = input.evidence ? join(directory, 'fee-evidence.json') : null;
+    if (input.evidence && identityPath && feeEvidencePath) {
+      const identityRows = input.markets.map((market) => {
+        const contract = market.contractEvidence as
+          { chain?: string; contract?: string; source?: string } | undefined;
+        return {
+          venueId: market.venueId,
+          exchangeSymbol: market.exchangeSymbol,
+          chain: contract?.chain,
+          contract: contract?.contract,
+          source: contract?.source ?? 'synthetic fixture identity',
+          observedAt: 1_000,
+        };
+      });
+      writeFileSync(
+        identityPath,
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            base: input.markets[0]!.base,
+            quote: input.markets[0]!.quote,
+            chain: identityRows[0]!.chain,
+            contract: identityRows[0]!.contract,
+            venues: identityRows,
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+      const feeBody = {
+        schemaVersion: 1,
+        product: 'ordinary_spot',
+        venues: Object.fromEntries(
+          venues.map((venueId) => [
+            venueId,
+            {
+              takerBps: input.fees?.[venueId] ?? '0',
+              orders: 10,
+              buyOrders: 6,
+              sellOrders: 4,
+              buyFeeCurrency: 'base',
+              sellFeeCurrency: 'quote',
+              exclusions: ['coupon', 'platform_token', 'point_card', 'account_rebate'],
+            },
+          ]),
+        ),
+      };
+      writeFileSync(
+        feeEvidencePath,
+        `${JSON.stringify({ ...feeBody, evidenceSha256: sha256(JSON.stringify(feeBody)) }, null, 2)}\n`,
+        'utf8',
+      );
+    }
     const args = [
       TSX,
       SCRIPT,
@@ -136,6 +214,22 @@ function runFixture(input: {
       metadataPath,
       '--out',
       outPath,
+      ...(input.evidence && evidenceOut && registryPath && identityPath && feeEvidencePath
+        ? [
+            '--evidence-root',
+            resolve('.'),
+            '--evidence-out',
+            evidenceOut,
+            '--registry',
+            registryPath,
+            '--run-id',
+            input.evidence.runId,
+            '--identity-evidence',
+            identityPath,
+            '--fee-evidence',
+            feeEvidencePath,
+          ]
+        : []),
     ];
     const result = spawnSync(process.execPath, args, {
       cwd: resolve('.'),
@@ -146,7 +240,36 @@ function runFixture(input: {
     expect(result.status, `${result.stderr}\n${result.stdout}`).toBe(0);
     const raw = readFileSync(outPath, 'utf8');
     const csv = readFileSync(outPath.replace(/\.json$/i, '.csv'), 'utf8');
-    return { payload: JSON.parse(raw) as Record<string, any>, raw, csv };
+    const evidence =
+      input.evidence && evidenceOut && registryPath
+        ? (() => {
+            const manifestPath = join(evidenceOut, 'manifest.json');
+            const reportPath = join(evidenceOut, 'report.json');
+            const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, any>;
+            const report = JSON.parse(readFileSync(reportPath, 'utf8')) as Record<string, any>;
+            const registry = readFileSync(registryPath, 'utf8')
+              .trim()
+              .split(/\r?\n/)
+              .filter(Boolean)
+              .map((line) => JSON.parse(line) as Record<string, any>);
+            return {
+              manifest,
+              report,
+              registry,
+              validation: validateResearchRunEvidence({
+                rootDir: resolve('.'),
+                manifestPath,
+                registryPath,
+              }),
+            };
+          })()
+        : undefined;
+    return {
+      payload: JSON.parse(raw) as Record<string, any>,
+      raw,
+      csv,
+      ...(evidence ? { evidence } : {}),
+    };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -1036,5 +1159,68 @@ describe('replay-taker regression boundaries', () => {
     expect(payload.feeModel.verified).toBe(true);
     expect(payload.feeModel.strictEligible).toBe(false);
     expect(payload.strict.checks.feeCurrencyVerified).toBe(false);
+  });
+
+  it('writes a bound research manifest and registry entry for the replayed CLI snapshot', () => {
+    const symbol = 'AAA/USDT';
+    const gateio = fineMarket('gateio', symbol);
+    const bitget = fineMarket('bitget', symbol);
+    const books = [1_000, 1_500, 2_900].flatMap((at, index) => [
+      flatBook({
+        id: index * 2 + 1,
+        venueId: 'gateio',
+        exchangeSymbol: gateio.exchangeSymbol,
+        symbol,
+        at,
+        bid: '0.99',
+        ask: '1',
+      }),
+      flatBook({
+        id: index * 2 + 2,
+        venueId: 'bitget',
+        exchangeSymbol: bitget.exchangeSymbol,
+        symbol,
+        at,
+        bid: '0.99',
+        ask: '1',
+      }),
+    ]);
+
+    const { payload, evidence } = runFixture({
+      markets: [gateio, bitget],
+      books,
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+      fees: { gateio: '2.97', bitget: '2' },
+      evidence: { runId: 'replay-cli-evidence-1' },
+    });
+
+    expect(payload.strict.strictReady).toBe(false);
+    expect(evidence).toBeDefined();
+    if (!evidence) return;
+    expect(evidence.validation).toEqual({ ok: true, reasons: [] });
+    expect(evidence.manifest.runId).toBe('replay-cli-evidence-1');
+    expect(evidence.manifest.verdict).toBe('UNKNOWN_TECHNICAL');
+    expect(evidence.manifest.window).toMatchObject({
+      snapshotStartAt: 1_000,
+      snapshotEndAt: 3_000,
+      train: { startAt: 1_000, endAt: 2_000 },
+      test: { startAt: 2_000, endAt: 3_000 },
+    });
+    expect(evidence.manifest.snapshot.files.books.sha256).toHaveLength(64);
+    expect(evidence.manifest.engine.executedBuild.artifacts.length).toBeGreaterThan(0);
+    expect(
+      evidence.manifest.engine.executedBuild.artifacts.some((artifact: Record<string, any>) =>
+        artifact.path.endsWith('node_modules/tsx/dist/cli.mjs'),
+      ),
+    ).toBe(true);
+    expect(evidence.manifest.binding.snapshotSha256).toBe(evidence.manifest.snapshot.sha256);
+    expect(evidence.report.researchRunBinding).toEqual(evidence.manifest.binding);
+    expect(payload.researchRunBinding).toEqual(evidence.manifest.binding);
+    expect(evidence.registry).toHaveLength(1);
+    expect(evidence.registry[0]).toMatchObject({
+      runId: 'replay-cli-evidence-1',
+      verdict: 'UNKNOWN_TECHNICAL',
+    });
   });
 });
