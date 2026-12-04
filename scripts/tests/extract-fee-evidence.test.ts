@@ -145,4 +145,93 @@ describe('extract-fee-evidence CLI', () => {
     expect(verified.strictEligible).toBe(true);
     expect(verified.reasons).toEqual([]);
   });
+
+  it('keeps a venue-scoped fee asset alias within that venue', () => {
+    const root = tempRoot();
+    const inputPath = join(root, 'fills.jsonl');
+    const reportPath = join(root, 'report.json');
+    const auditPath = join(root, 'audit.json');
+    const rows = [
+      {
+        venueId: 'gateio',
+        symbol: 'ABC/USDT',
+        side: 'buy',
+        amount: '10',
+        fee: { currency: 'ABC', cost: '0.02' },
+      },
+      {
+        venueId: 'gateio',
+        symbol: 'ABC/USDT',
+        side: 'sell',
+        amount: '9',
+        fee: { currency: 'USDT', cost: '0.018' },
+      },
+      {
+        venueId: 'gateio',
+        symbol: 'ABC/USDT',
+        side: 'sell',
+        amount: '9',
+        fee: { currency: 'USDT_ERC20', cost: '0.018' },
+      },
+      {
+        venueId: 'bitget',
+        symbol: 'ABC/USDT',
+        side: 'buy',
+        amount: '10',
+        fee: { currency: 'ABC', cost: '0.02' },
+      },
+      {
+        venueId: 'bitget',
+        symbol: 'ABC/USDT',
+        side: 'sell',
+        amount: '9',
+        fee: { currency: 'USDT', cost: '0.018' },
+      },
+      {
+        venueId: 'bitget',
+        symbol: 'ABC/USDT',
+        side: 'sell',
+        amount: '9',
+        fee: { currency: 'USDT_ERC20', cost: '0.018' },
+      },
+    ];
+    writeFileSync(inputPath, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+
+    const result = run([
+      '--input',
+      inputPath,
+      '--venues',
+      'gateio,bitget',
+      '--taker-fees',
+      'gateio=20,bitget=10',
+      '--fee-asset-alias',
+      'bitget:USDT_ERC20=USDT',
+      '--generated-at',
+      '2026-12-04T00:00:00.000Z',
+      '--out',
+      reportPath,
+      '--audit-out',
+      auditPath,
+    ]);
+
+    expect(result.status).toBe(0);
+    const audit = JSON.parse(readFileSync(auditPath, 'utf8')) as {
+      venues: Record<
+        string,
+        { orders: number; buyOrders: number; sellOrders: number; excludedAliasOrders: number }
+      >;
+    };
+    expect(audit.venues.gateio).toMatchObject({
+      orders: 2,
+      buyOrders: 1,
+      sellOrders: 1,
+      excludedAliasOrders: 1,
+    });
+    expect(audit.venues.bitget).toMatchObject({
+      orders: 3,
+      buyOrders: 1,
+      sellOrders: 2,
+      excludedAliasOrders: 0,
+    });
+  });
 });

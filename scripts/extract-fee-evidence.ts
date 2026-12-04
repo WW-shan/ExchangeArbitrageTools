@@ -60,11 +60,16 @@ function parseVenueFees(
   return parsed;
 }
 
+interface ParsedFeeAssetAliases {
+  global: Record<string, string>;
+  byVenue: Record<string, Record<string, string>>;
+}
+
 function parseFeeAssetAliases(
   values: readonly string[],
   venues: readonly string[],
-): Record<string, string> {
-  const aliases: Record<string, string> = {};
+): ParsedFeeAssetAliases {
+  const aliases: ParsedFeeAssetAliases = { global: {}, byVenue: {} };
   for (const value of values.flatMap((entry) => entry.split(','))) {
     const [left, right, ...extra] = value.split('=');
     if (!left || !right || extra.length > 0) {
@@ -77,10 +82,11 @@ function parseFeeAssetAliases(
     if (venueId !== null && !venues.includes(venueId)) {
       throw new Error(`fee asset alias venue not requested: ${venueId}`);
     }
-    if (aliases[raw] !== undefined && aliases[raw] !== canonical) {
+    const scoped = venueId === null ? aliases.global : (aliases.byVenue[venueId] ??= {});
+    if (scoped[raw] !== undefined && scoped[raw] !== canonical) {
       throw new Error(`conflicting fee asset alias: ${raw}`);
     }
-    aliases[raw] = canonical;
+    scoped[raw] = canonical;
   }
   return aliases;
 }
@@ -158,7 +164,12 @@ function main(): void {
     generatedAt,
     source,
     sourceSha256,
-    ...(Object.keys(feeAssetAliases).length === 0 ? {} : { feeAssetAliases }),
+    ...(Object.keys(feeAssetAliases.global).length === 0
+      ? {}
+      : { feeAssetAliases: feeAssetAliases.global }),
+    ...(Object.keys(feeAssetAliases.byVenue).length === 0
+      ? {}
+      : { feeAssetAliasesByVenue: feeAssetAliases.byVenue }),
     platformTokens,
   });
 

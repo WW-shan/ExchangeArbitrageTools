@@ -96,6 +96,7 @@ export interface BuildPortableFeeEvidenceInput {
   source: string;
   sourceSha256: string;
   feeAssetAliases?: Readonly<Record<string, string>>;
+  feeAssetAliasesByVenue?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   platformTokens?: readonly string[];
 }
 
@@ -151,6 +152,17 @@ function normalizeAliasMap(
     Object.entries(aliases ?? {}).map(([raw, canonical]) => [
       raw.trim().toUpperCase(),
       canonical.trim().toUpperCase(),
+    ]),
+  );
+}
+
+function normalizeAliasMapByVenue(
+  aliases: Readonly<Record<string, Readonly<Record<string, string>>>> | undefined,
+): Record<string, Record<string, string>> {
+  return Object.fromEntries(
+    Object.entries(aliases ?? {}).map(([venueId, venueAliases]) => [
+      normalizeVenue(venueId),
+      normalizeAliasMap(venueAliases),
     ]),
   );
 }
@@ -295,6 +307,7 @@ export function buildPortableFeeEvidence(
   });
   const requested = new Set(venues);
   const aliases = normalizeAliasMap(input.feeAssetAliases);
+  const aliasesByVenue = normalizeAliasMapByVenue(input.feeAssetAliasesByVenue);
   const platformTokens = [...(input.platformTokens ?? DEFAULT_PLATFORM_TOKENS)];
 
   for (const observation of input.observations) {
@@ -335,12 +348,14 @@ export function buildPortableFeeEvidence(
       bumpReason(reasons, `unsupported_side:${venueId}`);
       continue;
     }
+    const venueAliases = aliasesByVenue[venueId];
+    const effectiveAliases = venueAliases === undefined ? aliases : { ...aliases, ...venueAliases };
     const classified = classifyObservedOrdinarySpotFeeAsset({
       feeAsset: observation.feeCurrency,
       canonicalBase: symbol.base,
       canonicalQuote: symbol.quote,
       platformTokens,
-      canonicalAliases: aliases,
+      canonicalAliases: effectiveAliases,
     });
     if (classified.classification === 'unknown_alias') {
       counters.excludedAliasOrders += 1;

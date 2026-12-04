@@ -40,7 +40,7 @@ The extractor ignores zero-filled rows and fails closed on malformed amounts,
 missing fee currency, non-positive fees, platform-token fees, wrong-side fee
 currencies and missing buy or sell observations. Unknown fee-asset aliases are
 excluded only when the alias is explicitly supplied; substring matching is not
-used.
+used. A `venue:ASSET=CANONICAL` alias applies only to fills from that venue.
 
 ## Command
 
