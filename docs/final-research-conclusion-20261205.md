@@ -81,3 +81,11 @@ measured costs, not by modelling limitations.
 - Working tree clean. 24h candidate-pool capture (route item 1) running for archive
   completeness; its verdict is already known from the 8.82h pilot (11/11 REMOVE,
   0 two-way profitable samples) and will not change the conclusion above.
+
+## Addendum (2026-12-05, same day): capture stopped early
+
+The 24h candidate-pool capture (route item 1) was terminated at 9.19h / 12,144 rows
+after the user correctly identified that it could not change the already-recorded
+verdict. Its 8.82h pilot had already shown 11/11 candidates REMOVE with zero
+two-way profitable samples; no further collection adds information. All capture
+processes are stopped; the SQLite file is retained under `.audit-tmp/capture-24h/`.
