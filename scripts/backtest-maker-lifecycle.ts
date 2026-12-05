@@ -230,7 +230,7 @@ function main(): void {
   const makerMarket = metadata.get(makerMarketKey(makerVenueId, symbol));
   const hedgeMarket = metadata.get(makerMarketKey(hedgeVenueId, symbol));
   if (makerMarket === undefined || hedgeMarket === undefined) throw new Error('metadata missing');
-  const feeOverrides = parseFees(arg('--fees', 'gateio=20,bitget=10'));
+  const feeOverrides = parseFees(arg('--fees', 'gateio=2.97,bitget=2'));
   const makerFees = venueFeesFromMetadata(makerMarket, feesFor(makerVenueId, feeOverrides));
   const hedgeFees = venueFeesFromMetadata(hedgeMarket, feesFor(hedgeVenueId, feeOverrides));
   const makerConstraints = marketConstraintsFromMetadata(makerMarket);

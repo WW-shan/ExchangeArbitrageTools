@@ -62,6 +62,7 @@ function runFixture(input: {
   tradeNotionalUsd?: string;
   feeCurrencyPolicy?: 'received_asset' | 'unknown';
   omitWindow?: boolean;
+  transferMetadata?: unknown;
   evidence?: { runId: string };
 }): {
   payload: Record<string, any>;
@@ -111,6 +112,10 @@ function runFixture(input: {
     }
     db.close();
     writeFileSync(metadataPath, `${JSON.stringify({ markets: input.markets })}\n`, 'utf8');
+    const transferMetadataPath = join(directory, 'transfer-metadata.json');
+    if (input.transferMetadata !== undefined) {
+      writeFileSync(transferMetadataPath, `${JSON.stringify(input.transferMetadata)}\n`, 'utf8');
+    }
 
     const venues = [...new Set(input.markets.map((market) => market.venueId))];
     const symbol = input.markets[0]!.unifiedSymbol;
@@ -212,6 +217,9 @@ function runFixture(input: {
       '20',
       '--market-metadata',
       metadataPath,
+      ...(input.transferMetadata === undefined
+        ? []
+        : ['--transfer-metadata', transferMetadataPath]),
       '--out',
       outPath,
       ...(input.evidence && evidenceOut && registryPath && identityPath && feeEvidencePath
@@ -593,8 +601,10 @@ describe('replay-taker regression boundaries', () => {
 
     expect(payload.data.snapshotEndAt).toBe(10_000);
     expect(payload.data.lastAt).toBe(1_500);
-    expect(payload.splits.train.unknown.join('|')).toContain('missing_final_mark:gateio');
-    expect(payload.splits.train.unknown.join('|')).toContain('missing_final_book:gateio');
+    expect(payload.splits.train.replayerDefects.join('|')).toContain('missing_final_mark:gateio');
+    expect(payload.splits.train.replayerDefects.join('|')).toContain('missing_final_book:gateio');
+    expect(payload.strict.checks.unknownFree).toBe(false);
+    expect(payload.strict.checks.replayerDefectFree).toBe(false);
     expect(payload.splits.train.liquidation.complete).toBe(false);
     expect(payload.splits.train.liquidation.strategyPnlUsd).toBeNull();
     expect(payload.splits.train.liquidation.terminalMarkStatus).toBe('MISSING_OR_STALE');
@@ -640,7 +650,9 @@ describe('replay-taker regression boundaries', () => {
     expect(payload.splits.train.startAt).toBe(1_000);
     expect(payload.splits.train.endAt).toBe(5_000);
     expect(payload.splits.train.triggerCount).toBe(0);
-    expect(payload.splits.train.unknown.join('|')).toContain('missing_initial_book:gateio');
+    expect(payload.splits.train.replayerDefects.join('|')).toContain('missing_initial_book:gateio');
+    expect(payload.strict.checks.unknownFree).toBe(false);
+    expect(payload.strict.checks.replayerDefectFree).toBe(false);
     expect(payload.splits.train.liquidation.complete).toBe(false);
     expect(raw.includes('NaN')).toBe(false);
   });
@@ -1022,7 +1034,11 @@ describe('replay-taker regression boundaries', () => {
       actualSeedSpendUsd: 4.04,
       seedBudgetUsd: 5,
     });
-    expect(payload.splits.train.unknown).toContain('residual_liquidation_rounding:gateio');
+    expect(payload.splits.train.unknown).not.toContain('residual_liquidation_rounding:gateio');
+    expect(payload.splits.train.replayerDefects).toContain('residual_liquidation_rounding:gateio');
+    expect(payload.strict.checks.replayerDefectFree).toBe(false);
+    expect(payload.strict.checks.unknownFree).toBe(false);
+    expect(payload.strict.reasons).toContain('replayer_defect_present');
     expect(payload.splits.train.liquidation.residualBaseQty).toBe('0.2');
     expect(payload.splits.train.liquidation.complete).toBe(false);
     expect(payload.initialBalances.actualInitialNavBySplit.train).toBe(19.04);
@@ -1226,5 +1242,140 @@ describe('replay-taker regression boundaries', () => {
       runId: 'replay-cli-evidence-1',
       verdict: 'UNKNOWN_TECHNICAL',
     });
+  });
+});
+
+describe('replay-taker transferability evidence', () => {
+  function transferMetadataDocument(
+    input: {
+      gateWithdraw?: boolean;
+      bitgetWithdraw?: boolean;
+      gateDeposit?: boolean;
+      bitgetDeposit?: boolean;
+      bitgetOk?: boolean;
+      code?: string;
+    } = {},
+  ): Record<string, unknown> {
+    const network = (overrides: Record<string, unknown>) => ({
+      network: 'BEP20',
+      nativeName: 'BNB Smart Chain (BEP20)',
+      withdrawEnabled: true,
+      depositEnabled: true,
+      withdrawFee: '0.5',
+      minWithdrawAmount: '4',
+      minDepositAmount: '1',
+      estimatedArrivalMs: 60_000,
+      ...overrides,
+    });
+    const code = input.code ?? 'AAA';
+    return {
+      generatedAt: '2026-12-04T00:00:00.000Z',
+      source: 'public_ccxt_fetchCurrencies',
+      privateApiUsed: false,
+      venues: {
+        gateio: {
+          ok: true,
+          selected: {
+            [code]: {
+              code,
+              networks: [
+                network({
+                  withdrawEnabled: input.gateWithdraw ?? true,
+                  depositEnabled: input.gateDeposit ?? true,
+                }),
+              ],
+            },
+          },
+        },
+        bitget: {
+          ok: input.bitgetOk ?? true,
+          selected: {
+            [code]: {
+              code,
+              networks: [
+                network({
+                  withdrawEnabled: input.bitgetWithdraw ?? true,
+                  depositEnabled: input.bitgetDeposit ?? true,
+                }),
+              ],
+            },
+          },
+        },
+      },
+    };
+  }
+
+  function run(input: { transferMetadata?: unknown }) {
+    const symbol = 'AAA/USDT';
+    const gateio = fineMarket('gateio', symbol);
+    const bitget = fineMarket('bitget', symbol);
+    const books = [1_000, 1_500, 2_900].flatMap((at, index) => [
+      flatBook({
+        id: index * 2 + 1,
+        venueId: 'gateio',
+        exchangeSymbol: gateio.exchangeSymbol,
+        symbol,
+        at,
+        bid: '0.99',
+        ask: '1',
+      }),
+      flatBook({
+        id: index * 2 + 2,
+        venueId: 'bitget',
+        exchangeSymbol: bitget.exchangeSymbol,
+        symbol,
+        at,
+        bid: '0.99',
+        ask: '1',
+      }),
+    ]);
+    return runFixture({
+      markets: [gateio, bitget],
+      books,
+      snapshotEndAt: 3_000,
+      cutoffAt: 2_000,
+      fees: { gateio: '2.97', bitget: '2' },
+      ...input,
+    });
+  }
+
+  it('fails closed when no transfer metadata is supplied', () => {
+    const { payload } = run({});
+    expect(payload.transferability).toMatchObject({ source: 'none', result: null });
+    expect(payload.strict.checks.transferabilityVerified).toBe(false);
+    expect(payload.strict.reasons).toContain('transferability_not_round_trip');
+    expect(payload.strict.strictReady).toBe(false);
+  });
+
+  it('records transferable evidence and clears the transferability reason', () => {
+    const { payload } = run({ transferMetadata: transferMetadataDocument() });
+    expect(payload.transferability.source).toBe('file');
+    expect(payload.transferability.result.verdict).toBe('transferable');
+    expect(payload.transferability.result.routes).toHaveLength(2);
+    expect(payload.strict.checks.transferabilityVerified).toBe(true);
+    expect(payload.strict.reasons).not.toContain('transferability_not_round_trip');
+  });
+
+  it('rejects a one-way route', () => {
+    const { payload } = run({
+      transferMetadata: transferMetadataDocument({ bitgetWithdraw: false }),
+    });
+    expect(payload.transferability.result.verdict).toBe('one-way');
+    expect(payload.strict.checks.transferabilityVerified).toBe(false);
+    expect(payload.strict.reasons).toContain('transferability_not_round_trip');
+  });
+
+  it('fails closed when a venue transfer block is unavailable', () => {
+    const { payload } = run({ transferMetadata: transferMetadataDocument({ bitgetOk: false }) });
+    expect(payload.transferability.result.verdict).toBe('unknown');
+    expect(payload.transferability.result.verdict).not.toBe('transferable');
+    expect(payload.strict.checks.transferabilityVerified).toBe(false);
+    expect(payload.strict.reasons).toContain('transferability_not_round_trip');
+  });
+
+  it('fails closed when the asset is missing from the transfer metadata', () => {
+    const { payload } = run({ transferMetadata: transferMetadataDocument({ code: 'OTHER' }) });
+    expect(payload.transferability.result.verdict).toBe('unknown');
+    expect(payload.strict.checks.transferabilityVerified).toBe(false);
   });
 });

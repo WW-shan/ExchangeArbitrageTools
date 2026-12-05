@@ -35,10 +35,18 @@ export interface LifecycleFill {
   tradeRemainderAfter?: Decimal;
 }
 
+export interface LifecycleRejectionReasons {
+  referenceMissing: number;
+  referenceGapExceeded: number;
+  referencePriceUnavailable: number;
+  signalBelowFloor: number;
+}
+
 export interface LifecycleStats {
   placements: number;
   cancellations: number;
   rejectedSignals: number;
+  rejectionReasons?: LifecycleRejectionReasons;
 }
 
 /**
@@ -883,6 +891,7 @@ export interface LifecycleSideStats {
   placements: number;
   cancellations: number;
   rejectedSignals: number;
+  rejectionReasons?: LifecycleRejectionReasons;
   rejectedInventory: number;
   fills: number;
   effectiveFills: number;
@@ -961,6 +970,12 @@ function sideStats(): LifecycleSideStats {
     placements: 0,
     cancellations: 0,
     rejectedSignals: 0,
+    rejectionReasons: {
+      referenceMissing: 0,
+      referenceGapExceeded: 0,
+      referencePriceUnavailable: 0,
+      signalBelowFloor: 0,
+    },
     rejectedInventory: 0,
     fills: 0,
     effectiveFills: 0,
@@ -1315,9 +1330,20 @@ export function simulateMakerLifecycle(input: {
           }
         }
       }
+      let rejectionReason: keyof LifecycleRejectionReasons;
+      if (reference === null) {
+        rejectionReason = 'referenceMissing';
+      } else if (!referenceFresh) {
+        rejectionReason = 'referenceGapExceeded';
+      } else if (signal === null) {
+        rejectionReason = 'referencePriceUnavailable';
+      } else {
+        rejectionReason = 'signalBelowFloor';
+      }
       const viable = sizing !== null && signal !== null && signal.gte(parameters.minSignalBps);
       if (!viable) {
         stats[side].rejectedSignals += 1;
+        stats[side].rejectionReasons![rejectionReason] += 1;
         if (active[side] !== null) {
           scheduleCancel(active[side]!, book.availableAt, 'signal_invalid');
         }

@@ -60,6 +60,27 @@ function build(fills: readonly ObservedOrdinarySpotFeeFill[] = validFills()) {
   });
 }
 
+function reportWithOrderCount(orders: number | undefined): Record<string, unknown> {
+  const result = build();
+  if (!result.ok) throw new Error('test fixture fee evidence must be valid');
+  const venues = Object.fromEntries(
+    Object.entries(result.report.venues).map(([venueId, venue]) => {
+      const rewritten: Record<string, unknown> = { ...venue };
+      if (orders === undefined) delete rewritten.orders;
+      else rewritten.orders = orders;
+      return [venueId, rewritten];
+    }),
+  );
+  const body = Object.fromEntries(
+    Object.entries(result.report).filter(([key]) => key !== 'evidenceSha256'),
+  );
+  body.venues = venues;
+  return {
+    ...body,
+    evidenceSha256: createHash('sha256').update(JSON.stringify(body)).digest('hex'),
+  };
+}
+
 describe('portable ordinary-spot fee evidence extraction', () => {
   it('builds a hash-bound report that satisfies the existing strict fee gate', () => {
     const result = build();
@@ -99,6 +120,30 @@ describe('portable ordinary-spot fee evidence extraction', () => {
     });
     expect(verified.strictEligible).toBe(true);
     expect(verified.reasons).toEqual([]);
+  });
+
+  it.each([
+    { label: 'zero', orders: 0 },
+    { label: 'missing', orders: undefined as number | undefined },
+  ])('rejects strict fee rates when report orders are $label', ({ orders }) => {
+    const root = tempRoot();
+    const reportPath = join(root, 'report.json');
+    writeFileSync(reportPath, JSON.stringify(reportWithOrderCount(orders)));
+
+    const verified = verifyOrdinarySpotReceivedAssetFeeModel({
+      venues: ['gateio', 'bitget'],
+      feesBps: { gateio: new Decimal('20'), bitget: new Decimal('10') },
+      evidencePath: reportPath,
+    });
+
+    expect(verified.rateEvidenceVerified).toBe(false);
+    expect(verified.strictEligible).toBe(false);
+    expect(verified.reasons).toEqual(
+      expect.arrayContaining([
+        'portable_fee_orders_invalid:gateio',
+        'portable_fee_orders_invalid:bitget',
+      ]),
+    );
   });
 
   it('excludes explicitly aliased fee assets without inventing a substring match', () => {

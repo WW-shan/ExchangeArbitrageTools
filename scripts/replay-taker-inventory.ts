@@ -5,6 +5,7 @@ import {
   TEN_THOUSAND,
   canonicalMarketForEvaluation,
   type MarketMetadata,
+  type TransferabilityResult,
   normalizeBookForMarket,
 } from '@arb/core';
 import {
@@ -45,7 +46,12 @@ import {
   replayResearchVerdict,
 } from './lib/replay-research-evidence.js';
 import { writeResearchRunEvidence } from './lib/research-evidence.js';
-import { TAKER_STRICT_VALIDITY, evaluateTakerStrictReadiness } from './lib/taker-strict-gate.js';
+import {
+  TAKER_STRICT_VALIDITY,
+  evaluateTakerStrictReadiness,
+  isTakerReplayDefectReason,
+} from './lib/taker-strict-gate.js';
+import { transferabilityFromMetadataDocument } from './lib/transfer-metadata.js';
 
 type SplitName = 'train' | 'test' | 'continuous';
 
@@ -126,6 +132,7 @@ interface SplitResult {
   trades: TradePoint[];
   rejections: RejectionCounter;
   unknown: string[];
+  replayerDefects: string[];
   terminalMarksComplete: boolean;
   initial: Record<string, Record<string, number | string | boolean>>;
   initialNavUsd: number;
@@ -499,6 +506,10 @@ function runSplit(input: {
     input.endAt ?? input.triggerBooks[input.triggerBooks.length - 1]?.fetchedAt ?? startAt;
   const rejections = emptyRejections();
   const unknown: string[] = [];
+  const replayerDefects: string[] = [];
+  const recordUnknownOrDefect = (reason: string): void => {
+    (isTakerReplayDefectReason(reason) ? replayerDefects : unknown).push(reason);
+  };
   const states = new Map<string, VenueState>();
   const sideConsumption = new Map<string, Decimal>();
   const initial: Record<string, Record<string, number | string | boolean>> = {};
@@ -520,7 +531,7 @@ function runSplit(input: {
     const venueBooks = input.booksByVenue.get(venueId) ?? [];
     const initialBook = freshBookAtOrBefore(venueBooks, initialAt, input.maxBookAgeMs);
     if (initialBook.status !== 'fresh' || initialBook.book === null) {
-      unknown.push(`missing_initial_book:${venueId}`);
+      recordUnknownOrDefect(`missing_initial_book:${venueId}`);
       continue;
     }
     const markBook = initialBook.book;
@@ -756,7 +767,7 @@ function runSplit(input: {
       const buyState = states.get(buyVenueId);
       const sellState = states.get(sellVenueId);
       if (buyState === undefined || sellState === undefined) {
-        unknown.push(`missing_initial_state:${buyVenueId}:${sellVenueId}`);
+        recordUnknownOrDefect(`missing_initial_state:${buyVenueId}:${sellVenueId}`);
         continue;
       }
       const buyConstraint = input.constraints.get(buyVenueId)!;
@@ -992,7 +1003,7 @@ function runSplit(input: {
         : null;
     if (terminalMarkPrice === null) {
       terminalMarksComplete = false;
-      unknown.push(`missing_final_mark:${venueId}`);
+      recordUnknownOrDefect(`missing_final_mark:${venueId}`);
     } else {
       state.lastMid = terminalMarkPrice;
     }
@@ -1016,7 +1027,7 @@ function runSplit(input: {
     const stateRecord: Record<string, unknown> = {};
     if (state === undefined) {
       liquidationComplete = false;
-      stateRecord.unknown = `missing_initial_state:${venueId}`;
+      stateRecord.replayerDefect = `missing_initial_state:${venueId}`;
       liquidationVenues[venueId] = stateRecord;
       continue;
     }
@@ -1027,8 +1038,8 @@ function runSplit(input: {
     );
     if (terminalBook.status !== 'fresh' || terminalBook.book === null) {
       liquidationComplete = false;
-      unknown.push(`missing_final_book:${venueId}`);
-      stateRecord.unknown = 'missing_final_book';
+      recordUnknownOrDefect(`missing_final_book:${venueId}`);
+      stateRecord.replayerDefect = 'missing_final_book';
       liquidationVenues[venueId] = stateRecord;
       totalResidualBase = totalResidualBase.plus(state.base);
       continue;
@@ -1058,13 +1069,16 @@ function runSplit(input: {
     if (!terminal.complete) liquidationComplete = false;
     for (const reason of terminal.reasons) {
       liquidationComplete = false;
-      unknown.push(`${reason}:${venueId}`);
+      recordUnknownOrDefect(`${reason}:${venueId}`);
     }
     stateRecord.soldBaseQty = decimalJson(terminal.soldBaseQty);
     stateRecord.grossProceedsUsd = numberJson(terminal.grossProceedsUsd);
     stateRecord.feeUsd = numberJson(terminal.feeUsd);
     stateRecord.residualBaseQty = decimalJson(terminal.residualBaseQty);
-    stateRecord.unknownReasons = terminal.reasons;
+    stateRecord.replayerDefects = terminal.reasons.filter(isTakerReplayDefectReason);
+    stateRecord.unknownReasons = terminal.reasons.filter(
+      (reason) => !isTakerReplayDefectReason(reason),
+    );
     stateRecord.complete = terminal.complete;
     stateRecord.cashAfterUsd = numberJson(state.usdt);
     liquidationVenues[venueId] = stateRecord;
@@ -1104,7 +1118,7 @@ function runSplit(input: {
     const venue: Record<string, unknown> = {};
     if (state === undefined) {
       buyHoldComplete = false;
-      venue.unknown = `missing_initial_state:${venueId}`;
+      venue.replayerDefect = `missing_initial_state:${venueId}`;
       buyHoldVenues[venueId] = venue;
       continue;
     }
@@ -1115,8 +1129,8 @@ function runSplit(input: {
     );
     if (terminalBook.status !== 'fresh' || terminalBook.book === null) {
       buyHoldComplete = false;
-      unknown.push(`missing_final_mark:${venueId}`);
-      venue.unknown = 'missing_final_mark';
+      recordUnknownOrDefect(`missing_final_mark:${venueId}`);
+      venue.replayerDefect = 'missing_final_mark';
       buyHoldResidualBase = buyHoldResidualBase.plus(state.initialBaseQty);
       buyHoldVenues[venueId] = venue;
       continue;
@@ -1137,7 +1151,7 @@ function runSplit(input: {
     if (!terminal.complete) buyHoldComplete = false;
     for (const reason of terminal.reasons) {
       buyHoldComplete = false;
-      unknown.push(
+      recordUnknownOrDefect(
         reason === 'insufficient_end_depth'
           ? `insufficient_buyhold_end_depth:${venueId}`
           : `buyhold_${reason}:${venueId}`,
@@ -1158,13 +1172,26 @@ function runSplit(input: {
     venue.grossProceedsUsd = numberJson(terminal.grossProceedsUsd);
     venue.feeUsd = numberJson(terminal.feeUsd);
     venue.residualBaseQty = decimalJson(terminal.residualBaseQty);
-    venue.unknownReasons = terminal.reasons;
+    venue.replayerDefects = terminal.reasons.flatMap((reason) => {
+      const classified =
+        reason === 'insufficient_end_depth'
+          ? `insufficient_buyhold_end_depth:${venueId}`
+          : `buyhold_${reason}:${venueId}`;
+      return isTakerReplayDefectReason(classified) ? [classified] : [];
+    });
+    venue.unknownReasons = terminal.reasons.flatMap((reason) => {
+      const classified =
+        reason === 'insufficient_end_depth'
+          ? `insufficient_buyhold_end_depth:${venueId}`
+          : `buyhold_${reason}:${venueId}`;
+      return isTakerReplayDefectReason(classified) ? [] : [classified];
+    });
     venue.complete = terminal.complete;
     venue.markValueUsd = numberJson(markValue);
     venue.liquidationValueUsd = numberJson(liquidationValue);
     buyHoldVenues[venueId] = venue;
   }
-  const buyHoldMarkPnl = unknown.some(
+  const buyHoldMarkPnl = [...unknown, ...replayerDefects].some(
     (reason) =>
       reason.startsWith('missing_initial') ||
       reason.startsWith('missing_final_mark') ||
@@ -1293,6 +1320,7 @@ function runSplit(input: {
     trades,
     rejections,
     unknown,
+    replayerDefects,
     terminalMarksComplete,
     initial,
     initialNavUsd: numberJson(initialNav),
@@ -1454,6 +1482,20 @@ function main(): void {
   ) as unknown;
   const assetIdentity = inspectReplayAssetIdentity(metadataDocument, venues, symbol);
   const metadata = parseMarketMetadataBundle(metadataDocument, venues, [symbol]);
+  const transferMetadataPathRaw = arg('--transfer-metadata', '');
+  const transferMetadataPath =
+    transferMetadataPathRaw === '' ? undefined : resolve(transferMetadataPathRaw);
+  // Fail closed: with no evidence file the gate rejects the pair. A supplied
+  // file must be readable and valid; malformed input throws instead of
+  // silently downgrading to a passing verdict.
+  const transferability: TransferabilityResult | null =
+    transferMetadataPath === undefined
+      ? null
+      : transferabilityFromMetadataDocument({
+          raw: JSON.parse(readFileSync(transferMetadataPath, 'utf8').replace(/^\uFEFF/, '')),
+          venues,
+          symbol,
+        });
   const constraints = new Map<string, TakerOrderConstraint>();
   const normalizedMarkets = new Map<string, ReturnType<typeof canonicalMarketForEvaluation>>();
   const rawMarkets = new Map<string, MarketMetadata>();
@@ -1616,6 +1658,11 @@ function main(): void {
     simulationOnly: true,
     executionModel: 'taker_walk_asof_received_books_plus_fixed_latency',
     marketMetadata: metadataPath,
+    transferability: {
+      source: transferMetadataPath === undefined ? 'none' : 'file',
+      ...(transferMetadataPath === undefined ? {} : { path: transferMetadataPath }),
+      result: transferability,
+    },
     db: dbPath,
     tradesDb: tradesDbPath,
     venues,
@@ -1680,6 +1727,7 @@ function main(): void {
       continuous,
       feeCurrencyVerified,
       assetIdentityVerified,
+      transferability,
     }),
     combined: {
       note: 'train and test are independent reset runs and their PnLs are not summed; continuous is the single-inventory full-sample path',

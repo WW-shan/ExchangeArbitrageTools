@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { TransferabilityResult } from '@arb/core';
 import {
   TAKER_STRICT_VALIDITY,
   evaluateTakerStrictReadiness,
@@ -32,15 +33,40 @@ function split(overrides: Partial<TakerStrictSplitEvidence> = {}): TakerStrictSp
   };
 }
 
-function evaluate(
-  continuous: TakerStrictSplitEvidence = split(),
-): ReturnType<typeof evaluateTakerStrictReadiness> {
-  return evaluateTakerStrictReadiness({
+function transferabilityEvidence(
+  verdict: TransferabilityResult['verdict'] = 'transferable',
+): TransferabilityResult {
+  return {
+    symbol: 'WLFI',
+    verdict,
+    reasons: [],
+    routes:
+      verdict === 'transferable'
+        ? [
+            { chain: 'ethereum', from: 'gateio', to: 'bitget' },
+            { chain: 'ethereum', from: 'bitget', to: 'gateio' },
+          ]
+        : [],
+  };
+}
+
+function strictInput(continuous: TakerStrictSplitEvidence = split()) {
+  return {
     train: split(),
     test: split(),
     continuous,
     feeCurrencyVerified: true,
     assetIdentityVerified: true,
+  };
+}
+
+function evaluate(
+  continuous: TakerStrictSplitEvidence = split(),
+  transferability: TransferabilityResult | null = transferabilityEvidence(),
+): ReturnType<typeof evaluateTakerStrictReadiness> {
+  return evaluateTakerStrictReadiness({
+    ...strictInput(continuous),
+    transferability,
   });
 }
 
@@ -50,6 +76,30 @@ describe('taker strict gate continuous lifecycle', () => {
     expect(result.strictReady).toBe(true);
     expect(result.strictPositiveReturn).toBe(true);
     expect(result.reasons).toEqual([]);
+  });
+
+  it('fails closed when round-trip transferability is missing or indeterminate', () => {
+    const missing = evaluateTakerStrictReadiness(strictInput());
+    expect(missing.strictReady).toBe(false);
+    expect(missing.strictPositiveReturn).toBe(false);
+    expect(missing.checks.transferabilityVerified).toBe(false);
+    expect(missing.reasons).toContain('transferability_not_round_trip');
+
+    const indeterminate = evaluate(split(), null);
+    expect(indeterminate.strictReady).toBe(false);
+    expect(indeterminate.strictPositiveReturn).toBe(false);
+    expect(indeterminate.checks.transferabilityVerified).toBe(false);
+    expect(indeterminate.reasons).toContain('transferability_not_round_trip');
+  });
+
+  it('rejects one-way, blocked and unknown transferability verdicts', () => {
+    for (const verdict of ['one-way', 'blocked', 'unknown'] as const) {
+      const result = evaluate(split(), transferabilityEvidence(verdict));
+      expect(result.strictReady).toBe(false);
+      expect(result.strictPositiveReturn).toBe(false);
+      expect(result.checks.transferabilityVerified).toBe(false);
+      expect(result.reasons).toContain('transferability_not_round_trip');
+    }
   });
 
   it('fails closed when continuous buy-hold or terminal liquidation is unknown', () => {
@@ -118,5 +168,16 @@ describe('taker strict gate continuous lifecycle', () => {
     expect(result.reasons).toContain('trade_count_below_min_per_split');
     expect(result.reasons).toContain('split_duration_below_min');
     expect(result.reasons).toContain('two_way_direction_evidence_missing');
+  });
+
+  it('keeps genuine market unknowns fail-closed', () => {
+    for (const reason of ['missing_end_depth', 'stale_reference_book']) {
+      const result = evaluate(split({ unknown: [reason] }));
+      expect(result.strictReady).toBe(false);
+      expect(result.checks.unknownFree).toBe(false);
+      expect(result.checks.continuousUnknownFree).toBe(false);
+      expect(result.checks.replayerDefectFree).toBe(true);
+      expect(result.reasons).toContain('unknown_present');
+    }
   });
 });

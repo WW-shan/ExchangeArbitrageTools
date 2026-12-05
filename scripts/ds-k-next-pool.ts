@@ -295,6 +295,117 @@ interface CandidateResult {
   reasons: string[];
 }
 
+interface VenueTradabilityMetrics {
+  venueId: string;
+  quoteVolumeUsd?: Decimal | null;
+  liveTradesPerMinute?: number | null;
+  historicalTradesPerMinute?: number | null;
+  bestBidNotionalUsd?: Decimal | null;
+  bestAskNotionalUsd?: Decimal | null;
+}
+
+interface VenueTradabilityThresholds {
+  minVenueVolumeUsd?: Decimal;
+  minVenueTradesPerMinute?: Decimal;
+  minTopOfBookNotionalUsd?: Decimal;
+}
+
+interface VenueTradabilityFailure {
+  venueId: string;
+  reason: string;
+}
+
+interface TopOfBookNotionalUsd {
+  bestBidNotionalUsd: Decimal | null;
+  bestAskNotionalUsd: Decimal | null;
+}
+
+function measuredDecimal(value: Decimal | null | undefined, allowZero: boolean): boolean {
+  return Boolean(value?.isFinite()) && (allowZero ? value!.gte(0) : value!.gt(0));
+}
+
+function measuredTradeRate(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+export function screenVenueTradability(
+  metrics: readonly VenueTradabilityMetrics[],
+  thresholds: VenueTradabilityThresholds,
+): VenueTradabilityFailure | null {
+  for (const venue of metrics) {
+    if (thresholds.minVenueVolumeUsd !== undefined) {
+      if (!measuredDecimal(venue.quoteVolumeUsd, true))
+        return { venueId: venue.venueId, reason: `missing_venue_volume_usd:${venue.venueId}` };
+      if (venue.quoteVolumeUsd!.lt(thresholds.minVenueVolumeUsd))
+        return {
+          venueId: venue.venueId,
+          reason: `below_min_venue_volume_usd:${venue.venueId}`,
+        };
+    }
+
+    if (thresholds.minVenueTradesPerMinute !== undefined) {
+      const tradesPerMinute = measuredTradeRate(
+        venue.liveTradesPerMinute ?? venue.historicalTradesPerMinute,
+      );
+      if (tradesPerMinute === null)
+        return {
+          venueId: venue.venueId,
+          reason: `missing_venue_trades_per_minute:${venue.venueId}`,
+        };
+      if (new Decimal(tradesPerMinute).lt(thresholds.minVenueTradesPerMinute))
+        return {
+          venueId: venue.venueId,
+          reason: `below_min_venue_trades_per_minute:${venue.venueId}`,
+        };
+    }
+
+    if (thresholds.minTopOfBookNotionalUsd !== undefined) {
+      if (!measuredDecimal(venue.bestBidNotionalUsd, false))
+        return {
+          venueId: venue.venueId,
+          reason: `missing_top_of_book_notional_usd:${venue.venueId}:bid`,
+        };
+      if (venue.bestBidNotionalUsd!.lt(thresholds.minTopOfBookNotionalUsd))
+        return {
+          venueId: venue.venueId,
+          reason: `below_min_top_of_book_notional_usd:${venue.venueId}:bid`,
+        };
+      if (!measuredDecimal(venue.bestAskNotionalUsd, false))
+        return {
+          venueId: venue.venueId,
+          reason: `missing_top_of_book_notional_usd:${venue.venueId}:ask`,
+        };
+      if (venue.bestAskNotionalUsd!.lt(thresholds.minTopOfBookNotionalUsd))
+        return {
+          venueId: venue.venueId,
+          reason: `below_min_top_of_book_notional_usd:${venue.venueId}:ask`,
+        };
+    }
+  }
+  return null;
+}
+
+export function topOfBookNotionalUsd(
+  book: OrderBookSnapshot | null | undefined,
+): TopOfBookNotionalUsd {
+  let bestBid = null;
+  let bestAsk = null;
+  for (const level of book?.bids ?? []) {
+    if (!measuredDecimal(level.price, false) || !measuredDecimal(level.amount, false)) continue;
+    if (!bestBid || level.price.gt(bestBid.price)) bestBid = level;
+  }
+  for (const level of book?.asks ?? []) {
+    if (!measuredDecimal(level.price, false) || !measuredDecimal(level.amount, false)) continue;
+    if (!bestAsk || level.price.lt(bestAsk.price)) bestAsk = level;
+  }
+  const bidNotional = bestBid?.price.mul(bestBid.amount);
+  const askNotional = bestAsk?.price.mul(bestAsk.amount);
+  return {
+    bestBidNotionalUsd: bidNotional && measuredDecimal(bidNotional, false) ? bidNotional : null,
+    bestAskNotionalUsd: askNotional && measuredDecimal(askNotional, false) ? askNotional : null,
+  };
+}
+
 function arg(name: string, fallback: string): string {
   const index = process.argv.indexOf(name);
   const value = index >= 0 ? process.argv[index + 1] : undefined;
@@ -1230,6 +1341,9 @@ async function main(): Promise<void> {
   const snapshotDir = resolve(arg('--snapshot-dir', '.audit-tmp/ds-k-next-pool-snapshots'));
   const minVolume = decimalArg('--min-volume', '1000');
   const maxVolume = decimalArg('--max-volume', '50000000');
+  const minVenueVolumeUsd = decimalArg('--min-venue-volume-usd', '50000');
+  const minVenueTradesPerMinute = decimalArg('--min-venue-trades-per-minute', '1');
+  const minTopOfBookNotionalUsd = decimalArg('--min-top-of-book-notional-usd', '50');
   const maxTickerAgeMs = integerArg('--max-ticker-age-ms', 900_000, 1_000);
   const maxOwnSpreadBps = decimalArg('--max-own-spread-bps', '500');
   const maxAbsBboBps = decimalArg('--max-abs-bbo-bps', '800');
@@ -1349,6 +1463,17 @@ async function main(): Promise<void> {
       reject(base, 'above_max_venue_volume');
       continue;
     }
+    const venueVolumeFailure = screenVenueTradability(
+      venues.map((venue) => ({
+        venueId: venue.venueId,
+        quoteVolumeUsd: venue.quoteVolume ?? null,
+      })),
+      { minVenueVolumeUsd },
+    );
+    if (venueVolumeFailure) {
+      reject(base, venueVolumeFailure.reason);
+      continue;
+    }
     const avgOwnSpreadBps = venues
       .map(ownSpreadBps)
       .reduce((sum, value) => sum.plus(value), ZERO)
@@ -1435,6 +1560,21 @@ async function main(): Promise<void> {
     );
     if (books.size !== row.venues.length) {
       reject(row.group.base, 'orderbook_fetch_failed');
+      continue;
+    }
+    const topOfBookFailure = screenVenueTradability(
+      row.venues.map((venue) => {
+        const topOfBook = topOfBookNotionalUsd(books.get(depthBookKey(venue))?.book);
+        return {
+          venueId: venue.venueId,
+          bestBidNotionalUsd: topOfBook.bestBidNotionalUsd,
+          bestAskNotionalUsd: topOfBook.bestAskNotionalUsd,
+        };
+      }),
+      { minTopOfBookNotionalUsd },
+    );
+    if (topOfBookFailure) {
+      reject(row.group.base, topOfBookFailure.reason);
       continue;
     }
     const depthResult = evaluateDepthGroup(row.venues, books, notionals);
@@ -1568,6 +1708,29 @@ async function main(): Promise<void> {
     if (!depthResult) continue;
     const live = liveTrades.get(base) ?? null;
     const historical = historicalActivityFor(historySessions.get(base) ?? []);
+    const tradeFrequencyFailure = screenVenueTradability(
+      row.venues.map((venue) => {
+        const venueId = venue.venueId as VenueId;
+        const liveEvidence = live?.venues[venueId];
+        const historicalVenue = historical.bestBothSession?.venues[venueId];
+        return {
+          venueId,
+          liveTradesPerMinute:
+            liveEvidence?.status === 'ok'
+              ? measuredTradeRate(liveEvidence.metrics.tradesPerMinute)
+              : null,
+          historicalTradesPerMinute: historicalVenue
+            ? historicalVenue.trades /
+              Math.max((historicalVenue.lastAt - historicalVenue.firstAt) / 60_000, 1)
+            : null,
+        };
+      }),
+      { minVenueTradesPerMinute },
+    );
+    if (tradeFrequencyFailure) {
+      reject(base, tradeFrequencyFailure.reason);
+      continue;
+    }
     const activity = Math.max(liveActivityScore(live), historicalActivityScore(historical) * 0.92);
     const bboAbs = row.bestBbo.netBps.abs().toNumber();
     const rotation = rotationScore(bboAbs, live, historical);
@@ -1684,6 +1847,9 @@ async function main(): Promise<void> {
       proxyUrl,
       minVolumeUsd: minVolume.toFixed(),
       maxVolumeUsd: maxVolume.toFixed(),
+      minVenueVolumeUsd: minVenueVolumeUsd.toFixed(),
+      minVenueTradesPerMinute: minVenueTradesPerMinute.toFixed(),
+      minTopOfBookNotionalUsd: minTopOfBookNotionalUsd.toFixed(),
       maxTickerAgeMs,
       maxOwnSpreadBps: maxOwnSpreadBps.toFixed(),
       maxAbsBboBps: maxAbsBboBps.toFixed(),

@@ -531,6 +531,80 @@ describe('strict gates and frozen parameter selection', () => {
 });
 
 describe('continuous lifecycle simulation', () => {
+  it('classifies each non-viable maker book without changing rejected signal accounting', () => {
+    const makerBooks = [1000, 2000, 3000, 4000].map((at, index) =>
+      bookAt({
+        id: 100 - index,
+        at,
+        bids: [['100', '10']],
+        asks: [['101', '10']],
+      }),
+    );
+    const referenceBooks = [
+      bookAt({
+        id: 201,
+        at: 1100,
+        venueId: 'bitget',
+        bids: [['100', '1000']],
+        asks: [['101', '1000']],
+      }),
+      bookAt({ id: 202, at: 3000, venueId: 'bitget', bids: [], asks: [] }),
+      bookAt({
+        id: 203,
+        at: 4000,
+        venueId: 'bitget',
+        bids: [['100', '1000']],
+        asks: [['101', '1000']],
+      }),
+    ];
+    const initialInventory = new Map([
+      [
+        'gateio|ABC/USDT',
+        { baseQuantity: dec('0'), costBasisUsd: dec('0'), usdtBalanceUsd: dec('1000') },
+      ],
+      [
+        'bitget|ABC/USDT',
+        { baseQuantity: dec('1'), costBasisUsd: dec('102'), usdtBalanceUsd: dec('1000') },
+      ],
+    ]);
+    const result = simulateMakerLifecycle({
+      makerVenueId: 'gateio',
+      hedgeVenueId: 'bitget',
+      symbol: 'ABC/USDT',
+      makerBooks,
+      makerTrades: [],
+      referenceBooks,
+      makerConstraints: constraints,
+      hedgeConstraints: constraints,
+      makerFees: zeroFees,
+      hedgeFees: zeroFees,
+      initialInventory,
+      windowStart: 1000,
+      windowEnd: 4000,
+      parameters: {
+        notionalUsd: dec('100'),
+        minSignalBps: dec('1'),
+        cancelLatencyMs: 100,
+        hedgeLatencyMs: 250,
+        maxBookAgeMs: 5000,
+        maxReferenceBookAgeMs: 2000,
+        maxCrossVenueGapMs: 500,
+        extraSlippageBps: dec('0'),
+      },
+      liquidity: new BookLiquidityLedger(),
+    });
+    const expected = {
+      referenceMissing: 1,
+      referenceGapExceeded: 1,
+      referencePriceUnavailable: 1,
+      signalBelowFloor: 1,
+    };
+    expect(result.stats.buy.rejectionReasons).toEqual(expected);
+    expect(result.stats.sell.rejectionReasons).toEqual(expected);
+    expect(result.stats.buy.rejectedSignals).toBe(4);
+    expect(result.stats.sell.rejectedSignals).toBe(4);
+  });
+
   function runScenario(options: { makerCash?: string } = {}) {
     const makerBooks = [
       bookAt({ id: 101, at: 1000, bids: [['100', '10']], asks: [['101', '10']] }),

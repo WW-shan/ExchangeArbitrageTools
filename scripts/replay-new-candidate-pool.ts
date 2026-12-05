@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { Decimal } from '@arb/core';
 import { inspectReplayAssetIdentity } from './lib/replay-asset-identity.js';
+import { isTakerReplayDefectReason } from './lib/taker-strict-gate.js';
 
 export type Json = Record<string, any>;
 export type RunMode = 'DIAGNOSTIC' | 'FINAL';
@@ -305,7 +306,28 @@ export function summarizeSplit(split: Json | null, name: 'train' | 'test' | 'con
   const completeTrades = trades.filter((trade) => trade.partial === false);
   const splitUnknown = Array.isArray(split.unknown) ? split.unknown : [];
   const buyHoldUnknown = Array.isArray(split.buyHold?.unknown) ? split.buyHold.unknown : [];
-  const unknown = [...new Set([...splitUnknown, ...buyHoldUnknown])];
+  const observedReasons = [...new Set([...splitUnknown, ...buyHoldUnknown])];
+  const venueReplayerDefects = [split.liquidation?.venues, split.buyHold?.venues].flatMap(
+    (venues) => {
+      if (typeof venues !== 'object' || venues === null || Array.isArray(venues)) return [];
+      return Object.values(venues).flatMap((venue) => {
+        if (typeof venue !== 'object' || venue === null || Array.isArray(venue)) return [];
+        const record = venue as Json;
+        return [
+          ...(typeof record.replayerDefect === 'string' ? [record.replayerDefect] : []),
+          ...(Array.isArray(record.replayerDefects) ? record.replayerDefects : []),
+        ];
+      });
+    },
+  );
+  const replayerDefects = [
+    ...new Set([
+      ...(Array.isArray(split.replayerDefects) ? split.replayerDefects : []),
+      ...venueReplayerDefects,
+      ...observedReasons.filter((reason) => isTakerReplayDefectReason(String(reason))),
+    ]),
+  ];
+  const unknown = observedReasons.filter((reason) => !isTakerReplayDefectReason(String(reason)));
   const actualDirectionCount = directions.filter((row) =>
     trades.some(
       (trade) =>
@@ -330,7 +352,10 @@ export function summarizeSplit(split: Json | null, name: 'train' | 'test' | 'con
     strategyVsBuyHoldLiquidationPnlUsd: nullableNumber(split.strategyVsBuyHoldLiquidationPnlUsd),
     maxDrawdownUsd: nullableNumber(split.curve?.maxDrawdownUsd),
     unknown,
-    buyHoldUnknown,
+    replayerDefects,
+    buyHoldUnknown: buyHoldUnknown.filter(
+      (reason: unknown) => !isTakerReplayDefectReason(String(reason)),
+    ),
     liquidationComplete: split.liquidation?.complete === true,
     buyHoldComplete: split.buyHold?.complete === true,
     cashConservation: split.cashConservation ?? null,
@@ -356,6 +381,7 @@ export function selectTrainRun(candidates: readonly SelectionCandidate[]): Selec
       train.cashConservation?.balanced === true &&
       train.buyHold?.complete === true &&
       summary.unknown.length === 0 &&
+      summary.replayerDefects.length === 0 &&
       nullableNumber(train.liquidation?.strategyPnlUsd) !== null &&
       train.liquidation?.complete === true &&
       nonNegativeBalances(train)
@@ -390,6 +416,7 @@ export function trainEvidenceIsUnknown(candidates: readonly SelectionCandidate[]
     const train = summarizeSplit(candidate.train, 'train');
     return (
       train.unknown.length > 0 ||
+      train.replayerDefects.length > 0 ||
       train.liquidationComplete !== true ||
       train.buyHoldComplete !== true ||
       train.strategyPnlUsd === null ||
@@ -480,13 +507,23 @@ export function evaluateVerdict(input: {
     continuous.buyHoldLiquidationPnlUsd !== null &&
     continuous.strategyPnlUsd > continuous.buyHoldLiquidationPnlUsd;
   const unknownFree =
-    train.unknown.length === 0 && test.unknown.length === 0 && continuous.unknown.length === 0;
+    train.unknown.length === 0 &&
+    test.unknown.length === 0 &&
+    continuous.unknown.length === 0 &&
+    train.replayerDefects.length === 0 &&
+    test.replayerDefects.length === 0 &&
+    continuous.replayerDefects.length === 0;
+  const replayerDefectFree =
+    train.replayerDefects.length === 0 &&
+    test.replayerDefects.length === 0 &&
+    continuous.replayerDefects.length === 0;
   const nonNegative =
     nonNegativeBalances(input.train) &&
     nonNegativeBalances(input.test) &&
     nonNegativeBalances(input.continuous);
   if (train.unknown.length || test.unknown.length) reasons.add('UNKNOWN_PRESENT');
   if (continuous.unknown.length) reasons.add('CONTINUOUS_UNKNOWN_PRESENT');
+  if (!replayerDefectFree) reasons.add('REPLAYER_DEFECT_PRESENT');
   if (!input.feeCurrencyVerified) reasons.add('FEE_CURRENCY_UNVERIFIED');
   if (!input.assetIdentityVerified) reasons.add('ASSET_IDENTITY_UNVERIFIED');
   if (!trainPnlPositive) reasons.add('TRAIN_PNL_NOT_POSITIVE');
@@ -524,6 +561,7 @@ export function evaluateVerdict(input: {
     testBidirectional,
     continuousBidirectional,
     unknownFree,
+    replayerDefectFree,
     feeCurrencyVerified: input.feeCurrencyVerified,
     assetIdentityVerified: input.assetIdentityVerified,
     nonNegative,

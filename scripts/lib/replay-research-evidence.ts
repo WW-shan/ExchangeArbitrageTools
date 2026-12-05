@@ -112,9 +112,11 @@ export function replayResearchVerdict(strict: unknown): ResearchVerdict {
 
   const technicalReasons = new Set([
     'unknown_present',
+    'replayer_defect_present',
     'negative_balance_present',
     'fee_currency_unverified',
     'asset_identity_unverified',
+    'transferability_not_round_trip',
   ]);
   if (reasons.some((reason) => technicalReasons.has(reason))) return 'UNKNOWN_TECHNICAL';
 
@@ -127,5 +129,16 @@ export function replayResearchVerdict(strict: unknown): ResearchVerdict {
 
   if (value.strictReady === true) return 'NO_EDGE';
   if (reasons.length === 0) return 'UNKNOWN_TECHNICAL';
-  return 'NO_EDGE';
+
+  // Only claim NO_EDGE when every surviving reason proves a computed loss or a
+  // failure to beat buy-and-hold. Any unrecognised (including future) reason is
+  // unproven rather than a no-edge finding, so it fails closed.
+  const provenLossReasons = new Set([
+    'train_not_positive_or_below_buyhold',
+    'test_pnl_not_positive',
+    'test_not_better_than_buyhold_liquidation',
+    'continuous_not_positive_or_below_buyhold',
+  ]);
+  if (reasons.every((reason) => provenLossReasons.has(reason))) return 'NO_EDGE';
+  return 'UNKNOWN_TECHNICAL';
 }

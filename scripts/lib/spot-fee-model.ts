@@ -724,14 +724,37 @@ export function planOrdinarySpotMatchedFill(
 
   let buy = walkBuyAsks(input.buyAsks, buyBudget);
   let grossBuyBaseQty = new Decimal(0);
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    grossBuyBaseQty = ceilToStep(
-      soldBaseQty.div(new Decimal(1).minus(buyFeeRate)),
-      input.buyConstraint.amountStep,
-    );
-    buy = walkBuyBaseWithinTakerBudget(input.buyAsks, grossBuyBaseQty, buyBudget);
-    if (buy.filled && buy.baseAmount.gte(grossBuyBaseQty)) break;
-    soldBaseQty = soldBaseQty.minus(input.sellConstraint.amountStep);
+  // The gross buy quantity must land on the BUY venue's amount step, while soldBaseQty
+  // lands on the SELL venue's amount step. When the buy step is coarser than the sell
+  // step (e.g. Gate whole-token amounts against Bitget 0.01 amounts), rounding the buy
+  // quantity UP can exceed the quote budget, and decrementing soldBaseQty by one SELL
+  // step cannot reach the previous BUY step boundary within a small attempt budget.
+  // Decrement by whichever step is coarser so each attempt can actually cross a
+  // buy-step boundary, and floor the gross buy quantity so it never exceeds the budget.
+  const decrementStep = Decimal.max(
+    input.sellConstraint.amountStep,
+    input.buyConstraint.amountStep,
+  );
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const requiredGross = soldBaseQty.div(new Decimal(1).minus(buyFeeRate));
+    // Prefer the smallest gross buy quantity that still covers soldBaseQty after the
+    // buy fee; fall back to flooring when that rounded-up quantity cannot be funded.
+    const ceilGross = ceilToStep(requiredGross, input.buyConstraint.amountStep);
+    const floorGross = floorToStep(requiredGross, input.buyConstraint.amountStep);
+    const candidates = ceilGross.eq(floorGross) ? [ceilGross] : [ceilGross, floorGross];
+    let resolved = false;
+    for (const candidate of candidates) {
+      if (candidate.lte(0)) continue;
+      if (candidate.mul(new Decimal(1).minus(buyFeeRate)).lt(soldBaseQty)) continue;
+      const attemptBuy = walkBuyBaseWithinTakerBudget(input.buyAsks, candidate, buyBudget);
+      if (!attemptBuy.filled || attemptBuy.baseAmount.lt(candidate)) continue;
+      grossBuyBaseQty = candidate;
+      buy = attemptBuy;
+      resolved = true;
+      break;
+    }
+    if (resolved) break;
+    soldBaseQty = floorToStep(soldBaseQty.minus(decrementStep), input.sellConstraint.amountStep);
     if (soldBaseQty.lte(0)) return { ok: false, reason: 'matched_zero' };
   }
   if (!buy.filled || buy.baseAmount.lt(grossBuyBaseQty) || grossBuyBaseQty.lte(0)) {
@@ -967,6 +990,9 @@ function readPortableFeeEvidence(
     }
     if (!observedFee.isFinite() || !observedFee.eq(fee)) {
       reasons.push(`portable_fee_rate_mismatch:${venueId}`);
+    }
+    if (!Number.isSafeInteger(venue.orders) || Number(venue.orders) <= 0) {
+      reasons.push(`portable_fee_orders_invalid:${venueId}`);
     }
     for (const key of ['buyOrders', 'sellOrders']) {
       if (!Number.isSafeInteger(venue[key]) || Number(venue[key]) <= 0) {

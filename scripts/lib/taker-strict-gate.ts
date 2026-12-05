@@ -1,7 +1,26 @@
+import { requiresRoundTrip, type TransferabilityResult } from '@arb/core';
+
 export const TAKER_STRICT_VALIDITY = {
   minTwoLegFilledOrdersPerSplit: 50,
   minSplitDurationMs: 30 * 60 * 1_000,
 } as const;
+
+export const TAKER_REPLAY_DEFECT_REASONS = [
+  'missing_initial_book',
+  'missing_final_mark',
+  'missing_final_book',
+  'residual_liquidation_rounding',
+  'buyhold_residual_liquidation_rounding',
+  'below_liquidation_amount',
+  'missing_initial_state',
+] as const;
+
+const TAKER_REPLAY_DEFECT_REASON_SET = new Set<string>(TAKER_REPLAY_DEFECT_REASONS);
+
+export function isTakerReplayDefectReason(reason: string): boolean {
+  const separator = reason.indexOf(':');
+  return TAKER_REPLAY_DEFECT_REASON_SET.has(separator === -1 ? reason : reason.slice(0, separator));
+}
 
 export interface TakerStrictSplitEvidence {
   startAt: number;
@@ -12,6 +31,7 @@ export interface TakerStrictSplitEvidence {
     sellVenueId: string;
   }[];
   unknown: readonly string[];
+  replayerDefects?: readonly string[];
   minimumBalances: Record<string, Record<string, string | number>>;
   cashConservation: {
     balanced: boolean;
@@ -33,6 +53,9 @@ export interface TakerStrictChecks {
   continuousDurationReady: boolean;
   unknownFree: boolean;
   continuousUnknownFree: boolean;
+  replayerDefects: readonly string[];
+  replayerDefectFree: boolean;
+  continuousReplayerDefectFree: boolean;
   nonNegativeBalances: boolean;
   continuousNonNegativeBalances: boolean;
   continuousCashConservation: boolean;
@@ -40,6 +63,7 @@ export interface TakerStrictChecks {
   continuousBuyHoldComplete: boolean;
   feeCurrencyVerified: boolean;
   assetIdentityVerified: boolean;
+  transferabilityVerified: boolean;
   testPnlPositive: boolean;
   testBeatsBuyHold: boolean;
   continuousPnlPositive: boolean;
@@ -91,12 +115,21 @@ function hasCompleteKnownLiquidation(input: {
   buyHoldLiquidationPnlUsd: number | null;
 }): boolean {
   return (
-    input.result.unknown.length === 0 &&
+    input.result.unknown.filter((reason) => !isTakerReplayDefectReason(reason)).length === 0 &&
     input.strategyPnlUsd !== null &&
     input.buyHoldLiquidationPnlUsd !== null &&
     input.result.liquidation.complete === true &&
     input.result.buyHold.complete === true
   );
+}
+
+function replayDefects(result: TakerStrictSplitEvidence): string[] {
+  return [
+    ...new Set([
+      ...(result.replayerDefects ?? []),
+      ...result.unknown.filter((reason) => isTakerReplayDefectReason(reason)),
+    ]),
+  ];
 }
 
 export function evaluateTakerStrictReadiness(input: {
@@ -105,6 +138,7 @@ export function evaluateTakerStrictReadiness(input: {
   continuous: TakerStrictSplitEvidence;
   feeCurrencyVerified: boolean;
   assetIdentityVerified: boolean;
+  transferability?: TransferabilityResult | null;
 }): TakerStrictReadiness {
   const trainPnl = asNumberOrNull(input.train.liquidation.strategyPnlUsd);
   const testPnl = asNumberOrNull(input.test.liquidation.strategyPnlUsd);
@@ -134,7 +168,15 @@ export function evaluateTakerStrictReadiness(input: {
     strategyPnlUsd: continuousPnl,
     buyHoldLiquidationPnlUsd: continuousBuyHold,
   });
-  const unknownFree = trainKnown && testKnown && continuousKnown && trainPositive;
+  const trainReplayDefects = replayDefects(input.train);
+  const testReplayDefects = replayDefects(input.test);
+  const continuousReplayDefects = replayDefects(input.continuous);
+  const replayerDefectsToReport = [
+    ...new Set([...trainReplayDefects, ...testReplayDefects, ...continuousReplayDefects]),
+  ];
+  const replayerDefectFree = replayerDefectsToReport.length === 0;
+  const knownEvidenceFree = trainKnown && testKnown && continuousKnown && trainPositive;
+  const unknownFree = knownEvidenceFree && replayerDefectFree;
   const trainSampleReady =
     completeTradeCount(input.train) >= TAKER_STRICT_VALIDITY.minTwoLegFilledOrdersPerSplit;
   const testSampleReady =
@@ -157,6 +199,10 @@ export function evaluateTakerStrictReadiness(input: {
   const nonNegativeBalances = [input.train, input.test, input.continuous].every(
     (result) => hasNonNegativeMinimumBalances(result) && result.cashConservation.balanced === true,
   );
+  const transferabilityVerified =
+    input.transferability !== undefined &&
+    input.transferability !== null &&
+    requiresRoundTrip(input.transferability);
   const checks: TakerStrictChecks = {
     sampleReady,
     trainSampleReady,
@@ -169,7 +215,10 @@ export function evaluateTakerStrictReadiness(input: {
     durationsReady,
     continuousDurationReady,
     unknownFree,
-    continuousUnknownFree: continuousKnown,
+    continuousUnknownFree: continuousKnown && continuousReplayDefects.length === 0,
+    replayerDefects: replayerDefectsToReport,
+    replayerDefectFree,
+    continuousReplayerDefectFree: continuousReplayDefects.length === 0,
     nonNegativeBalances,
     continuousNonNegativeBalances,
     continuousCashConservation,
@@ -177,6 +226,7 @@ export function evaluateTakerStrictReadiness(input: {
     continuousBuyHoldComplete: input.continuous.buyHold.complete === true,
     feeCurrencyVerified: input.feeCurrencyVerified,
     assetIdentityVerified: input.assetIdentityVerified,
+    transferabilityVerified,
     testPnlPositive,
     testBeatsBuyHold,
     continuousPnlPositive,
@@ -194,10 +244,12 @@ export function evaluateTakerStrictReadiness(input: {
     reasons.push('two_way_direction_evidence_missing');
   if (!trainPositive) reasons.push('train_not_positive_or_below_buyhold');
   if (!durationsReady) reasons.push('split_duration_below_min');
-  if (!unknownFree) reasons.push('unknown_present');
+  if (!knownEvidenceFree) reasons.push('unknown_present');
+  if (!replayerDefectFree) reasons.push('replayer_defect_present');
   if (!nonNegativeBalances) reasons.push('negative_balance_present');
   if (!input.feeCurrencyVerified) reasons.push('fee_currency_unverified');
   if (!input.assetIdentityVerified) reasons.push('asset_identity_unverified');
+  if (!transferabilityVerified) reasons.push('transferability_not_round_trip');
   if (!testPnlPositive) reasons.push('test_pnl_not_positive');
   if (!testBeatsBuyHold) reasons.push('test_not_better_than_buyhold_liquidation');
   if (!continuousPnlPositive || !continuousBeatsBuyHold)

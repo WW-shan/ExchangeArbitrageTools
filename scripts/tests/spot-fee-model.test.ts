@@ -541,4 +541,40 @@ describe('observed fee asset alias handling', () => {
       }).classification,
     ).toBe('quote');
   });
+  it('plans a fill when the buy step is coarser than the sell step (Gate whole-token buy vs Bitget 0.01 sell)', () => {
+    // Real Phase-3 TCOM geometry: Gate amount_step = 1 whole token, Bitget amount_step = 0.01,
+    // Gate taker 2.97 bps after rebate, 10 USDT clip at ~0.008173 USDT/token.
+    // The gross buy quantity must round UP to a whole token, which can exceed the 10 USDT
+    // budget; the retry loop then decrements by the SELL step (0.01) and cannot reach the
+    // next whole-token boundary within its attempt budget, wrongly returning matched_zero.
+    const gateBuy: TakerOrderConstraint = {
+      amountStep: new Decimal('1'),
+      minAmount: new Decimal('1'),
+      minNotional: new Decimal('3'),
+    };
+    const bitgetSell: TakerOrderConstraint = {
+      amountStep: new Decimal('0.01'),
+      minAmount: new Decimal('0'),
+      minNotional: new Decimal('1'),
+    };
+    const planned = planOrdinarySpotMatchedFill({
+      buyAsks: levels([['0.008173', '1000000']]),
+      sellBids: levels([['0.008400', '1000000']]),
+      buyConstraint: gateBuy,
+      sellConstraint: bitgetSell,
+      buyFeeBps: new Decimal('2.97'),
+      sellFeeBps: new Decimal('2'),
+      buyCashUsd: new Decimal('10'),
+      sellInventoryBase: new Decimal('1000000'),
+      clipQuoteUsd: new Decimal('10'),
+    });
+
+    expect(planned.ok).toBe(true);
+    if (!planned.ok) return;
+    const fill = planned.fill;
+    expect(fill.grossBuyBaseQty.div(gateBuy.amountStep).isInteger()).toBe(true);
+    expect(fill.buyQuoteUsd.lte(new Decimal('10'))).toBe(true);
+    expect(fill.netBuyBaseQty.gte(fill.soldBaseQty)).toBe(true);
+    expect(fill.soldBaseQty.gt(0)).toBe(true);
+  });
 });

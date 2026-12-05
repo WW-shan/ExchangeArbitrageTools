@@ -32,6 +32,7 @@ function split(input: {
   buyHold?: number;
   complete?: boolean;
   buyHoldUnknown?: string[];
+  replayerDefects?: string[];
 }): Record<string, any> {
   const duration = input.durationMs ?? STRICT_MIN_SPLIT_MS;
   const directions = input.directions ?? 2;
@@ -47,6 +48,7 @@ function split(input: {
       sellVenueId: index % directions === 0 ? 'bitget' : 'gateio',
     })),
     unknown: input.unknown ?? [],
+    replayerDefects: input.replayerDefects ?? [],
     liquidation: { strategyPnlUsd: input.pnl, complete: input.complete ?? true },
     buyHold: {
       markToMarketPnlUsd: input.buyHold ?? 0,
@@ -230,6 +232,22 @@ describe('new candidate pool verdicts and frozen windows', () => {
     const input = passingInput();
     input.test = split({ pnl: 0.5, trades: 60, unknown: ['residual_base'] });
     expect(evaluateVerdict(input).status).toBe('UNKNOWN');
+  });
+
+  it('does not launder replayer defects into a strict positive verdict', () => {
+    const input = passingInput();
+    input.test = split({
+      pnl: 0.5,
+      trades: 60,
+      buyHold: -0.1,
+      replayerDefects: ['missing_final_book:gateio'],
+    });
+
+    const verdict = evaluateVerdict(input);
+    expect(verdict.checks.unknownFree).toBe(false);
+    expect(verdict.checks.replayerDefectFree).toBe(false);
+    expect(verdict.status).toBe('UNKNOWN');
+    expect(verdict.reasons).toContain('REPLAYER_DEFECT_PRESENT');
   });
 
   it('keeps short samples in diagnostic-only status', () => {
