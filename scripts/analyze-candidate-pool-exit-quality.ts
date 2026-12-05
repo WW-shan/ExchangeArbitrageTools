@@ -16,6 +16,7 @@ import {
   selectPolicyFromTrain,
   splitObservations,
   summarizeDirectionStats,
+  enforceReservePolicyReconciliation,
   summarizePairStats,
   summarizePolicyResults,
   summarizeReversals,
@@ -236,8 +237,18 @@ async function main(): Promise<void> {
         );
       }
       allPolicySummaries.push(
-        summarizePolicyResults(trainResults, 'train', reserveFraction, participationRate),
-        summarizePolicyResults(testResults, 'test', reserveFraction, participationRate),
+        summarizePolicyResults(
+          enforceReservePolicyReconciliation(trainResults),
+          'train',
+          reserveFraction,
+          participationRate,
+        ),
+        summarizePolicyResults(
+          enforceReservePolicyReconciliation(testResults),
+          'test',
+          reserveFraction,
+          participationRate,
+        ),
       );
     }
   }
@@ -275,20 +286,24 @@ async function main(): Promise<void> {
     });
     const trainReversals = summarizeReversals(trainEpisodes, options.horizonsMs);
     const testReversals = summarizeReversals(testEpisodes, options.horizonsMs);
-    const trainPolicy = runReservePolicy({
-      observations: split.train,
-      candidateKey,
-      reserveFraction: selectedPolicy.reserveFraction,
-      participationRate: selectedPolicy.participationRate,
-      config,
-    });
-    const testPolicy = runReservePolicy({
-      observations: split.test,
-      candidateKey,
-      reserveFraction: selectedPolicy.reserveFraction,
-      participationRate: selectedPolicy.participationRate,
-      config,
-    });
+    const trainPolicy = enforceReservePolicyReconciliation([
+      runReservePolicy({
+        observations: split.train,
+        candidateKey,
+        reserveFraction: selectedPolicy.reserveFraction,
+        participationRate: selectedPolicy.participationRate,
+        config,
+      }),
+    ])[0]!;
+    const testPolicy = enforceReservePolicyReconciliation([
+      runReservePolicy({
+        observations: split.test,
+        candidateKey,
+        reserveFraction: selectedPolicy.reserveFraction,
+        participationRate: selectedPolicy.participationRate,
+        config,
+      }),
+    ])[0]!;
     candidates.push({
       pair,
       trainEpisodes,

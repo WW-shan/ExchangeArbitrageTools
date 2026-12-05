@@ -1106,17 +1106,22 @@ export function runReservePolicy(input: RunReservePolicyInput): ReservePolicyRes
   const usdtUsd = input.config.capitalPerIdentityUsd.minus(baseUsd);
   const basePerVenueUsd = baseUsd.div(2);
   const usdtPerVenue = usdtUsd.div(2);
+  // R3 fix: the seed buys spend real taker fees, so the base inventory actually
+  // acquired is (spend / ask) * (1 - feeRate). The previous fee-free seed
+  // overstated final equity by spend * feeRate * markFeeFactor.
+  const buyFeeFactor = ONE.minus(feeRate(first.buyFeeBps));
+  const sellFeeFactor = ONE.minus(feeRate(first.sellFeeBps));
   const buyVenue: PolicyVenue = {
     usdt: new Decimal(usdtPerVenue),
-    qty: basePerVenueUsd.div(buyAsk),
+    qty: basePerVenueUsd.div(buyAsk).mul(buyFeeFactor),
     costBasisUsd: new Decimal(basePerVenueUsd),
-    initialQty: basePerVenueUsd.div(buyAsk),
+    initialQty: basePerVenueUsd.div(buyAsk).mul(buyFeeFactor),
   };
   const sellVenue: PolicyVenue = {
     usdt: new Decimal(usdtPerVenue),
-    qty: basePerVenueUsd.div(sellAsk),
+    qty: basePerVenueUsd.div(sellAsk).mul(sellFeeFactor),
     costBasisUsd: new Decimal(basePerVenueUsd),
-    initialQty: basePerVenueUsd.div(sellAsk),
+    initialQty: basePerVenueUsd.div(sellAsk).mul(sellFeeFactor),
   };
   const initialBuyQty = new Decimal(buyVenue.initialQty);
   const initialSellQty = new Decimal(sellVenue.initialQty);
@@ -1490,4 +1495,26 @@ export function reconcileReservePolicyResult(
     pnlUsd,
     realizedPlusUnrealizedUsd,
   };
+}
+
+export function enforceReservePolicyReconciliation(
+  results: readonly ReservePolicyResult[],
+): ReservePolicyResult[] {
+  return results.map((result) => {
+    if (result.status !== 'OK') return result;
+    const reconciliation = reconcileReservePolicyResult(result);
+    if (reconciliation.valid) return result;
+    return {
+      ...result,
+      status: 'UNKNOWN' as const,
+      unknownReason: 'accounting_mismatch',
+      finalEquityUsd: null,
+      finalCashUsd: null,
+      finalBaseMarkUsd: null,
+      netPnlUsd: null,
+      holdPnlUsd: null,
+      deltaVsHoldUsd: null,
+      unrealizedPnlUsd: null,
+    };
+  });
 }
