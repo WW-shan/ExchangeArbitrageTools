@@ -8,8 +8,13 @@ Phase 1 recovery is `PHASE1_COMPLETE`; Phase 2 evidence contract is
 `PHASE2_COMPLETE`. Phase 1 passed on 2026-12-03; the evidence contract and replay
 integration passed on 2026-12-04 in commit `e91123b`.
 
-**Strategy verdict remains `NO_STRICT_POSITIVE_RETURN`.** Two independent
-2026-12-04 investigations each failed to find executable positive expectancy:
+**Strategy verdict remains `NO_STRICT_POSITIVE_RETURN`.** As of 2026-12-05 the
+full research programme is CLOSED: nine structures were tested to a measured
+kill criterion and none produced a deployable positive-expectancy strategy at
+$1k-$10k notional. The complete evidence chain is
+[`docs/final-research-conclusion-20261205.md`](final-research-conclusion-20261205.md)
+(summarising ledger entries E1-E49). The two independent 2026-12-04 investigations
+that established the original verdict:
 
 1. **Corrected-fee replay** (`.audit-tmp/fee-rerun/`). The Phase 3 run had used a
    wrong Gate taker rate of 20 bps; the real rate is 9.9 bps gross
