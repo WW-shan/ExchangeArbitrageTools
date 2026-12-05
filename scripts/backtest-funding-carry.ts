@@ -493,6 +493,7 @@ async function main(): Promise<void> {
         grid,
         minTrades: args.minTrainTrades,
         minFundingSettlements: args.minTrainFundingSettlements,
+        maintenanceMarginRateOverride: dataset.spec.maintenanceMarginRate ?? undefined,
       });
       if (selection === null) {
         rows.push({ venue, base, status: 'NO_TRAIN_EDGE', trainStart, testStart });

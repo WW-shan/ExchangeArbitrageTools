@@ -45,6 +45,9 @@ export interface FundingCarryMarketSpec {
   perpContractSize?: DecimalValue | null;
   perpMaxLeverage?: DecimalValue | null;
   perpFundingIntervalHours?: DecimalValue | null;
+  // Maintenance margin rate from the venue's risk-limit tier for this market.
+  // When set, backtest callers use this instead of the grid's default 0.01.
+  maintenanceMarginRate?: DecimalValue | null;
 }
 
 export interface FundingCarryDataset {
@@ -74,6 +77,7 @@ export interface ResolvedFundingCarrySpec {
   perpContractSize: Decimal;
   perpMaxLeverage: Decimal | null;
   perpFundingIntervalHours: Decimal | null;
+  maintenanceMarginRate: Decimal | null;
 }
 
 export interface PreparedFundingCarryCandle {
@@ -139,6 +143,9 @@ export interface FundingCarryParameterGrid {
   minHoldHours: readonly DecimalValue[];
   maxHoldHours: readonly DecimalValue[];
   minEntryBasisBps: readonly DecimalValue[];
+  // Per-base maintenance margin rates sourced from exchange risk-limit tiers.
+  // Defaults to ['0.01'] when omitted for backward compatibility.
+  maintenanceMarginRates?: readonly DecimalValue[];
 }
 
 export interface FundingCarryCostModel {
@@ -490,6 +497,7 @@ function resolveSpec(
     perpContractSize: contractSize,
     perpMaxLeverage: positiveOrNull(base.perpMaxLeverage),
     perpFundingIntervalHours: positiveOrNull(base.perpFundingIntervalHours),
+    maintenanceMarginRate: positiveOrNull(base.maintenanceMarginRate),
   };
 }
 
@@ -835,6 +843,11 @@ export function executeFundingCarryFourLegs(input: {
 
 export function parameterCombinations(grid: FundingCarryParameterGrid): FundingCarryParams[] {
   const combos: FundingCarryParams[] = [];
+  const maintenanceMarginRates = grid.maintenanceMarginRates ?? ['0.01'];
+  for (const maintenanceMarginRate of maintenanceMarginRates) {
+    if (!dec(maintenanceMarginRate).gt(0))
+      throw new Error('maintenanceMarginRate must be positive');
+  }
   for (const lookbackSettlements of grid.lookbackSettlements) {
     for (const entryAprPercent of grid.entryAprPercent) {
       for (const exitAprPercent of grid.exitAprPercent) {
@@ -842,17 +855,19 @@ export function parameterCombinations(grid: FundingCarryParameterGrid): FundingC
           for (const maxHoldHours of grid.maxHoldHours) {
             if (dec(maxHoldHours).lt(dec(minHoldHours))) continue;
             for (const minEntryBasisBps of grid.minEntryBasisBps) {
-              combos.push({
-                lookbackSettlements,
-                entryAprPercent,
-                exitAprPercent,
-                minHoldHours,
-                maxHoldHours,
-                minEntryBasisBps,
-                leverage: '1',
-                reserveFraction: '0.3',
-                maintenanceMarginRate: '0.01',
-              });
+              for (const maintenanceMarginRate of maintenanceMarginRates) {
+                combos.push({
+                  lookbackSettlements,
+                  entryAprPercent,
+                  exitAprPercent,
+                  minHoldHours,
+                  maxHoldHours,
+                  minEntryBasisBps,
+                  leverage: '1',
+                  reserveFraction: '0.3',
+                  maintenanceMarginRate,
+                });
+              }
             }
           }
         }
@@ -1381,9 +1396,15 @@ export function selectFundingCarryParams(input: {
   grid: FundingCarryParameterGrid;
   minTrades: number;
   minFundingSettlements: number;
+  // When the dataset declares its own maintenance margin rate (from the venue's
+  // risk-limit tier), override the grid's default for every combination.
+  maintenanceMarginRateOverride?: DecimalValue | undefined;
 }): { result: FundingCarryRunResult; params: FundingCarryParams } | null {
   let best: { result: FundingCarryRunResult; params: FundingCarryParams } | null = null;
-  for (const params of parameterCombinations(input.grid)) {
+  const grid: FundingCarryParameterGrid = input.maintenanceMarginRateOverride
+    ? { ...input.grid, maintenanceMarginRates: [input.maintenanceMarginRateOverride] }
+    : input.grid;
+  for (const params of parameterCombinations(grid)) {
     const result = runFundingCarryBacktest({
       prepared: input.prepared,
       params,
