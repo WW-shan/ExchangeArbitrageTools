@@ -92,3 +92,6 @@ rotation/watchdog scripts.
   or migration impact, and link issues.
 - Include screenshots only for visible dashboard changes.
 - Confirm secrets and account data are absent from code, logs, fixtures, and diffs.
+- Push to `origin/main` automatically after every commit batch passes `npm run check`.
+  Do not wait for an explicit push request; the user has standing approval for pushes
+  (2026-12-05).
