@@ -40,6 +40,9 @@ preflight 读完盘口后还要 1.5-2 秒做私有 REST，下单时盘口已老�
 ### 2.4 serial 模式吃掉全部利润
 
 24 笔实测：parallel_fok 平均 +126 bps / 中位 +67 bps；serial 平均 +41 bps / 中位 +1 bps。
+
+> **更正（2026-12-04）：上一行统计已被替代（SUPERSEDED）。** 原统计把 `RECONCILED` 当作成功；按 52 笔重新核对：parallel_fok n=34 net=+1.5907 per_batch=+0.0468；serial n=18 net=-1.2840 per_batch=-0.0713；COMBINED n=52 net=+0.3067 USDT total，per_batch=+0.0059。
+
 已切回 parallel_fok。
 
 ## 3. 实盘首次完整闭环

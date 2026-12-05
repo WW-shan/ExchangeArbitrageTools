@@ -138,6 +138,13 @@ kill_switch = false
 manual_confirmation = true
 # parallel_fok = submit both FOK legs at the same time.
 #
+# CORRECTION (2026-12-04): The "24 real closed S1 batches" block below is
+# SUPERSEDED: it counted `RECONCILED` as success, but RECONCILED only means the
+# original batch was closed by a later hedge, which usually lost money. The
+# corrected real numbers are:
+#   parallel_fok  n=34  net=+1.5907  per_batch=+0.0468
+#   serial        n=18  net=-1.2840  per_batch=-0.0713
+#   COMBINED      n=52  net=+0.3067  per_batch=+0.0059
 # Measured on 24 real closed S1 batches (2026-10-29 -> 2026-11-19):
 #
 #   mode          n   sum      avg     median

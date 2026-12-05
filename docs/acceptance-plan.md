@@ -1,5 +1,7 @@
 # Acceptance Plan
 
+> Historical evidence archive only, not current status. Current status lives in [`docs/current-status.md`](./current-status.md).
+
 This plan is the execution order for verifying the repository against the design
 documents. A checklist item is only marked complete after its code path and automated
 evidence are both verified. The clause-by-clause record lives in

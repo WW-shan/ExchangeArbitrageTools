@@ -1,5 +1,7 @@
 # Design Acceptance Matrix
 
+> Historical evidence archive only, not current status. Current status lives in [`docs/current-status.md`](./current-status.md).
+
 Last verified: 2026-10-27 (Asia/Hong_Kong).
 
 This file is the audit trail for the design documents. A row is `[x]` only when the
